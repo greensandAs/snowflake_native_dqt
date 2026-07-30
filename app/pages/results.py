@@ -6,6 +6,7 @@ import json as json_lib
 import pandas as pd
 from shared.db import session, FQN
 from shared.helpers import empty_state, sev_badge, div, search_df, paginate, style_table, sticky_header
+from shared.charts import chart_passfail
 
 
 def page():

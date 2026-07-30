@@ -13,9 +13,12 @@ def page():
     @st.cache_data(ttl=60)
     def load_datasets():
         return session.sql(
-            f"SELECT DATASET_ID,PROJECT_ID,DATASET_TYPE,DATASET_NAME,DATABASE_NAME,"
-            f"SCHEMA_NAME,TABLE_NAME,CREATED_BY,CREATED_TIMESTAMP "
-            f"FROM {FQN}.DQ_DATASET ORDER BY CREATED_TIMESTAMP DESC"
+            f"SELECT d.DATASET_ID,d.PROJECT_ID,p.PROJECT_NAME,"
+            f"d.DATASET_TYPE,d.DATASET_NAME,d.DATABASE_NAME,"
+            f"d.SCHEMA_NAME,d.TABLE_NAME,d.CREATED_BY,d.CREATED_TIMESTAMP "
+            f"FROM {FQN}.DQ_DATASET d "
+            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
+            f"ORDER BY d.CREATED_TIMESTAMP DESC"
         ).to_pandas()
 
     @st.cache_data(ttl=60)
@@ -29,9 +32,26 @@ def page():
     proj_options = (dict(zip(projects_df["PROJECT_NAME"], projects_df["PROJECT_ID"]))
                     if not projects_df.empty else {})
 
-    tab_list, tab_new = st.tabs(["\U0001f4cb  All Datasets", "\u2795  Create New"])
+    # Use session-state-driven view switching instead of st.tabs to prevent
+    # the view from resetting to the dataset list when widgets on Create rerun.
+    if "ds_view" not in st.session_state:
+        st.session_state.ds_view = "list"
 
-    with tab_list:
+    col_list, col_new = st.columns([1, 1])
+    with col_list:
+        if st.button("\U0001f4cb  All Datasets", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "list" else "secondary"):
+            st.session_state.ds_view = "list"
+            st.rerun()
+    with col_new:
+        if st.button("\u2795  Create New", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "create" else "secondary"):
+            st.session_state.ds_view = "create"
+            st.rerun()
+
+    st.divider()
+
+    if st.session_state.ds_view == "list":
         if datasets_df.empty:
             empty_state("\U0001f4e6", "No datasets yet",
                         "Link a table or SQL query to start writing rules.")
@@ -44,6 +64,7 @@ def page():
             st.dataframe(page_df, use_container_width=True, hide_index=True,
                 column_config={
                     "DATASET_ID":    st.column_config.NumberColumn("ID", width=55),
+                    "PROJECT_NAME":  st.column_config.TextColumn("Project", width=130),
                     "DATASET_TYPE":  st.column_config.TextColumn("Type", width=80),
                     "DATASET_NAME":  st.column_config.TextColumn("Name", width=160),
                     "DATABASE_NAME": st.column_config.TextColumn("Database", width=120),
@@ -51,16 +72,18 @@ def page():
                     "TABLE_NAME":    st.column_config.TextColumn("Table", width=130),
                     "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
                         "Created", format="MMM DD, YYYY"),
+                    "PROJECT_ID":    None,
+                    "CREATED_BY":    None,
                 })
 
-    with tab_new:
+    elif st.session_state.ds_view == "create":
         if not proj_options:
             st.warning("\u26a0\ufe0f  No projects found \u2014 create a project first.")
         else:
             st.markdown('<div class="card"><div class="card-title">\U0001f4e6  Dataset Details</div>',
                         unsafe_allow_html=True)
 
-            d_project = st.selectbox("Project *", list(proj_options.keys()))
+            d_project = st.selectbox("Project *", list(proj_options.keys()), key="ds_project")
             d_type = st.selectbox(
                 "Dataset Type *", ["TABLE", "QUERY"],
                 help="TABLE = direct table \u00b7 QUERY = custom SQL. "
@@ -127,6 +150,7 @@ def page():
                         ).collect()
                         st.success(f"\u2705  Dataset **{d_name.upper()}** created \u2014 ID {nid}")
                         load_datasets.clear()
+                        st.session_state.ds_view = "list"
                         st.rerun()
                     except Exception as e:
                         st.error(f"\u274c  {e}")
