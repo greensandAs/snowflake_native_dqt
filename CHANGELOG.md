@@ -3,6 +3,53 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-15 — Fresh-account bootstrap, single owner role, rule-library demo (account `xk88075`)
+
+### One-command deploy on a fresh account
+
+`python utility/deploy.py --phase all` now creates everything from nothing (verified: 57/57 OK) and
+makes **`DWHBI_DEVELOPER`** the owner of every object.
+
+| File | Change |
+|---|---|
+| `infra/V0.0.0__platform_setup.sql` | **New.** Idempotent bootstrap (ACCOUNTADMIN): role `DWHBI_DEVELOPER` (→ `SYSADMIN`), functional roles `DQ_DEVELOPER` / `DQ_APP_OWNER` / `DQ_APP_EARLY_ACCESS`, warehouse `DWHBI_DEVELOPER_WH` (XS, 60 s), compute pool `DQM_COMPUTE_POOL_XS` (`CPU_X64_XS`, 1 node, 300 s), DB `DQ_FRAMEWORK` + `METADATA` / `DQ_ERRORS` / `APP`, `EXECUTE TASK`, `SNOWFLAKE.USAGE_VIEWER`, ownership transfer of existing objects (`COPY CURRENT GRANTS`) |
+| `utility/deploy.py` | Phases `infra → tables → seed → procedures → streamlit → grants`; `infra`/`grants` run as `ACCOUNTADMIN`, the rest as `DWHBI_DEVELOPER` (secondary roles off) so it owns what it creates; grants the role to the deploying user. New `streamlit` phase uploads `app/` artifacts to `@DQ_FRAMEWORK.APP.DQAPP_EA_SRC` and runs `CREATE OR REPLACE STREAMLIT DQ_FRAMEWORK.APP.DQAPP_EA` on the pool/warehouse. `procedures` phase now also deploys `R__sp_rule_library.sql`, `R__sp_data_profiler.sql`, `R__sp_recommend_dq_rules.sql`. Runs on a Workspace kernel (no `__file__`, kernel `sys.argv`, no `sys.exit`); skips comment-only statements ("Empty SQL statement"); accepts `--phase X` |
+| `early_access_rollout.sql` | Grant file reworked for the owner model: `DQ_EARLY_ACCESS_MONITOR` now on `DWHBI_DEVELOPER_WH` (separate `DQ_APP_EARLY_WH` and the `ALTER STREAMLIT … SET QUERY_WAREHOUSE` override removed), app + future-Streamlit USAGE for `DQ_APP_EARLY_ACCESS`, `DQ_ERRORS`/`APP` schema usage, `SAMPLE_DATA` grants skipped when that DB doesn't exist. Run by deploy phase `grants` |
+| `app/snowflake.yml` | App grant → `DQ_APP_EARLY_ACCESS` |
+| `ddl_dml/V1.0.0__create_framework_tables.sql` | `CREATE DATABASE` removed (done in `infra`, avoids granting `CREATE DATABASE` to the owner role) |
+| `ddl_dml/V1.2.0__data_retention_policies.sql` | Procedure body wrapped in `$$` (was split at `;`); task warehouse `COMPUTE_WH` → `DWHBI_DEVELOPER_WH` |
+| `ddl_dml/V1.4.0__scheduled_tasks.sql` | `GRANT EXECUTE TASK ON ACCOUNT` moved to `infra` (account-level; schema owner can't grant it) |
+| `ddl_dml/V1.7.0__rule_library.sql` | `ADD COLUMN IS_OVERRIDDEN … DEFAULT` guarded — failed with "ambiguous column" on re-run |
+| `README.md` | Platform & ownership model, prerequisites, phase table, folder layout, where to update the cost-dashboard link |
+
+After `--phase streamlit` alone, also run `--phase grants` (`CREATE OR REPLACE STREAMLIT` drops app grants).
+
+### Rule-library demo data
+
+- **New** `demo/07_sample_library_setup.sql` (idempotent, run as `DWHBI_DEVELOPER`): loads
+  `sample_data/test_data.csv` into `DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA` (dataset 8011, project 801) with
+  rules 80111 (`EMAIL` not null) and 80112 (`SCORE` 0–100), plus `DQ_SAMPLE.CUSTOMER_PROFILE`
+  (dataset 8012, `EMAIL` renamed `CONTACT_EMAIL`) as a `REUSE` target. Schema is `DQ_SAMPLE` because
+  `SAMPLE` is a reserved word.
+- Verified: `SAVE_TEMPLATES` → rule set `SAMPLE_STANDARD`; `REUSE` preview gives SCORE `VALID` (92 %),
+  EMAIL `NEEDS_MAPPING`; apply with `{'EMAIL':'CONTACT_EMAIL'}` creates linked rules 80113/80114;
+  re-run reports `DUPLICATE`.
+
+### App UI
+
+- `pages/home.py`: cost-dashboard button moved from above the KPI cards into the page header
+  (right side, subtle outlined "Cost dashboard ↗" link).
+- `shared/helpers.py`: `sticky_header(..., link=(label, url))` optional header link (HTML-escaped).
+- `shared/style.py`: `.sh-right`, `.sh-link` styles.
+
+### Known issues / to do in this account
+
+- `COST_DASHBOARD_URL` still points to account `ibptmkf/cs15635`; publish the dashboard here and update it.
+- First run of a new dataset with ≥2 rules can return `400`: parallel handlers race to create
+  `<DATASET>_DQ_FAILURE` ("already exists"). Second run is fine. Handlers not yet fixed.
+- `DQ_SCHEDULE_CONFIG.WAREHOUSE` defaults to `DQ_EXECUTION_WH`, which doesn't exist here.
+- `early_access_rollout.sql` still creates `TEST_USER` with a hard-coded password on every grants run.
+
 ## 2026-12-15 — Cost observability, orchestrator fix, demo setup (account `lt16645`)
 
 ### Cost observability (new)
