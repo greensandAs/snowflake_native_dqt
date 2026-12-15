@@ -42,6 +42,16 @@ After `--phase streamlit` alone, also run `--phase grants` (`CREATE OR REPLACE S
 - `shared/helpers.py`: `sticky_header(..., link=(label, url))` optional header link (HTML-escaped).
 - `shared/style.py`: `.sh-right`, `.sh-link` styles.
 
+### Duplicate code removed
+
+- `DATA QUALITY APP (EA)/` folder deleted — it was an older copy of `app/` (no Reuse/Library pages).
+  `app/` is the only app source; `deploy.py --phase streamlit` deploys it as `DQ_FRAMEWORK.APP.DQAPP_EA`.
+  Supersedes the earlier note "keep both folders identical". Use `app/streamlit_app.py` for Workspace **Run**.
+- `ddl_dml/V1.4.0__scheduled_tasks.sql`: `SP_MANAGE_DQ_SCHEDULES` was defined twice; the first
+  (direct `EXECUTE_DQ_RULES_*` calls, no run logging) was always overwritten by the second. Removed the
+  first; the remaining one calls `SP_DQ_SCHEDULED_RUN_WRAPPER`. Redeployed and verified.
+- `Misc/` kept as-is (copies of root-level files, kept for reference).
+
 ### Known issues / to do in this account
 
 - `COST_DASHBOARD_URL` still points to account `ibptmkf/cs15635`; publish the dashboard here and update it.
