@@ -7,6 +7,16 @@ from shared.db import (session, FQN, get_databases, get_schemas, get_tables,
                        get_columns, get_columns_with_types, filter_cols_by_type)
 from shared.helpers import (empty_state, search_df, paginate, style_table,
                             render_stepper, sticky_header)
+from pages.recommend import render_recommend_tab
+
+
+def _safe_columns(db, sch, tbl):
+    """Column list for a table, or [] with a warning if it doesn't exist / isn't accessible."""
+    try:
+        return get_columns(db, sch, tbl)
+    except Exception as e:
+        st.warning(f"Table {db}.{sch}.{tbl} is not accessible: {str(e).splitlines()[0][:200]}")
+        return []
 
 
 def page():
@@ -62,7 +72,10 @@ def page():
         params=[ds_id]).to_pandas()["C"][0])
     render_stepper(ds_row["PROJECT_NAME"], r_dataset, rule_count)
 
-    tab_view, tab_add = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule"])
+    tab_view, tab_add, tab_rec = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule", "\u2728  Recommend"])
+
+    with tab_rec:
+        render_recommend_tab(ds_id, r_dataset, on_change=load_rules.clear)
 
     with tab_view:
         rules_df = load_rules(ds_id)
@@ -131,8 +144,14 @@ def page():
         col_list = []
         if (ds_row["DATASET_TYPE"] == "TABLE"
                 and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"]):
-            col_type_map = get_columns_with_types(
-                ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
+            try:
+                col_type_map = get_columns_with_types(
+                    ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
+            except Exception as e:
+                st.warning(f"Source table {ds_row['DATABASE_NAME']}.{ds_row['SCHEMA_NAME']}."
+                           f"{ds_row['TABLE_NAME']} is not accessible, so its columns can't be listed: "
+                           f"{str(e).splitlines()[0][:200]}")
+                col_type_map = {}
             col_list = filter_cols_by_type(
                 col_type_map, exp_row.get("EXPECTED_DATATYPE", "ALL"))
 
@@ -256,8 +275,8 @@ def _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset):
         else:
             pk_txt = st.text_input("Business / Partition Keys * (comma-separated)", key="rc_pk_txt")
             kwargs_dict["partition_keys"] = [k.strip().upper() for k in pk_txt.split(",") if k.strip()]
-        src_cols = get_columns(s_db, s_sch, s_tbl) if (s_db and s_sch and s_tbl) else []
-        tgt_cols = (get_columns(ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
+        src_cols = _safe_columns(s_db, s_sch, s_tbl) if (s_db and s_sch and s_tbl) else []
+        tgt_cols = (_safe_columns(ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
                     if ds_row["DATASET_TYPE"] == "TABLE"
                     and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"] else [])
 
@@ -313,7 +332,7 @@ def _render_srcfile_args(kwargs_dict, ds_row, r_dataset):
     if a_db and a_sch and a_tbl:
         kwargs_dict["audit_control_table"] = f"{a_db}.{a_sch}.{a_tbl}".upper()
 
-    a_cols = get_columns(a_db, a_sch, a_tbl) if (a_db and a_sch and a_tbl) else []
+    a_cols = _safe_columns(a_db, a_sch, a_tbl) if (a_db and a_sch and a_tbl) else []
     cc1, cc2 = st.columns(2)
     with cc1:
         if a_cols:

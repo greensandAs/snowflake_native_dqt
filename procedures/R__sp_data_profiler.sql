@@ -67,12 +67,29 @@ def column_group(dtype, name, distinct, non_null):
     return "CATEGORICAL" if distinct <= TOP_VALUES_MAX_DISTINCT else "TEXT"
 
 
+def _cost_log(session, fw, anchor_type, component, dataset_id=None, run_id=None, rule_config_id=None, query_id=None):
+    """Best-effort: record an anchor query id for cost attribution (V1.6.0 views). Never raises."""
+    try:
+        if not query_id:
+            job = session.sql("SELECT 1").collect_nowait()
+            job.result()
+            query_id = job.query_id
+        session.sql(f"INSERT INTO {fw}.DQ_COST_QUERY_LOG (QUERY_ID, ANCHOR_TYPE, COMPONENT, DATASET_ID, RUN_ID, RULE_CONFIG_ID) "
+                    f"VALUES (?, ?, ?, TRY_TO_NUMBER(?), NULLIF(?, ''), TRY_TO_NUMBER(?))",
+                    params=[query_id, anchor_type, component, "" if dataset_id is None else str(dataset_id),
+                            "" if run_id is None else str(run_id), "" if rule_config_id is None else str(rule_config_id)]).collect()
+    except Exception as e:
+        print(f"cost log skipped: {e}")
+
+
 def main(session, P_DATASET_ID, P_SAMPLE_ROWS=1000000, P_SOURCE=None):
     run_id = uuid.uuid4().hex
     ds_id = int(P_DATASET_ID)
 
     cfg = session.sql("SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM DQ_FRAMEWORK.METADATA.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()
     fw = f"{q_ident(cfg[0]['DQ_DB_NAME'])}.{q_ident(cfg[0]['DQ_SCHEMA_NAME'])}" if cfg else '"DQ_FRAMEWORK"."METADATA"'
+
+    _cost_log(session, fw, "ROOT", "PROFILER", ds_id, run_id)
 
     def audit(step, status, msg=None):
         try:

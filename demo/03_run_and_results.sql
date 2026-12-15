@@ -1,8 +1,6 @@
 -- SCD recon demo, step 3: run the project and show the recon output in the client template shape
 CALL DQ_FRAMEWORK.METADATA.EXECUTE_DQ_RULES_PROJECT(901, 2);
 
-CALL DQ_FRAMEWORK.METADATA.EXECUTE_DQ_RULES_(901, 2);
-
 -- Latest recon rows per rule (same columns as the client SCD template)
 SELECT LAYER, DATA_SOURCE, TABLE_NAME, VALIDATION_ON, SRC_VALUE, CORE_VALUE, CONFORMED_VALUE,
        CONSUMPTION_VALUE, RESULT, VALIDATION_LOGIC, AUDIT_TIMESTAMP

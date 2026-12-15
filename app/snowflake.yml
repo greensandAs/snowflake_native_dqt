@@ -31,6 +31,8 @@ mixins:
       - pages/results.py
       - pages/reconciliation.py
       - pages/schedules.py
+      - pages/recommend.py
+      - pages/cost.py
     title: DATA QUALITY APP (EA)
     query_warehouse: DWHBI_DEVELOPER_WH
     compute_pool: DQM_COMPUTE_POOL_XS

@@ -6,7 +6,7 @@ CREATE OR REPLACE PROCEDURE EXECUTE_DQ_RULES_MASTER("P_DATASET_ID" NUMBER(38, 0)
 RETURNS NUMBER(38, 0)
 LANGUAGE PYTHON
 RUNTIME_VERSION = '3.11'
-PACKAGES = ('snowflake-snowpark-python==*')
+PACKAGES = ('snowflake-snowpark-python[pandas]')
 HANDLER = 'main'
 EXECUTE AS CALLER
 AS '
@@ -39,6 +39,20 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         FRAMEWORK_DB = q_ident("DQ_FRAMEWORK")
         FRAMEWORK_SCHEMA = q_ident("METADATA")
     FRAMEWORK_PATH = f"{FRAMEWORK_DB}.{FRAMEWORK_SCHEMA}"
+
+    def _cost_log(anchor_type, dataset_id=None, run_id=None, rule_config_id=None, query_id=None):
+        """Best-effort: record an anchor query id for cost attribution (V1.6.0 views). Never raises."""
+        try:
+            if not query_id:
+                job = session.sql("SELECT 1").collect_nowait()
+                job.result()
+                query_id = job.query_id
+            session.sql(f"INSERT INTO {FRAMEWORK_PATH}.DQ_COST_QUERY_LOG "
+                        f"(QUERY_ID, ANCHOR_TYPE, COMPONENT, DATASET_ID, RUN_ID, RULE_CONFIG_ID) VALUES (?, ?, ?, TRY_TO_NUMBER(?), NULLIF(?, ''''), TRY_TO_NUMBER(?))",
+                        params=[query_id, anchor_type, "DQ_RUN", "" if dataset_id is None else str(dataset_id),
+                                "" if run_id is None else str(run_id), "" if rule_config_id is None else str(rule_config_id)]).collect()
+        except Exception as e:
+            print(f"cost log skipped: {e}")
 
     # Pin the active schema so unqualified refs in handlers resolve to the framework
     try:
@@ -175,6 +189,8 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
             try:
                 query_result = async_job.result()
                 end_time = datetime.datetime.now()
+                _cost_log("RULE", rc.get("DATASET_ID"), rc.get("DATASET_RUN_ID"),
+                          rc.get("RULE_CONFIG_ID"), query_id=async_job.query_id)
 
                 if query_result and len(query_result) > 0:
                     result_code = query_result[0][0]
@@ -266,6 +282,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     
     run_id_seq_path = f"{FRAMEWORK_PATH}.RUN_ID_SEQ.NEXTVAL"
     run_id = session.sql(f"SELECT {run_id_seq_path}").collect()[0][0]
+    _cost_log("ROOT", int(P_DATASET_ID), run_id)
 
     try:
         step_start_time = datetime.datetime.now()

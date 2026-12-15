@@ -28,6 +28,7 @@ from pages.jobs import page as jobs_page
 from pages.results import page as results_page
 from pages.reconciliation import page as recon_page
 from pages.schedules import page as schedules_page
+from pages.cost import page as cost_page
 
 # ── Page registry ──
 PAGE_MAP = {
@@ -39,6 +40,7 @@ PAGE_MAP = {
     "\U0001f4ca Results": results_page,
     "\U0001f504 Reconciliation": recon_page,
     "\u23f0 Schedules": schedules_page,
+    "\U0001f4b0 Cost": cost_page,
 }
 
 # Grouped navigation definition
@@ -47,6 +49,7 @@ NAV_GROUPS = [
     ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules"]),
     ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
     ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
+    ("Observability", ["\U0001f4b0 Cost"]),
 ]
 
 # ── Sidebar ──

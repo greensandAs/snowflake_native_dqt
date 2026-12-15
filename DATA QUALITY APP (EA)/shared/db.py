@@ -8,6 +8,12 @@ import json as json_lib
 conn = st.connection("snowflake", ttl=os.getenv("SNOWFLAKE_CONNECTION_TTL", 3600))
 session = conn.session()
 
+# Label app-issued queries for cost attribution (V_DQ_COST_BY_COMPONENT, component = APP)
+try:
+    session.sql("""ALTER SESSION SET QUERY_TAG = '{"app":"DQ_FRAMEWORK","component":"APP"}'""").collect()
+except Exception:
+    pass
+
 # Read framework location from config table (single source of truth)
 # Falls back to defaults if config table is unreachable (e.g., first deploy)
 _DEFAULT_DB = "DQ_FRAMEWORK"

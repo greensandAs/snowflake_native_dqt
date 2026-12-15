@@ -48,11 +48,28 @@ def clean(v):
     return v
 
 
+def _cost_log(session, fw, anchor_type, component, dataset_id=None, run_id=None, rule_config_id=None, query_id=None):
+    """Best-effort: record an anchor query id for cost attribution (V1.6.0 views). Never raises."""
+    try:
+        if not query_id:
+            job = session.sql("SELECT 1").collect_nowait()
+            job.result()
+            query_id = job.query_id
+        session.sql(f"INSERT INTO {fw}.DQ_COST_QUERY_LOG (QUERY_ID, ANCHOR_TYPE, COMPONENT, DATASET_ID, RUN_ID, RULE_CONFIG_ID) "
+                    f"VALUES (?, ?, ?, TRY_TO_NUMBER(?), NULLIF(?, ''), TRY_TO_NUMBER(?))",
+                    params=[query_id, anchor_type, component, "" if dataset_id is None else str(dataset_id),
+                            "" if run_id is None else str(run_id), "" if rule_config_id is None else str(rule_config_id)]).collect()
+    except Exception as e:
+        print(f"cost log skipped: {e}")
+
+
 def main(session, P_DATASET_ID, P_USE_AI=True, P_MODEL="claude-sonnet-4-5", P_REPROFILE=False):
     ds_id = int(P_DATASET_ID)
     batch_id = uuid.uuid4().hex
     cfg = session.sql("SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM DQ_FRAMEWORK.METADATA.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()
     fw = f"{q_ident(cfg[0]['DQ_DB_NAME'])}.{q_ident(cfg[0]['DQ_SCHEMA_NAME'])}" if cfg else '"DQ_FRAMEWORK"."METADATA"'
+
+    _cost_log(session, fw, "ROOT", "AI_RECOMMEND", ds_id, batch_id)
 
     # ── 1. Latest profile (profile first if missing or requested) ──
     def latest_run():
@@ -255,10 +272,12 @@ def main(session, P_DATASET_ID, P_USE_AI=True, P_MODEL="claude-sonnet-4-5", P_RE
                 "required": ["expectation_name", "column", "kwargs_json", "severity", "rationale", "confidence"]}}},
             "required": ["review", "additions"]}}
         try:
-            raw = session.sql("SELECT AI_COMPLETE(model => ?, prompt => ?, "
-                              "model_parameters => {'temperature': 0, 'max_tokens': 8192}, "
-                              "response_format => PARSE_JSON(?)) AS R",
-                              params=[P_MODEL, prompt, json.dumps(schema)]).collect()[0]["R"]
+            ai_job = session.sql("SELECT AI_COMPLETE(model => ?, prompt => ?, "
+                                 "model_parameters => {'temperature': 0, 'max_tokens': 8192}, "
+                                 "response_format => PARSE_JSON(?)) AS R",
+                                 params=[P_MODEL, prompt, json.dumps(schema)]).collect_nowait()
+            raw = ai_job.result()[0]["R"]
+            _cost_log(session, fw, "AI", "AI_RECOMMEND", ds_id, batch_id, query_id=ai_job.query_id)
             out = json.loads(raw)
             review = {r["candidate_id"]: r for r in out.get("review", [])}
             for cnd in cands:

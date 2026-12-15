@@ -1,0 +1,181 @@
+# Changelog
+
+All changes made to deploy and sync the DQ Framework across Snowflake accounts.
+Apply the same steps in any other account to keep them in sync.
+
+## 2026-12-15 — Cost observability, orchestrator fix, demo setup (account `lt16645`)
+
+### Cost observability (new)
+
+Credits are attributed by **query ID**, not only by session tag: owner's-rights procedures can't
+`ALTER SESSION SET QUERY_TAG`, and session tags can't separate rules that run in parallel.
+
+| File | Change |
+|---|---|
+| `ddl_dml/V1.6.0__cost_observability.sql` | **New.** Table `DQ_COST_QUERY_LOG`; views `V_DQ_COST_EXECUTIONS`, `V_DQ_COST_BY_COMPONENT`, `V_DQ_COST_BY_RULE`, `V_DQ_AI_USAGE` (input/output tokens, AI credits), `V_DQ_APP_POOL_CREDITS` |
+| `procedures/R__sp_data_profiler.sql` | Logs a `ROOT` anchor (component `PROFILER`) |
+| `procedures/R__sp_recommend_dq_rules.sql` | Logs a `ROOT` anchor (`AI_RECOMMEND`) and the AI_COMPLETE query ID (`AI` anchor) |
+| `procedures/R__execute_dq_rules_master.sql` | Logs a `ROOT` anchor (`DQ_RUN`) and each rule handler CALL ID (`RULE` anchor) |
+| `ddl_dml/V1.4.0__scheduled_tasks.sql` | Generated tasks get `QUERY_TAG = {"app":"DQ_FRAMEWORK","component":"SCHEDULE",...}` |
+| `app/shared/db.py` | App session sets `QUERY_TAG = {"app":"DQ_FRAMEWORK","component":"APP"}` |
+| `app/pages/cost.py` | **New** "Cost" page (Observability group): KPIs by component, daily trend, top datasets, top rules, AI usage by model, compute-pool credits |
+| `app/streamlit_app.py`, `app/snowflake.yml` | Register the Cost page / add `pages/cost.py` to artifacts |
+
+Logging is best-effort: a failed cost-log insert never fails the DQ work.
+
+Grant required (run as `ACCOUNTADMIN`):
+```sql
+GRANT DATABASE ROLE SNOWFLAKE.USAGE_VIEWER TO ROLE DWHBI_DEVELOPER;
+```
+
+Limits: compute credits appear after up to ~8 h (`QUERY_ATTRIBUTION_HISTORY`), AI credits after
+minutes; warehouse idle time and cloud-services credits are not attributed; the compute pool is
+reported per pool only; runs before this change have no log rows.
+
+Verified here: AI usage (7,906 input / 2,196 output tokens, 0.034 credits) and compute-pool credits
+show in the views; compute rows pending the attribution delay.
+
+### Cost reporting moved to a Snowflake dashboard
+
+- **New** `dashboards/dq_cost.dash` ("DQ Framework Cost"), built on the V1.6.0 cost views:
+  scorecards (Profiler, AI recommend, DQ runs, App queries, App compute pool), daily credits by
+  component, top datasets, most expensive rules, AI usage by model, compute-pool trend, notes tile
+  with a link to the app.
+- Filters: cascading **Project → Dataset** (from `DQ_DATASET`) and **Date** range (default last 30 days).
+  App queries and the compute pool follow the date filter only (no dataset).
+- `app/pages/cost.py` (both app folders) now only points to the dashboard. Set `COST_DASHBOARD_URL`
+  after sharing the dashboard.
+- Viewers need SELECT on `DQ_FRAMEWORK.METADATA`, `SNOWFLAKE.USAGE_VIEWER`, and a warehouse
+  (dashboard queries run with the viewer's role).
+
+### `DATA QUALITY APP (EA)/` folder brought up to date with `app/`
+
+Workspace **Run** on `DATA QUALITY APP (EA)/streamlit_app.py` launched an old copy (no Recommend tab,
+Cost page, onboarding profiling or crash fixes). All code files were copied from `app/`; its own
+`snowflake.yml` keeps its title/warehouse/pool, with `artifacts` extended to every page and shared
+module. Keep both folders identical from now on (or use `app/` only).
+
+### Bug fix — Rules page crashed on a missing source table
+
+`app/pages/rules.py`: column lookups (`get_columns_with_types` for the arguments form, `get_columns`
+for recon source/target and the other-table picker) are now guarded. A missing or inaccessible
+table shows a warning instead of crashing the page. Triggered by dataset 9012 pointing to
+`PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER`, which isn't created (see Demo › Open).
+
+### Bug fix — orchestrator could not fetch rules
+
+`EXECUTE_DQ_RULES_MASTER` calls `.to_pandas()` but declared only `snowflake-snowpark-python`, so
+every run failed at `RULES_FETCHING` ("Optional dependency: 'pandas' is not installed").
+`PACKAGES` is now `('snowflake-snowpark-python[pandas]')`. **Apply in the other account too**
+(it may only work there by luck of the resolved package set).
+
+### Demo
+
+- `demo/03_run_and_results.sql`: removed the invalid `CALL ... EXECUTE_DQ_RULES_(901, 2);` line.
+- `PRISM_MDM_DEMO` created here via `demo/00`–`03` (owned by `DWHBI_DEVELOPER`). Dataset 9011
+  (PRODUCT_MASTER) runs and passes.
+- **Open:** in `demo/01_demo_data_pass.sql` the CUSTOMER tables (`CORE.MDM_CUSTOMER`,
+  `CONFORMED.CUSTOMER_MASTER`) are commented out, but the `COMMENT ON ... CUSTOMER_MASTER` lines
+  at the end are not, so the script errors there and dataset 9012 errors in every project run.
+  Left as-is (looks intentional/in progress) — uncomment the tables or the comment lines.
+
+## 2026-12-14 — AI rule recommender & onboarding (built in the other account, deployed here 2026-12-15)
+
+| Area | Change |
+|---|---|
+| `procedures/R__sp_data_profiler.sql` | Ported V2 profiler with fixes: no `overwrite` fallback (history wipe), 0–1 vs % alert-scale bug, config-driven paths, cheaper unique counts, top values (≤50 distinct), min/max length, column comments, PII masking of samples, Python 3.11, bound parameters, 1M-row sampling. New optional `P_SOURCE` param to profile an unregistered dataset; old 2-arg signature dropped |
+| `procedures/R__sp_recommend_dq_rules.sql` | **New.** Column grouping (ID/MEASURE/CATEGORICAL/TEXT/TEMPORAL/BOOLEAN), heuristic candidates incl. SCD recon detection for CORE/CONFORMED pairs, AI_COMPLETE (`claude-sonnet-4-5`, temp 0) with catalog-constrained JSON schema, validation (catalog, columns, required kwargs, duplicates), dry-run pass rate, rejection feedback |
+| `ddl_dml/V1.5.0__profiler_and_recommendations.sql` | Profiler tables + `DQ_RULE_RECOMMENDATIONS` |
+| `procedures/R__execute_dq_rules_master.sql` | Fixed escaping of backslashes/quotes when passing rule JSON to handlers |
+| `procedures/Handlers/R__sp_regex_*` | Escape backslashes in patterns (`CHR(92)`), so `\d`, `\s` work |
+| `app/pages/recommend.py`, `app/pages/rules.py` | **New** "Recommend" tab: profile → recommend → review/edit → accept/reject |
+| `app/pages/datasets.py` | Onboarding profiles first; inserts into `DQ_DATASET` only on success. Errors show failed step + run ID with an audit-log expander |
+| `demo/01`, `demo/02`, `demo/06_ai_recommend.sql` | Column/dataset descriptions for the AI; reset clears recommendations; replay script |
+
+## 2026-12-15 — Initial deployment to account `lt16645`
+
+### Account objects created (run as `ACCOUNTADMIN`)
+
+These match the names used in the primary account so `app/snowflake.yml` works unchanged.
+
+```sql
+CREATE ROLE IF NOT EXISTS DWHBI_DEVELOPER
+  COMMENT = 'DQ Framework developer/owner role (synced with other account)';
+GRANT ROLE DWHBI_DEVELOPER TO ROLE SYSADMIN;
+GRANT ROLE DWHBI_DEVELOPER TO USER ASLAM;
+
+CREATE WAREHOUSE IF NOT EXISTS DWHBI_DEVELOPER_WH
+  WAREHOUSE_SIZE = XSMALL AUTO_SUSPEND = 60 AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE;
+GRANT USAGE, OPERATE, MONITOR ON WAREHOUSE DWHBI_DEVELOPER_WH TO ROLE DWHBI_DEVELOPER;
+
+CREATE COMPUTE POOL IF NOT EXISTS DQM_COMPUTE_POOL_XS
+  MIN_NODES = 1 MAX_NODES = 1 INSTANCE_FAMILY = CPU_X64_XS
+  AUTO_SUSPEND_SECS = 300 AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE;
+GRANT USAGE, MONITOR ON COMPUTE POOL DQM_COMPUTE_POOL_XS TO ROLE DWHBI_DEVELOPER;
+
+GRANT CREATE DATABASE, EXECUTE TASK, EXECUTE MANAGED TASK ON ACCOUNT TO ROLE DWHBI_DEVELOPER;
+GRANT DATABASE ROLE SNOWFLAKE.CORTEX_USER TO ROLE DWHBI_DEVELOPER;  -- needed for AI rule recommendations
+```
+
+### Database (run as `DWHBI_DEVELOPER`, which owns it)
+
+```sql
+USE ROLE DWHBI_DEVELOPER;
+USE WAREHOUSE DWHBI_DEVELOPER_WH;
+CREATE DATABASE IF NOT EXISTS DQ_FRAMEWORK;
+CREATE SCHEMA IF NOT EXISTS DQ_FRAMEWORK.METADATA;
+CREATE SCHEMA IF NOT EXISTS DQ_FRAMEWORK.DQ_ERRORS;
+CREATE SCHEMA IF NOT EXISTS DQ_FRAMEWORK.APP;
+```
+
+### Backend scripts deployed (as `DWHBI_DEVELOPER`)
+
+Placeholders substituted: `{{framework_db}}` → `DQ_FRAMEWORK`, `{{framework_schema}}` → `METADATA`, `{{error_schema}}` → `DQ_ERRORS`.
+
+Order:
+1. `ddl_dml/V1.0.0` → `V1.5.0` (version order)
+2. `procedures/R__execute_dq_rules_master.sql`, `R__execute_dq_rules_project.sql`
+3. `procedures/R__sp_data_profiler.sql`, `R__sp_recommend_dq_rules.sql`
+   (note: `utility/deploy.py` does **not** include these two — run them manually)
+4. `procedures/Handlers/R__*.sql` (all 45)
+
+Result: 20 metadata tables, 51 procedures, 45 handler mappings, 26 expectations seeded.
+
+### Script issues found
+
+| File | Issue | Workaround used | Status in repo |
+|---|---|---|---|
+| `ddl_dml/V1.2.0__data_retention_policies.sql` | `SP_DATA_RETENTION_CLEANUP` body not wrapped in `$$`, so it fails in snow CLI / `deploy.py` (`unexpected '<EOF>'`) | Ran a temp copy with `AS $$ … END; $$;` | **Not fixed** |
+| `ddl_dml/V1.2.0__data_retention_policies.sql` | `TASK_DATA_RETENTION_CLEANUP` uses `WAREHOUSE = COMPUTE_WH`; `DWHBI_DEVELOPER` has no grant on it | Temp copy used `DWHBI_DEVELOPER_WH` | **Not fixed** |
+| `ddl_dml/V1.4.0__scheduled_tasks.sql` | Trailing grants target `DQ_DEVELOPER` / `DQ_APP_OWNER`, which don't exist in this account | Ignored — all objects before the grants were created; `DWHBI_DEVELOPER` owns the schema and has `EXECUTE TASK` | **Not fixed** |
+| `ddl_dml/V1.1.0__seed_metadata.sql` | Seeds 26 expectations while README lists 45 check types | None — compare with primary account / regenerate via `utility/gen_seed.py` | Open |
+
+The retention task was created **suspended**. To enable:
+```sql
+ALTER TASK DQ_FRAMEWORK.METADATA.TASK_DATA_RETENTION_CLEANUP RESUME;
+```
+
+### Code change
+
+- `app/snowflake.yml`: added `pages/recommend.py` to `artifacts` (it is imported by `pages/rules.py`; without it the Rules page fails on import). Warehouse, compute pool, and grants unchanged.
+- `DATA QUALITY APP (EA)/` folder: not modified.
+
+### Streamlit app deployed
+
+```bash
+cd app
+snow streamlit deploy --replace --role DWHBI_DEVELOPER --warehouse DWHBI_DEVELOPER_WH
+```
+
+- Object: `DQ_FRAMEWORK.APP.DQAPP_EA` (owner `DWHBI_DEVELOPER`)
+- Warehouse `DWHBI_DEVELOPER_WH`, compute pool `DQM_COMPUTE_POOL_XS`, runtime `SYSTEM$ST_CONTAINER_RUNTIME_PY3_11`
+
+### To sync the other account
+
+- [ ] Apply the `app/snowflake.yml` artifacts change (`pages/recommend.py`, `pages/cost.py`)
+- [ ] `GRANT DATABASE ROLE SNOWFLAKE.USAGE_VIEWER TO ROLE DWHBI_DEVELOPER;`
+- [ ] Deploy `ddl_dml/V1.6.0__cost_observability.sql`
+- [ ] Redeploy `R__sp_data_profiler`, `R__sp_recommend_dq_rules`, `R__execute_dq_rules_master` (cost logging + pandas fix) and `V1.4.0` (task QUERY_TAG)
+- [ ] Redeploy the app with `snow streamlit deploy --replace`
+- [ ] Open `dashboards/dq_cost.dash`, share it, and set `COST_DASHBOARD_URL` in `pages/cost.py`
+- [ ] Optionally fix V1.2 in the repo (`$$` wrapping, task warehouse) so both accounts deploy from identical scripts

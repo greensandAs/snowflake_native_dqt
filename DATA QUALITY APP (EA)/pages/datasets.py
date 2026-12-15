@@ -135,22 +135,52 @@ def page():
                         nid = int(session.sql(
                             f"SELECT COALESCE(MAX(DATASET_ID),0)+1 n FROM {FQN}.DQ_DATASET"
                         ).to_pandas()["N"][0])
-                        session.sql(
-                            f"INSERT INTO {FQN}.DQ_DATASET "
-                            f"(DATASET_ID,PROJECT_ID,DATASET_TYPE,DATASET_NAME,DATABASE_NAME,"
-                            f"SCHEMA_NAME,TABLE_NAME,CUSTOM_SQL,PRIMARY_KEY_COLUMNS,"
-                            f"DATASET_DESCRIPTION,CREATED_BY,CREATED_TIMESTAMP) "
-                            f"VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
-                            params=[nid, pid, d_type, d_name.strip().upper(),
-                                    (d_db or "").upper() or None,
-                                    (d_schema_val or "").upper() or None,
-                                    (d_table or "").upper() or None,
-                                    d_custom_sql or None, pk_json,
-                                    d_desc.strip().capitalize() or None],
-                        ).collect()
-                        st.success(f"\u2705  Dataset **{d_name.upper()}** created \u2014 ID {nid}")
-                        load_datasets.clear()
-                        st.session_state.ds_view = "list"
-                        st.rerun()
+                        ds_vals = {
+                            "DATASET_NAME": d_name.strip().upper(), "DATASET_TYPE": d_type,
+                            "DATABASE_NAME": (d_db or "").upper() or None,
+                            "SCHEMA_NAME": (d_schema_val or "").upper() or None,
+                            "TABLE_NAME": (d_table or "").upper() or None,
+                            "CUSTOM_SQL": d_custom_sql or None,
+                            "DATASET_DESCRIPTION": d_desc.strip().capitalize() or None,
+                        }
+                        # Final onboarding step: profile first; register the dataset only if profiling succeeds
+                        prof = None
+                        with st.spinner("Profiling dataset\u2026"):
+                            try:
+                                prof = json_lib.loads(session.sql(
+                                    f"CALL {FQN}.SP_DATA_PROFILER(?, 1000000, PARSE_JSON(?))",
+                                    params=[nid, json_lib.dumps(ds_vals)]).collect()[0][0])
+                            except Exception as call_err:
+                                st.error(f"\u274c  Profiling could not start \u2014 dataset not created: {call_err}")
+                        if prof is None:
+                            pass
+                        elif prof.get("status") != "SUCCESS":
+                            run_ref = prof.get("run_id") or "\u2014"
+                            st.error(f"\u274c  Profiling failed at step **{prof.get('step', 'UNKNOWN')}** \u2014 "
+                                     f"dataset not created: {prof.get('error') or prof.get('reason') or prof}"
+                                     f"  \n`run_id: {run_ref}`")
+                            if prof.get("run_id"):
+                                with st.expander("Profiler audit log for this run"):
+                                    st.dataframe(session.sql(
+                                        f"SELECT STEP, STATUS, MESSAGE, LOG_TIMESTAMP "
+                                        f"FROM {FQN}.PROFILER_AUDIT_LOGS WHERE RUN_ID = ? ORDER BY LOG_TIMESTAMP",
+                                        params=[prof["run_id"]]).to_pandas(),
+                                        use_container_width=True, hide_index=True)
+                        else:
+                            session.sql(
+                                f"INSERT INTO {FQN}.DQ_DATASET "
+                                f"(DATASET_ID,PROJECT_ID,DATASET_TYPE,DATASET_NAME,DATABASE_NAME,"
+                                f"SCHEMA_NAME,TABLE_NAME,CUSTOM_SQL,PRIMARY_KEY_COLUMNS,"
+                                f"DATASET_DESCRIPTION,CREATED_BY,CREATED_TIMESTAMP) "
+                                f"VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
+                                params=[nid, pid, d_type, ds_vals["DATASET_NAME"], ds_vals["DATABASE_NAME"],
+                                        ds_vals["SCHEMA_NAME"], ds_vals["TABLE_NAME"], ds_vals["CUSTOM_SQL"],
+                                        pk_json, ds_vals["DATASET_DESCRIPTION"]],
+                            ).collect()
+                            st.success(f"\u2705  Dataset **{d_name.upper()}** created \u2014 ID {nid} \u00b7 "
+                                       f"profiled {prof['columns']} columns over {prof['profiled_rows']:,} rows")
+                            load_datasets.clear()
+                            st.session_state.ds_view = "list"
+                            st.rerun()
                     except Exception as e:
                         st.error(f"\u274c  {e}")
