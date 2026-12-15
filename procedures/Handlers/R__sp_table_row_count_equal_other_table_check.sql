@@ -11,6 +11,7 @@ EXECUTE AS CALLER
 AS $$
 import datetime
 import json
+import re
 
 
 def main(session, RULE):
@@ -93,7 +94,7 @@ def main(session, RULE):
         else:
             audit("RULE_PARSING", "FAILED",
                   err="KWARGS must contain source_database/source_schema/source_table")
-            return failed_code
+            return error_code
 
         scd_type = int(kw.get("scd_type", 0) or 0)
         flag_col = kw.get("active_flag_col") or "IS_ACTIVE"
@@ -107,6 +108,28 @@ def main(session, RULE):
             pk = [c.strip() for c in pk.split(",") if c.strip()]
         keys_csv = ", ".join(pk)
         trimmed = ", ".join([f"COALESCE(TRIM({c}), 'NA')" for c in pk]) if pk else ""
+        # Business ID (subset of partition_keys) identifies the entity across versions; defaults to the first key
+        bid = kw.get("business_id_cols") or (pk[:1] if pk else [])
+        if isinstance(bid, str):
+            bid = [c.strip() for c in bid.split(",") if c.strip()]
+        bid = [c.upper() for c in bid]
+        attr_cols = [c for c in pk if c.upper() not in bid]
+
+        # Reject anything that is not a plain identifier (column names are interpolated into SQL)
+        ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+        bad = [c for c in list(pk) + list(bid) + [flag_col, core_date, conf_date, conf_insert_date_cfg]
+               if c is not None and not ident_re.match(str(c))]
+        bad += [p for p in (s_db, s_sch, s_tbl, src_db, src_sch, src_tbl) if p and '"' in str(p)]
+        if bad:
+            audit("RULE_PARSING", "FAILED", err=f"Invalid identifier(s) in KWARGS/dataset: {bad}")
+            return error_code
+        if scd_type in (1, 2) and not pk:
+            audit("RULE_PARSING", "FAILED", err=f"scd_type={scd_type} requires partition_keys")
+            return error_code
+
+        # DATA_SOURCE / TABLE_NAME labels written to DQ_RECON_RESULTS (template: 'MDM', conformed FQN)
+        source_label = kw.get("data_source") or source_label
+        conf_label = f"{src_db}.{src_sch}.{src_tbl}" if src_type == "TABLE" else ds_name
         audit("RULE_PARSING", "COMPLETED",
               msg=f"source={source_label}, scd_type={scd_type}, keys={keys_csv}")
     except Exception as e:
@@ -121,7 +144,7 @@ def main(session, RULE):
             "VALIDATION_ON, SRC_VALUE, CORE_VALUE, CONFORMED_VALUE, CONSUMPTION_VALUE, "
             "RESULT, VALIDATION_LOGIC, AUDIT_TIMESTAMP) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, CURRENT_TIMESTAMP())",
-            params=[run_id, ds_id, cfg_id, "CONFORMED", str(source_label), str(ds_name),
+            params=[run_id, ds_id, cfg_id, "CONFORMED", str(source_label), str(conf_label),
                     validation_on, str(core_val), str(conf_val), result,
                     "WHEN CORE_VALUE = CONFORMED_VALUE THEN PASS ELSE FAIL"]
         ).collect()
@@ -156,7 +179,8 @@ def main(session, RULE):
                   f"or set conformed_insert_date_col in KWARGS for accurate INACTIVE_COUNT.")
 
     # ─── 3. RECON MODE & PER-LAYER WATERMARKS ──────────────────────────────
-    recon_mode = (kw.get("recon_mode") or "incremental").strip().lower()
+    # latest_load (default): compare each layer's latest load snapshot, mirroring the client SCD template
+    recon_mode = (kw.get("recon_mode") or "latest_load").strip().lower()
 
     # Per-layer watermarks from the last successful run, stored in OBSERVED_VALUE as
     #   {"core_watermark": "<ts>", "conf_watermark": "<ts>"}
@@ -219,7 +243,73 @@ def main(session, RULE):
 
     # ─── 4. MAIN RECON LOGIC ─────────────────────────────────────────────────
     try:
-        if scd_type in (1, 2) and pk:
+        if recon_mode == "latest_load" and scd_type in (1, 2):
+            # CORE: latest row per key, restricted to the latest core load
+            core_latest = (
+                f"SELECT * FROM (SELECT * FROM {core_from} "
+                f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {keys_csv} ORDER BY {core_date} DESC) = 1) "
+                f"WHERE {core_date} = (SELECT MAX({core_date}) FROM {core_from})"
+            )
+            # CONFORMED: rows touched by the latest conformed load
+            conf_latest = (
+                f"SELECT * FROM {conf_from} "
+                f"WHERE {conf_date} = (SELECT MAX({conf_date}) FROM {conf_from})"
+            )
+
+            def latest_count(validation_on, flag_value=None):
+                cflag = f" AND {flag_col} = ?" if flag_value is not None else ""
+                fparams = [flag_value] if flag_value is not None else []
+                core_sql = (
+                    f"SELECT COUNT(*)::INT AS CNT FROM ({core_latest}) "
+                    f"WHERE ({trimmed}) IN (SELECT {trimmed} FROM ({conf_latest}) WHERE 1=1{cflag})"
+                )
+                conf_sql = f"SELECT COUNT(*)::INT AS CNT FROM ({conf_latest}) WHERE 1=1{cflag}"
+                cv = int(session.sql(core_sql, params=fparams).collect()[0]["CNT"])
+                ov = int(session.sql(conf_sql, params=fparams).collect()[0]["CNT"])
+                r = "PASS" if cv == ov else "FAIL"
+                write_recon(validation_on, cv, ov, r)
+                return cv, ov, r
+
+            if scd_type == 2:
+                # INACTIVE (insert/update-only SCD2): every business ID in the latest CORE load whose
+                # attributes changed vs its previous CORE version must expire exactly one CONFORMED row
+                # in the latest CONFORMED load. Expired rows carry the load timestamp.
+                bid_csv = ", ".join(bid)
+                if attr_cols:
+                    prev_cols = ", ".join([f"LAG({c}) OVER (PARTITION BY {bid_csv} ORDER BY {core_date}) AS PREV_{c}"
+                                           for c in attr_cols])
+                    changed = " OR ".join([f"NOT EQUAL_NULL(TRIM({c}), TRIM(PREV_{c}))" for c in attr_cols])
+                    exp_core_sql = (
+                        f"SELECT COUNT(*)::INT AS CNT FROM ("
+                        f"  SELECT {keys_csv}, {core_date}, "
+                        f"         LAG({core_date}) OVER (PARTITION BY {bid_csv} ORDER BY {core_date}) AS PREV_TS, "
+                        f"         {prev_cols} "
+                        f"  FROM (SELECT DISTINCT {keys_csv}, {core_date} FROM {core_from})) "
+                        f"WHERE {core_date} = (SELECT MAX({core_date}) FROM {core_from}) "
+                        f"AND PREV_TS IS NOT NULL AND ({changed})"
+                    )
+                    ic = int(session.sql(exp_core_sql).collect()[0]["CNT"])
+                else:
+                    ic = 0
+                io = int(session.sql(
+                    f"SELECT COUNT(*)::INT AS CNT FROM ({conf_latest}) WHERE {flag_col} = ?",
+                    params=[inactive_value]).collect()[0]["CNT"])
+                ir = "PASS" if ic == io else "FAIL"
+                write_recon("INACTIVE_COUNT", ic, io, ir)
+                ac, ao, ar = latest_count("ACTIVE_COUNT", active_value)
+                overall_pass = (ar == "PASS") and (ir == "PASS")
+                total, mism = ac + ic, abs(ac - ao) + abs(ic - io)
+                results_obj = {
+                    "inactive": {"core": ic, "conformed": io, "result": ir},
+                    "active": {"core": ac, "conformed": ao, "result": ar},
+                }
+            else:
+                cv, ov, r = latest_count("TOTAL_COUNT", None)
+                overall_pass = (r == "PASS")
+                total, mism = cv, abs(cv - ov)
+                results_obj = {"total": {"core": cv, "conformed": ov, "result": r}}
+
+        elif scd_type in (1, 2) and pk:
             core_dedup = (
                 f"SELECT * FROM {core_from} "
                 f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {keys_csv} "

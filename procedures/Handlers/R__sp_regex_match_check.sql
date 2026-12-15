@@ -213,7 +213,7 @@ BEGIN
     END IF;
 
     -- Pattern mismatch condition: value is null/blank or does not match regex (TRIM before checking)
-    v_where_clause_condition := ''"'' || v_column_nm || ''" IS NULL OR TRIM(CAST("'' || v_column_nm || ''" AS VARCHAR)) = '''''''' OR NOT REGEXP_LIKE(TRIM(CAST("'' || v_column_nm || ''" AS VARCHAR)), '''''' || v_regex_pattern || '''''')'';
+    v_where_clause_condition := ''"'' || v_column_nm || ''" IS NULL OR TRIM(CAST("'' || v_column_nm || ''" AS VARCHAR)) = '''''''' OR NOT REGEXP_LIKE(TRIM(CAST("'' || v_column_nm || ''" AS VARCHAR)), '''''' || REPLACE(REPLACE(v_regex_pattern, CHR(92), CHR(92)||CHR(92)), '''''''', '''''''''''') || '''''')'';
 
     v_sql := ''SELECT
                  COUNT(*) AS total_count,

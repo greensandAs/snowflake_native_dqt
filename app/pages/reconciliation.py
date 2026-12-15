@@ -98,8 +98,11 @@ def page():
             layer = str(r.get("LAYER") or "")
             validation = str(r.get("VALIDATION_ON") or "Row Count")
 
+            # Delta = gap between the two layers this check compares (e.g. CORE vs CONFORMED),
+            # i.e. the last two populated values in the Source -> Core -> Conformed -> Consumption chain
             try:
-                delta = abs(int(float(src)) - int(float(core))) if src != "\u2014" and core != "\u2014" else 0
+                vals = [int(float(v)) for v in (src, core, conf, cons) if v != "\u2014"]
+                delta = abs(vals[-1] - vals[-2]) if len(vals) >= 2 else 0
             except (ValueError, TypeError):
                 delta = 0
             delta_cls = "recon-delta-zero" if delta == 0 else "recon-delta-pos"

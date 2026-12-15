@@ -131,7 +131,8 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                 }
 
             sp_path = f"{FRAMEWORK_PATH}.{q_ident(sp_name)}"
-            rule_json = json.dumps(rc).replace("''", "\\''")
+            # Escape backslashes first, then quotes, so regex patterns and quoted values survive the SQL literal
+            rule_json = json.dumps(rc).replace("\\\\", "\\\\\\\\").replace("''", "\\\\''")
             call_sql = f"CALL {sp_path}(PARSE_JSON(''{rule_json}''))"
             start_time = datetime.datetime.now()
 

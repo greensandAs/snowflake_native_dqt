@@ -7,6 +7,7 @@ from shared.db import (session, FQN, get_databases, get_schemas, get_tables,
                        get_columns, get_columns_with_types, filter_cols_by_type)
 from shared.helpers import (empty_state, search_df, paginate, style_table,
                             render_stepper, sticky_header)
+from pages.recommend import render_recommend_tab
 
 
 def page():
@@ -62,7 +63,10 @@ def page():
         params=[ds_id]).to_pandas()["C"][0])
     render_stepper(ds_row["PROJECT_NAME"], r_dataset, rule_count)
 
-    tab_view, tab_add = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule"])
+    tab_view, tab_add, tab_rec = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule", "\u2728  Recommend"])
+
+    with tab_rec:
+        render_recommend_tab(ds_id, r_dataset, on_change=load_rules.clear)
 
     with tab_view:
         rules_df = load_rules(ds_id)
@@ -162,6 +166,8 @@ def page():
         if st.button("\u2728  Create Rule", use_container_width=True, type="primary"):
             if r_exp == RECON_EXP:
                 missing = ["SOURCE_TABLE"] if not kwargs_dict.get("source_table") else []
+                if kwargs_dict.get("scd_type") in (1, 2) and not kwargs_dict.get("partition_keys"):
+                    missing.append("BUSINESS / PARTITION KEYS")
             else:
                 missing = ([r["ARGUMENT_NAME"].upper()
                             for _, r in args_df.iterrows()
@@ -220,17 +226,33 @@ def _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset):
     kwargs_dict["source_database"] = (s_db or "").upper() or None
     kwargs_dict["source_schema"] = (s_sch or "").upper() or None
     kwargs_dict["source_table"] = (s_tbl or "").upper() or None
-    rc_mode = st.radio(
-        "Recon Mode",
-        ["Plain row-count equality", "SCD Type 1 (total dedup)", "SCD Type 2 (active/inactive)"],
-        horizontal=True, key="rc_mode")
-    scd = 1 if "Type 1" in rc_mode else (2 if "Type 2" in rc_mode else 0)
+    TYPE_OPTS = {
+        "Simple count": (0, "Total rows in source must equal total rows in target. No keys or dates used."),
+        "SCD Type 1": (1, "Target overwrites changes in place. Source is de-duplicated on business keys, then counts are compared."),
+        "SCD Type 2": (2, "Target keeps history with an active flag. Active and inactive counts are checked separately."),
+    }
+    rc_mode = st.radio("1. How does the target table store data?", list(TYPE_OPTS),
+                       index=2, horizontal=True, key="rc_mode")
+    scd, type_help = TYPE_OPTS[rc_mode]
+    st.caption(type_help)
     kwargs_dict["scd_type"] = scd
-    recon_mode = st.radio(
-        "Recon Scope",
-        ["Incremental (delta since last run)", "Full (entire table)"],
-        horizontal=True, key="rc_recon_mode")
-    kwargs_dict["recon_mode"] = "full" if "Full" in recon_mode else "incremental"
+
+    if scd in (1, 2):
+        SCOPE_OPTS = {
+            "Latest load": ("latest_load", "Compares only the most recent load on each side, "
+                                           "matching rows on business keys. Recommended."),
+            "All rows": ("full", "Compares the complete tables every run (counts only). "
+                                 "For SCD Type 2 only the active count is checked."),
+        }
+        scope = st.radio("2. Which rows should be compared?", list(SCOPE_OPTS),
+                         horizontal=True, key="rc_recon_mode")
+        kwargs_dict["recon_mode"], scope_help = SCOPE_OPTS[scope]
+        st.caption(scope_help)
+    else:
+        kwargs_dict["recon_mode"] = "full"
+    kwargs_dict["data_source"] = (st.text_input(
+        "Data Source label", value="MDM", key="rc_dsrc",
+        help="Shown as DATA_SOURCE in recon results (e.g. MDM)") or "").strip().upper() or None
     if scd in (1, 2):
         if col_list:
             pkeys = st.multiselect("Business / Partition Keys *", col_list, key="rc_pk")

@@ -1,0 +1,12 @@
+definition_version: 2
+entities:
+  streamlit_app:
+    type: streamlit
+    main_file: streamlit_app.py
+    title: "DATA QUALITY APP (EA)"
+    query_warehouse: "DWHBI_DEVELOPER_WH"
+    compute_pool: "DQM_COMPUTE_POOL_XS"
+    artifacts:
+      - pyproject.toml
+      - streamlit_app.py
+      - .streamlit/config.toml

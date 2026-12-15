@@ -1,0 +1,9 @@
+# Used only by warehouse runtime (container runtime uses pyproject.toml)
+name: sf_env
+channels:
+  - snowflake
+dependencies:
+  - streamlit=1.52.0
+  - snowflake-snowpark-python
+  - pandas
+  - altair

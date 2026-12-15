@@ -1,18 +1,17 @@
 # created-by: streamlit-in-workspaces; skill-version=1.0.0
 definition_version: 2
 entities:
-  streamlit_app:
+  DQM:
     type: streamlit
+    meta:
+      use_mixins:
+        - streamlit_shared
     identifier:
       database: DQ_FRAMEWORK
       schema: APP
       name: DQAPP_EA
-    title: DATA QUALITY APP (EA)
-    query_warehouse: DQ_APP_EARLY_WH
-    compute_pool: SYSTEM_COMPUTE_POOL_CPU
-    run_mode: SpcsOnly
-    execute_as: OWNER
-    main_file: streamlit_app.py
+mixins:
+  streamlit_shared:
     artifacts:
       - pyproject.toml
       - streamlit_app.py
@@ -32,3 +31,13 @@ entities:
       - pages/results.py
       - pages/reconciliation.py
       - pages/schedules.py
+    title: DATA QUALITY APP (EA)
+    query_warehouse: DWHBI_DEVELOPER_WH
+    compute_pool: DQM_COMPUTE_POOL_XS
+    runtime_name: SYSTEM$ST_CONTAINER_RUNTIME_PY3_11
+    execute_as: OWNER
+    grants:
+      - privilege: USAGE
+        role: DWHBI_DEVELOPER
+        with_grant_option: true
+    main_file: streamlit_app.py

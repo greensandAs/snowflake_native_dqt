@@ -184,7 +184,7 @@ BEGIN
         -- Dynamically build matching condition
         v_match_operator := CASE WHEN v_match_on = ''ANY'' THEN '' OR '' ELSE '' AND '' END;
         FOR i IN 0 TO ARRAY_SIZE(v_regex_list) - 1 DO
-            LET regex_escaped STRING := REPLACE(v_regex_list[i]::STRING, '''''''', '''''''''''');
+            LET regex_escaped STRING := REPLACE(REPLACE(v_regex_list[i]::STRING, CHR(92), CHR(92)||CHR(92)), '''''''', '''''''''''');
             v_regex_condition_parts := ARRAY_APPEND(v_regex_condition_parts, ''REGEXP_LIKE(CAST("'' || v_column_nm || ''" AS VARCHAR), '''''' || regex_escaped || '''''')'');
         END FOR;
         

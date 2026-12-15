@@ -213,7 +213,7 @@ BEGIN
     END IF;
 
     -- Pattern mismatch condition for NOT_MATCH: rows are "unexpected" IF they match the regex (treat blank as NULL)
-    v_where_clause_condition := ''"'' || v_column_nm || ''" IS NOT NULL AND TRIM(CAST("'' || v_column_nm || ''" AS VARCHAR)) <> '''''''' AND REGEXP_LIKE(TRIM(CAST("'' || v_column_nm || ''" AS VARCHAR)), '''''' || v_regex_pattern || '''''')'';
+    v_where_clause_condition := ''"'' || v_column_nm || ''" IS NOT NULL AND TRIM(CAST("'' || v_column_nm || ''" AS VARCHAR)) <> '''''''' AND REGEXP_LIKE(TRIM(CAST("'' || v_column_nm || ''" AS VARCHAR)), '''''' || REPLACE(REPLACE(v_regex_pattern, CHR(92), CHR(92)||CHR(92)), '''''''', '''''''''''') || '''''')'';
 
     v_sql := ''SELECT
                  COUNT(*) AS total_count,
