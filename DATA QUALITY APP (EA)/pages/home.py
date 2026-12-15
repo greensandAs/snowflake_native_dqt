@@ -7,9 +7,15 @@ from shared.db import session, FQN
 from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header
 from shared.charts import chart_donut
 
+# Shared Snowflake dashboard: dashboard/dq-cost.dash
+COST_DASHBOARD_URL = "https://app.snowflake.com/ibptmkf/cs15635/#/artifact/37b38972-a514-4fe6-8c07-c2397223a174"
+
 
 def page():
     sticky_header("Home", "Overview of data quality health")
+
+    st.link_button("\U0001f4b0  Open DQ cost dashboard", COST_DASHBOARD_URL,
+                   help="Credits and USD/INR cost by project, dataset and date")
 
     @st.cache_data(ttl=60)
     def dash_stats():

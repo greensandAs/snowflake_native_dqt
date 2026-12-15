@@ -8,6 +8,7 @@ from shared.db import (session, FQN, get_databases, get_schemas, get_tables,
 from shared.helpers import (empty_state, search_df, paginate, style_table,
                             render_stepper, sticky_header)
 from pages.recommend import render_recommend_tab
+from pages.reuse import render_reuse_tab
 
 
 def _safe_columns(db, sch, tbl):
@@ -72,10 +73,14 @@ def page():
         params=[ds_id]).to_pandas()["C"][0])
     render_stepper(ds_row["PROJECT_NAME"], r_dataset, rule_count)
 
-    tab_view, tab_add, tab_rec = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule", "\u2728  Recommend"])
+    tab_view, tab_add, tab_rec, tab_reuse = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule",
+                                                     "\u2728  Recommend", "\u267b\ufe0f  Reuse rules"])
 
     with tab_rec:
         render_recommend_tab(ds_id, r_dataset, on_change=load_rules.clear)
+
+    with tab_reuse:
+        render_reuse_tab(ds_id, r_dataset, on_change=load_rules.clear)
 
     with tab_view:
         rules_df = load_rules(ds_id)

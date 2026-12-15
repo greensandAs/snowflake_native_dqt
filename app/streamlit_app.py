@@ -24,11 +24,11 @@ from pages.home import page as home_page
 from pages.projects import page as projects_page
 from pages.datasets import page as datasets_page
 from pages.rules import page as rules_page
+from pages.library import page as library_page
 from pages.jobs import page as jobs_page
 from pages.results import page as results_page
 from pages.reconciliation import page as recon_page
 from pages.schedules import page as schedules_page
-from pages.cost import page as cost_page
 
 # ── Page registry ──
 PAGE_MAP = {
@@ -36,20 +36,20 @@ PAGE_MAP = {
     "\U0001f4c1 Projects": projects_page,
     "\U0001f4e6 Datasets": datasets_page,
     "\u2699\ufe0f Rules": rules_page,
+    "\U0001f4da Rule Library": library_page,
     "\U0001f680 Jobs": jobs_page,
     "\U0001f4ca Results": results_page,
     "\U0001f504 Reconciliation": recon_page,
     "\u23f0 Schedules": schedules_page,
-    "\U0001f4b0 Cost": cost_page,
 }
 
 # Grouped navigation definition
 NAV_GROUPS = [
     ("", ["\U0001f3e0 Home"]),
-    ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules"]),
+    ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules",
+                       "\U0001f4da Rule Library"]),
     ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
     ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
-    ("Observability", ["\U0001f4b0 Cost"]),
 ]
 
 # ── Sidebar ──

@@ -35,6 +35,16 @@ reported per pool only; runs before this change have no log rows.
 Verified here: AI usage (7,906 input / 2,196 output tokens, 0.034 credits) and compute-pool credits
 show in the views; compute rows pending the attribution delay.
 
+### Cost dashboard linked from Home; Cost page removed
+
+- Dashboard is now `dashboard/dq-cost.dash` (shared artifact
+  https://app.snowflake.com/ibptmkf/cs15635/#/artifact/37b38972-a514-4fe6-8c07-c2397223a174).
+  Adds sparklines on credit KPIs, and USD/INR cost cards plus a COST column using this account's
+  compute rate from `ORGANIZATION_USAGE.RATE_SHEET_DAILY` and an *INR per USD* control.
+- `pages/cost.py` removed from both app folders (nav entry and `snowflake.yml` artifact too).
+- `pages/home.py`: "Open DQ cost dashboard" button (`COST_DASHBOARD_URL`). **The other account
+  needs its own dashboard artifact URL here** — artifact links are account-specific.
+
 ### Cost reporting moved to a Snowflake dashboard
 
 - **New** `dashboards/dq_cost.dash` ("DQ Framework Cost"), built on the V1.6.0 cost views:
@@ -177,5 +187,5 @@ snow streamlit deploy --replace --role DWHBI_DEVELOPER --warehouse DWHBI_DEVELOP
 - [ ] Deploy `ddl_dml/V1.6.0__cost_observability.sql`
 - [ ] Redeploy `R__sp_data_profiler`, `R__sp_recommend_dq_rules`, `R__execute_dq_rules_master` (cost logging + pandas fix) and `V1.4.0` (task QUERY_TAG)
 - [ ] Redeploy the app with `snow streamlit deploy --replace`
-- [ ] Open `dashboards/dq_cost.dash`, share it, and set `COST_DASHBOARD_URL` in `pages/cost.py`
+- [ ] Open `dashboard/dq-cost.dash`, save/share it in that account, and set `COST_DASHBOARD_URL` in `pages/home.py` to its artifact link
 - [ ] Optionally fix V1.2 in the repo (`$$` wrapping, task warehouse) so both accounts deploy from identical scripts

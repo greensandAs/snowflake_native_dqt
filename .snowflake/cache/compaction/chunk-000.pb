@@ -1,4 +1,1424 @@
 
+Ǫ
+app/pages/rules.py��# Rule configuration page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import json as json_lib
+from shared.db import (session, FQN, get_databases, get_schemas, get_tables,
+                       get_columns, get_columns_with_types, filter_cols_by_type)
+from shared.helpers import (empty_state, search_df, paginate, style_table,
+                            render_stepper, sticky_header)
+from pages.recommend import render_recommend_tab
+from pages.reuse import render_reuse_tab
+
+
+def _safe_columns(db, sch, tbl):
+    """Column list for a table, or [] with a warning if it doesn't exist / isn't accessible."""
+    try:
+        return get_columns(db, sch, tbl)
+    except Exception as e:
+        st.warning(f"Table {db}.{sch}.{tbl} is not accessible: {str(e).splitlines()[0][:200]}")
+        return []
+
+
+def page():
+    sticky_header("Configuration &rsaquo; Rules", "Configure DQ rule checks")
+
+    @st.cache_data(ttl=60)
+    def load_datasets_for_rules():
+        return session.sql(
+            f"SELECT d.DATASET_ID,d.DATASET_NAME,d.DATABASE_NAME,d.SCHEMA_NAME,"
+            f"d.TABLE_NAME,d.DATASET_TYPE,COALESCE(p.PROJECT_NAME,'\u2014') AS PROJECT_NAME "
+            f"FROM {FQN}.DQ_DATASET d "
+            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
+            f"ORDER BY d.DATASET_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_expectations():
+        return session.sql(
+            f"SELECT EXPECTATION_ID,VALIDATION_NAME,DESCRIPTION,DIMENSION,"
+            f"CHECK_TYPE,CHECK_LEVEL,EXPECTED_DATATYPE "
+            f"FROM {FQN}.DQ_EXPECTATION_MASTER WHERE IS_ACTIVE='Y' ORDER BY VALIDATION_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_exp_args(eid):
+        return session.sql(
+            f"SELECT ARGUMENT_NAME,ARGUMENT_TYPE,ARGUMENT_DESC,IS_MANDATORY,"
+            f"DEFAULT_VALUE,HELP_TEXT FROM {FQN}.DQ_EXPECTATION_ARGUMENTS "
+            f"WHERE EXPECTATION_ID=?", params=[int(eid)]
+        ).to_pandas()
+
+    @st.cache_data(ttl=30)
+    def load_rules(dsid):
+        return session.sql(
+            f"SELECT RULE_CONFIG_ID,EXPECTATION_NAME,COLUMN_NAME,KWARGS,"
+            f"DIMENSION,SEVERITY,IS_ACTIVE FROM {FQN}.DQ_RULE_CONFIG "
+            f"WHERE DATASET_ID=? ORDER BY RULE_CONFIG_ID", params=[int(dsid)]
+        ).to_pandas()
+
+    ds_df = load_datasets_for_rules()
+    if ds_df.empty:
+        empty_state("\U0001f4e6", "No datasets found", "Create a dataset before configuring rules.")
+        return
+
+    ds_opts = dict(zip(ds_df["DATASET_NAME"], ds_df["DATASET_ID"]))
+    r_dataset = st.selectbox("Dataset", list(ds_opts.keys()),
+                             help="Select a dataset to view or add rules")
+    ds_id = int(ds_opts[r_dataset])
+    ds_row = ds_df[ds_df["DATASET_ID"] == ds_id].iloc[0]
+
+    rule_count = int(session.sql(
+        f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=?",
+        params=[ds_id]).to_pandas()["C"][0])
+    render_stepper(ds_row["PROJECT_NAME"], r_dataset, rule_count)
+
+    tab_view, tab_add, tab_rec, tab_reuse = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule",
+                                                     "\u2728  Recommend", "\u267b\ufe0f  Reuse rules"])
+
+    with tab_rec:
+        render_recommend_tab(ds_id, r_dataset, on_change=load_rules.clear)
+
+    with tab_reuse:
+        render_reuse_tab(ds_id, r_dataset, on_change=load_rules.clear)
+
+    with tab_view:
+        rules_df = load_rules(ds_id)
+        if rules_df.empty:
+            empty_state("\u2705", "No rules yet",
+                        f"Dataset \u201c{r_dataset}\u201d has no validation rules configured.",
+                        "\u2192  Open the \u2018\u2795  Add Rule\u2019 tab above to create your first rule.")
+        else:
+            bar_l, bar_r = st.columns([5, 1])
+            with bar_l:
+                srch_r = st.text_input("\U0001f50d  Search rules\u2026",
+                                       label_visibility="collapsed", key="r_search")
+            with bar_r:
+                with st.popover("\u2699\ufe0f  Filters", use_container_width=True):
+                    fs = st.multiselect("Severity", ["CRITICAL", "HIGH", "MEDIUM", "LOW"], key="rf_sev")
+                    fx = st.multiselect("Status", ["Active", "Inactive"], key="rf_stat")
+                    fd = st.multiselect("Dimension", sorted(rules_df["DIMENSION"].dropna().unique()), key="rf_dim")
+                    fc = st.multiselect("Column", sorted(rules_df["COLUMN_NAME"].dropna().unique()), key="rf_col")
+
+            disp = rules_df.copy()
+            if fs: disp = disp[disp["SEVERITY"].isin(fs)]
+            if fx: disp = disp[disp["IS_ACTIVE"].isin(
+                [{"Active": True, "Inactive": False}[s] for s in fx])]
+            if fd: disp = disp[disp["DIMENSION"].isin(fd)]
+            if fc: disp = disp[disp["COLUMN_NAME"].isin(fc)]
+            disp = search_df(disp, srch_r)
+            st.caption(f"{len(disp)} of {len(rules_df)} rules")
+            page_df = paginate(disp, "rules")
+            st.dataframe(style_table(page_df), use_container_width=True, hide_index=True,
+                column_config={
+                    "RULE_CONFIG_ID":   st.column_config.NumberColumn("ID", width=55),
+                    "EXPECTATION_NAME": st.column_config.TextColumn("Expectation", width=200),
+                    "COLUMN_NAME":      st.column_config.TextColumn("Column", width=130),
+                    "DIMENSION":        st.column_config.TextColumn("Dimension", width=120),
+                    "SEVERITY":         st.column_config.TextColumn("Severity", width=90),
+                    "IS_ACTIVE":        st.column_config.CheckboxColumn("Active", width=65),
+                    "KWARGS":           st.column_config.TextColumn("Config", width=200),
+                })
+
+    with tab_add:
+        exp_df = load_expectations()
+        if exp_df.empty:
+            st.warning("\u26a0\ufe0f  No active expectations found \u2014 contact administrator.")
+            return
+
+        st.markdown('<div class="card"><div class="card-title">\U0001f3af  Choose Expectation</div>',
+                    unsafe_allow_html=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            dims = sorted(exp_df["DIMENSION"].dropna().unique().tolist())
+            r_dim = st.selectbox("Quality Dimension *", dims)
+        with c2:
+            fexp = exp_df[exp_df["DIMENSION"] == r_dim]
+            exp_opts = dict(zip(fexp["VALIDATION_NAME"], fexp["EXPECTATION_ID"]))
+            r_exp = st.selectbox("Expectation *", list(exp_opts.keys()))
+
+        eid = int(exp_opts[r_exp])
+        exp_row = fexp[fexp["EXPECTATION_ID"] == eid].iloc[0]
+        if exp_row["DESCRIPTION"]:
+            st.info(f"\U0001f4d6  {exp_row['DESCRIPTION']}")
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        st.markdown('<div class="card"><div class="card-title">\u2699\ufe0f  Arguments</div>',
+                    unsafe_allow_html=True)
+        args_df = load_exp_args(eid)
+        col_list = []
+        if (ds_row["DATASET_TYPE"] == "TABLE"
+                and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"]):
+            try:
+                col_type_map = get_columns_with_types(
+                    ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
+            except Exception as e:
+                st.warning(f"Source table {ds_row['DATABASE_NAME']}.{ds_row['SCHEMA_NAME']}."
+                           f"{ds_row['TABLE_NAME']} is not accessible, so its columns can't be listed: "
+                           f"{str(e).splitlines()[0][:200]}")
+                col_type_map = {}
+            col_list = filter_cols_by_type(
+                col_type_map, exp_row.get("EXPECTED_DATATYPE", "ALL"))
+
+        kwargs_dict = {}
+        RECON_EXP = "expect_table_row_count_to_equal_other_table"
+        SRCFILE_EXP = "expect_table_row_count_to_equal_source_file"
+
+        if r_exp == RECON_EXP:
+            _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset)
+        elif r_exp == SRCFILE_EXP:
+            _render_srcfile_args(kwargs_dict, ds_row, r_dataset)
+        elif not args_df.empty:
+            _render_generic_args(args_df, kwargs_dict, col_list, ds_df, r_dataset)
+        else:
+            st.caption("No arguments required for this expectation.")
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        st.markdown('<div class="card"><div class="card-title">\U0001f3f7\ufe0f  Rule Settings</div>',
+                    unsafe_allow_html=True)
+        s1, s2 = st.columns(2)
+        with s1: r_sev = st.selectbox("Severity *", ["CRITICAL", "HIGH", "MEDIUM", "LOW"])
+        with s2: r_act = st.checkbox("Enable Immediately", value=True)
+        r_desc = st.text_area("Rule Description",
+                              placeholder="Why this validation matters\u2026", height=80)
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        if st.button("\u2728  Create Rule", use_container_width=True, type="primary"):
+            if r_exp == RECON_EXP:
+                missing = ["SOURCE_TABLE"] if not kwargs_dict.get("source_table") else []
+                if kwargs_dict.get("scd_type") in (1, 2) and not kwargs_dict.get("partition_keys"):
+                    missing.append("BUSINESS / PARTITION KEYS")
+            else:
+                missing = ([r["ARGUMENT_NAME"].upper()
+                            for _, r in args_df.iterrows()
+                            if r["IS_MANDATORY"] and not kwargs_dict.get(r["ARGUMENT_NAME"])]
+                           if not args_df.empty else [])
+            if missing:
+                st.error(f"\u274c  Missing required arguments: {', '.join(missing)}")
+            else:
+                try:
+                    kw_json = json_lib.dumps(kwargs_dict) if kwargs_dict else None
+                    col_name = (kwargs_dict.get("column")
+                                or kwargs_dict.get("column_name")
+                                or kwargs_dict.get("COLUMN"))
+                    if not col_name:
+                        parts = [v for k, v in kwargs_dict.items()
+                                 if k.lower() in ("column_a", "column_b") and v]
+                        col_name = ",".join(parts) if parts else None
+                    nid = int(session.sql(
+                        f"SELECT COALESCE(MAX(RULE_CONFIG_ID),0)+1 n "
+                        f"FROM {FQN}.DQ_RULE_CONFIG"
+                    ).to_pandas()["N"][0])
+                    session.sql(
+                        f"INSERT INTO {FQN}.DQ_RULE_CONFIG "
+                        f"(RULE_CONFIG_ID,EXPECTATION_ID,DATASET_ID,EXPECTATION_NAME,"
+                        f"EXPECTATION_TYPE,CHECK_TYPE,KWARGS,DIMENSION,COLUMN_NAME,"
+                        f"RULE_DESCRIPTION,SEVERITY,IS_ACTIVE,CREATED_BY,CREATED_TIMESTAMP) "
+                        f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
+                        params=[nid, eid, ds_id, r_exp.upper(),
+                                str(exp_row["CHECK_TYPE"]).upper(),
+                                str(exp_row["CHECK_TYPE"]).upper(),
+                                kw_json, r_dim.upper(),
+                                col_name.upper() if col_name else None,
+                                r_desc.strip().capitalize() or None,
+                                r_sev.upper(), r_act],
+                    ).collect()
+                    st.success(f"\u2705  Rule **{r_exp.upper()}** created \u2014 ID {nid}")
+                    load_rules.clear()
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"\u274c  {e}")
+
+
+def _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset):
+    st.caption(f"\U0001f3af  Target (validated) = **{r_dataset}** \u00b7 pick the SOURCE table below.")
+    sc1, sc2, sc3 = st.columns(3)
+    with sc1:
+        s_db = st.selectbox("Source Database *", get_databases(), key="rc_sdb")
+    with sc2:
+        s_sch = st.selectbox("Source Schema *",
+                             get_schemas(s_db) if s_db else [], key="rc_ssch")
+    with sc3:
+        src_tbls = get_tables(s_db, s_sch) if s_db and s_sch else []
+        if s_db == ds_row["DATABASE_NAME"] and s_sch == ds_row["SCHEMA_NAME"]:
+            src_tbls = [t for t in src_tbls if t != ds_row["TABLE_NAME"]]
+        s_tbl = st.selectbox("Source Table *", src_tbls, key="rc_stbl")
+    kwargs_dict["source_database"] = (s_db or "").upper() or None
+    kwargs_dict["source_schema"] = (s_sch or "").upper() or None
+    kwargs_dict["source_table"] = (s_tbl or "").upper() or None
+    TYPE_OPTS = {
+        "Simple count": (0, "Total rows in source must equal total rows in target. No keys or dates used."),
+        "SCD Type 1": (1, "Target overwrites changes in place. Source is de-duplicated on business keys, then counts are compared."),
+        "SCD Type 2": (2, "Target keeps history with an active flag. Active and inactive counts are checked separately."),
+    }
+    rc_mode = st.radio("1. How does the target table store data?", list(TYPE_OPTS),
+                       index=2, horizontal=True, key="rc_mode")
+    scd, type_help = TYPE_OPTS[rc_mode]
+    st.caption(type_help)
+    kwargs_dict["scd_type"] = scd
+
+    if scd in (1, 2):
+        SCOPE_OPTS = {
+            "Latest load": ("latest_load", "Compares only the most recent load on each side, "
+                                           "matching rows on business keys. Recommended."),
+            "All rows": ("full", "Compares the complete tables every run (counts only). "
+                                 "For SCD Type 2 only the active count is checked."),
+        }
+        scope = st.radio("2. Which rows should be compared?", list(SCOPE_OPTS),
+                         horizontal=True, key="rc_recon_mode")
+        kwargs_dict["recon_mode"], scope_help = SCOPE_OPTS[scope]
+        st.caption(scope_help)
+    else:
+        kwargs_dict["recon_mode"] = "full"
+    kwargs_dict["data_source"] = (st.text_input(
+        "Data Source label", value="MDM", key="rc_dsrc",
+        help="Shown as DATA_SOURCE in recon results (e.g. MDM)") or "").strip().upper() or None
+    if scd in (1, 2):
+        if col_list:
+            pkeys = st.multiselect("Business / Partition Keys *", col_list, key="rc_pk")
+            kwargs_dict["partition_keys"] = [k.upper() for k in pkeys]
+        else:
+            pk_txt = st.text_input("Business / Partition Keys * (comma-separated)", key="rc_pk_txt")
+            kwargs_dict["partition_keys"] = [k.strip().upper() for k in pk_txt.split(",") if k.strip()]
+        src_cols = _safe_columns(s_db, s_sch, s_tbl) if (s_db and s_sch and s_tbl) else []
+        tgt_cols = (_safe_columns(ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
+                    if ds_row["DATASET_TYPE"] == "TABLE"
+                    and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"] else [])
+
+        def _date_idx(cols, default):
+            return cols.index(default) if default in cols else 0
+
+        d1, d2 = st.columns(2)
+        with d1:
+            if src_cols:
+                kwargs_dict["core_insert_date_col"] = st.selectbox(
+                    "Source Date Col", src_cols,
+                    index=_date_idx(src_cols, "INSERT_DATE_TIME"), key="rc_cdate").upper()
+            else:
+                kwargs_dict["core_insert_date_col"] = (st.text_input(
+                    "Source Date Col", value="INSERT_DATE_TIME", key="rc_cdate") or "INSERT_DATE_TIME").upper()
+        with d2:
+            if tgt_cols:
+                kwargs_dict["conformed_update_date_col"] = st.selectbox(
+                    "Comparison Date Col", tgt_cols,
+                    index=_date_idx(tgt_cols, "UPDATE_DATE_TIME"), key="rc_udate").upper()
+            else:
+                kwargs_dict["conformed_update_date_col"] = (st.text_input(
+                    "Comparison Date Col", value="UPDATE_DATE_TIME", key="rc_udate") or "UPDATE_DATE_TIME").upper()
+        if scd == 2:
+            f1, f2, f3 = st.columns(3)
+            with f1:
+                kwargs_dict["active_flag_col"] = (st.text_input(
+                    "Active Flag Col", value="IS_ACTIVE", key="rc_flagc") or "IS_ACTIVE").upper()
+            with f2:
+                kwargs_dict["active_value"] = st.text_input("Active Value", value="Y", key="rc_av") or "Y"
+            with f3:
+                kwargs_dict["inactive_value"] = st.text_input("Inactive Value", value="N", key="rc_iv") or "N"
+
+
+def _render_srcfile_args(kwargs_dict, ds_row, r_dataset):
+    st.caption(f"\U0001f3af  Validates CORE table **{r_dataset}** against source-file counts "
+               f"recorded in an audit-control table.")
+    DEF_DB, DEF_SCH, DEF_TBL = "PRISM_META_PROD", "META", "AUDIT_CONTROL"
+
+    def _sel_idx(opts, default):
+        return opts.index(default) if default in opts else 0
+
+    dbs = get_databases()
+    a1, a2, a3 = st.columns(3)
+    with a1:
+        a_db = st.selectbox("Audit Database", dbs, index=_sel_idx(dbs, DEF_DB), key="sf_db")
+    with a2:
+        a_schs = get_schemas(a_db) if a_db else []
+        a_sch = st.selectbox("Audit Schema", a_schs, index=_sel_idx(a_schs, DEF_SCH), key="sf_sch")
+    with a3:
+        a_tbls = get_tables(a_db, a_sch) if a_db and a_sch else []
+        a_tbl = st.selectbox("Audit Table", a_tbls, index=_sel_idx(a_tbls, DEF_TBL), key="sf_tbl")
+    if a_db and a_sch and a_tbl:
+        kwargs_dict["audit_control_table"] = f"{a_db}.{a_sch}.{a_tbl}".upper()
+
+    a_cols = _safe_columns(a_db, a_sch, a_tbl) if (a_db and a_sch and a_tbl) else []
+    cc1, cc2 = st.columns(2)
+    with cc1:
+        if a_cols:
+            kwargs_dict["source_count_col"] = st.selectbox(
+                "Source Count Column", a_cols,
+                index=_sel_idx(a_cols, "NUMBER_OF_RECORDS_SOURCE"), key="sf_srccol").upper()
+        else:
+            kwargs_dict["source_count_col"] = (st.text_input(
+                "Source Count Column", value="NUMBER_OF_RECORDS_SOURCE",
+                key="sf_srccol") or "NUMBER_OF_RECORDS_SOURCE").upper()
+    with cc2:
+        if a_cols:
+            kwargs_dict["target_count_col"] = st.selectbox(
+                "Target (CORE) Count Column", a_cols,
+                index=_sel_idx(a_cols, "NUMBER_OF_RECORDS_TARGET"), key="sf_tgtcol").upper()
+        else:
+            kwargs_dict["target_count_col"] = (st.text_input(
+                "Target (CORE) Count Column", value="NUMBER_OF_RECORDS_TARGET",
+                key="sf_tgtcol") or "NUMBER_OF_RECORDS_TARGET").upper()
+
+
+def _render_generic_args(args_df, kwargs_dict, col_list, ds_df, r_dataset):
+    arg_rows = list(args_df.iterrows())
+    for i in range(0, len(arg_rows), 2):
+        cols = st.columns(2)
+        for j, col_ctx in enumerate(cols):
+            if i + j >= len(arg_rows):
+                break
+            _, arg = arg_rows[i + j]
+            aname = arg["ARGUMENT_NAME"]
+            atype = str(arg["ARGUMENT_TYPE"] or "str").lower()
+            mand = arg["IS_MANDATORY"]
+            defv = str(arg["DEFAULT_VALUE"] or "").strip()
+            help_t = str(arg["HELP_TEXT"] or "").strip()
+            desc = str(arg["ARGUMENT_DESC"] or "").strip()
+            label = f"{aname.upper()} {'*' if mand else ''}"
+            is_col = aname.lower() in ("column", "column_a", "column_b") and col_list
+            is_cols = aname.lower() in ("column_set", "column_list", "columns") and col_list
+            is_bool = "bool" in atype
+            is_num = any(t in atype for t in ("int", "float", "number", "comparable"))
+            is_pct = "mostly" in aname.lower()
+            is_list = any(t in atype for t in ("list", "set"))
+            is_other_ds = aname.lower() == "other_dataset_name"
+            with col_ctx:
+                if is_other_ds:
+                    other_opts = [n for n in ds_df["DATASET_NAME"].tolist() if n != r_dataset]
+                    v = st.selectbox(label, [""] + other_opts, key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v or None
+                elif is_cols:
+                    v = st.multiselect(label, col_list, key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v or None
+                elif is_col:
+                    v = st.selectbox(label, [""] + col_list, key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v or None
+                elif is_bool:
+                    v = st.selectbox(label, ["TRUE", "FALSE"],
+                                     index=0 if defv.lower() in ("true", "1") else 1,
+                                     key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v == "TRUE"
+                elif is_pct:
+                    v = st.number_input(label, 0.0, 1.0,
+                                        float(defv) if defv else 1.0,
+                                        step=0.01, format="%.2f",
+                                        key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v
+                elif is_num:
+                    v = st.number_input(label, value=float(defv) if defv else 0.0,
+                                        key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v
+                elif is_list:
+                    v = st.text_input(label, value=defv, key=f"a_{aname}",
+                                      help=desc, placeholder=help_t or "Comma-separated values")
+                    kwargs_dict[aname] = (
+                        "[" + ",".join(f"'{x.strip()}'" for x in v.split(",") if x.strip()) + "]"
+                        if v else None
+                    )
+                else:
+                    v = st.text_input(label, value=defv, key=f"a_{aname}",
+                                      help=desc, placeholder=help_t)
+                    kwargs_dict[aname] = v or None
+*
+���� 8c4151f17472876e14047a546854aa38
+�)
+app/streamlit_app.py�(# DQ Framework multi-page Streamlit app entry point
+
+import streamlit as st
+import sys
+import os
+
+# Ensure app directory is on the import path for shared/ and pages/
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+st.set_page_config(
+    page_title="DQ Framework",
+    page_icon="\U0001f3af",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── Inject fonts + CSS ──
+from shared.style import inject_fonts, inject_css
+inject_fonts()
+inject_css()
+
+# ── Import pages ──
+from pages.home import page as home_page
+from pages.projects import page as projects_page
+from pages.datasets import page as datasets_page
+from pages.rules import page as rules_page
+from pages.library import page as library_page
+from pages.jobs import page as jobs_page
+from pages.results import page as results_page
+from pages.reconciliation import page as recon_page
+from pages.schedules import page as schedules_page
+
+# ── Page registry ──
+PAGE_MAP = {
+    "\U0001f3e0 Home": home_page,
+    "\U0001f4c1 Projects": projects_page,
+    "\U0001f4e6 Datasets": datasets_page,
+    "\u2699\ufe0f Rules": rules_page,
+    "\U0001f4da Rule Library": library_page,
+    "\U0001f680 Jobs": jobs_page,
+    "\U0001f4ca Results": results_page,
+    "\U0001f504 Reconciliation": recon_page,
+    "\u23f0 Schedules": schedules_page,
+}
+
+# Grouped navigation definition
+NAV_GROUPS = [
+    ("", ["\U0001f3e0 Home"]),
+    ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules",
+                       "\U0001f4da Rule Library"]),
+    ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
+    ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
+]
+
+# ── Sidebar ──
+with st.sidebar:
+    # Gradient logo badge
+    st.markdown("""
+    <div class="sidebar-logo">
+      <div class="logo-badge">
+        <div class="logo-icon">\U0001f6e1</div>
+        <div>
+          <div class="logo-text">DATA QUALITY APP</div>
+          <div class="logo-sub">Tiger Analytics</div>
+        </div>
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+    # Initialize page state
+    if "page" not in st.session_state:
+        st.session_state.page = "\U0001f3e0 Home"
+
+    # Grouped button navigation
+    for _grp_label, _items in NAV_GROUPS:
+        if _grp_label:
+            st.markdown(
+                f'<div class="nav-section-label">{_grp_label}</div>',
+                unsafe_allow_html=True,
+            )
+        for _item in _items:
+            _active = st.session_state.page == _item
+            if st.button(
+                _item,
+                key=f"nav_{_item}",
+                use_container_width=True,
+                type="primary" if _active else "secondary",
+            ):
+                st.session_state.page = _item
+                st.rerun()
+
+    # Quick-stats strip
+    from shared.db import session, FQN
+    try:
+        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
+        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
+        ra = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
+        ).to_pandas()["C"][0])
+        st.markdown(f"""
+        <div style="padding:.75rem 1rem;border-top:1px solid rgba(255,255,255,.07);margin-top:1rem">
+          <div class="stat-row"><span class="stat-dot" style="background:#F15A22"></span> {p} Projects</div>
+          <div class="stat-row"><span class="stat-dot" style="background:#00E5A0"></span> {d} Datasets</div>
+          <div class="stat-row"><span class="stat-dot" style="background:#7C6DF0"></span> {ra} Active Rules</div>
+        </div>""", unsafe_allow_html=True)
+    except Exception:
+        pass
+
+    # Connection pill
+    try:
+        user = session.sql("SELECT CURRENT_USER()").collect()[0][0]
+        role = session.sql("SELECT CURRENT_ROLE()").collect()[0][0]
+        wh = session.sql("SELECT CURRENT_WAREHOUSE()").collect()[0][0]
+        st.markdown(f"""
+        <div class="connection-pill">
+          <span class="conn-dot"></span>
+          <div>
+            <div style="color:var(--c-text-sub);font-size:11px;font-family:var(--mono)">SNOWFLAKE</div>
+            <div style="font-size:10px;color:var(--c-text-muted);font-family:var(--mono)">
+              {user} &middot; {role} &middot; {wh}
+            </div>
+          </div>
+        </div>""", unsafe_allow_html=True)
+    except Exception:
+        pass
+
+    st.markdown("""
+    <div class="ta-sidebar-footer">
+      <span style="font-size:.65rem;color:var(--c-text-muted);font-family:var(--mono)">
+        v2.0 &middot; Neon Console
+      </span>
+    </div>""", unsafe_allow_html=True)
+
+# ── Run the selected page ──
+page_fn = PAGE_MAP.get(st.session_state.page, home_page)
+page_fn()
+
+# ── Footer ──
+st.markdown(
+    '<div style="margin-top:3rem;padding-top:1rem;border-top:1px solid var(--c-border);'
+    'text-align:center;font-size:0.75rem;color:var(--c-text-muted);letter-spacing:.03em;">'
+    'Snowflake Native App &middot; Powered by '
+    '<span style="color:#F15A22;font-weight:700">Tiger Analytics</span>'
+    '</div>',
+    unsafe_allow_html=True,
+)
+*
+���� 448de818d094b038881a48dd58494a45
+�<
+app/pages/library.py�;# Rule Library page: reusable rule templates, rule sets, usage and template sync
+# Co-authored with CoCo
+
+import json as json_lib
+import streamlit as st
+from shared.db import session, FQN
+from shared.helpers import empty_state, sticky_header
+from pages.reuse import call_library, load_rule_sets
+
+SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+
+
+@st.cache_data(ttl=60)
+def load_templates():
+    return session.sql(f"""
+        SELECT t.TEMPLATE_ID, t.TEMPLATE_NAME, t.EXPECTATION_NAME, t.SEVERITY, t.DIMENSION, t.VERSION,
+               t.COLUMN_TEMPLATE, t.KWARGS_TEMPLATE, t.RULE_DESCRIPTION,
+               LISTAGG(DISTINCT s.RULE_SET_NAME, ', ') AS RULE_SETS,
+               COUNT(DISTINCT r.RULE_CONFIG_ID) AS USED_BY,
+               COUNT(DISTINCT IFF(r.TEMPLATE_VERSION < t.VERSION AND NOT COALESCE(r.IS_OVERRIDDEN, FALSE),
+                                  r.RULE_CONFIG_ID, NULL)) AS OUT_OF_DATE
+        FROM {FQN}.DQ_RULE_TEMPLATE t
+        LEFT JOIN {FQN}.DQ_RULE_SET_MEMBER m ON m.TEMPLATE_ID = t.TEMPLATE_ID
+        LEFT JOIN {FQN}.DQ_RULE_SET s ON s.RULE_SET_ID = m.RULE_SET_ID
+        LEFT JOIN {FQN}.DQ_RULE_CONFIG r ON r.TEMPLATE_ID = t.TEMPLATE_ID
+        WHERE t.IS_ACTIVE
+        GROUP BY ALL
+        ORDER BY t.TEMPLATE_ID
+    """).to_pandas()
+
+
+@st.cache_data(ttl=60)
+def load_usage(template_id):
+    return session.sql(
+        f"SELECT d.PROJECT_NAME, d.DATASET_NAME, r.RULE_CONFIG_ID, r.COLUMN_NAME, r.SEVERITY, r.TEMPLATE_VERSION, "
+        f"COALESCE(r.IS_OVERRIDDEN, FALSE) AS OVERRIDDEN "
+        f"FROM {FQN}.DQ_RULE_CONFIG r JOIN {FQN}.DQ_DATASET d ON d.DATASET_ID = r.DATASET_ID "
+        f"WHERE r.TEMPLATE_ID = ? ORDER BY 1, 2", params=[template_id]).to_pandas()
+
+
+@st.cache_data(ttl=60)
+def load_dataset_rules():
+    return session.sql(
+        f"SELECT r.RULE_CONFIG_ID, d.PROJECT_NAME, d.DATASET_NAME, r.EXPECTATION_NAME, r.COLUMN_NAME, r.SEVERITY "
+        f"FROM {FQN}.DQ_RULE_CONFIG r JOIN {FQN}.DQ_DATASET d ON d.DATASET_ID = r.DATASET_ID "
+        f"WHERE r.IS_ACTIVE AND r.TEMPLATE_ID IS NULL ORDER BY 2, 3, 1").to_pandas()
+
+
+def _refresh():
+    load_templates.clear()
+    load_rule_sets.clear()
+    load_dataset_rules.clear()
+    load_usage.clear()
+
+
+def page():
+    sticky_header("Configuration &rsaquo; Rule Library", "Reusable rule templates and rule sets")
+    tab_tpl, tab_new = st.tabs(["\U0001f4da  Templates & rule sets", "\u2795  Save rules as templates"])
+
+    with tab_new:
+        st.caption("Turn existing rules into templates. Column names and source tables become placeholders, "
+                   "so the template can be applied to any dataset from the Rules page \u203a Reuse rules.")
+        rules = load_dataset_rules()
+        if rules.empty:
+            empty_state("\u2699\ufe0f", "No unlinked rules", "Every active rule already comes from a template.")
+        else:
+            rules.insert(0, "SELECT", False)
+            ed = st.data_editor(rules, hide_index=True, use_container_width=True, key="lib_rules",
+                                disabled=[c for c in rules.columns if c != "SELECT"],
+                                column_config={"SELECT": st.column_config.CheckboxColumn("Pick")})
+            picked = [int(x) for x in ed.loc[ed["SELECT"], "RULE_CONFIG_ID"]]
+            sets = load_rule_sets()
+            c1, c2 = st.columns(2)
+            with c1:
+                set_name = st.selectbox("Add to rule set", ["\u2795 New rule set\u2026"] + list(sets["RULE_SET_NAME"]),
+                                        key="lib_set")
+            with c2:
+                new_name = st.text_input("New rule set name", key="lib_new_set",
+                                         disabled=set_name != "\u2795 New rule set\u2026")
+            desc = st.text_input("Description (optional)", key="lib_desc")
+            target = new_name.strip() if set_name == "\u2795 New rule set\u2026" else set_name
+            if st.button(f"\U0001f4be  Save {len(picked)} rule(s) as templates", type="primary",
+                         disabled=not picked or not target, key="lib_save"):
+                out = call_library("SAVE_TEMPLATES", {"rule_config_ids": picked, "rule_set_name": target,
+                                                      "description": desc or None})
+                if out.get("status") == "SUCCESS":
+                    st.success(f"Saved {len(out['templates'])} template(s) to \u201c{target}\u201d. "
+                               "The original rules are now linked to them.")
+                    _refresh()
+                else:
+                    st.error(f"Save failed: {out.get('error') or out}")
+
+    with tab_tpl:
+        tpl = load_templates()
+        if tpl.empty:
+            empty_state("\U0001f4da", "No templates yet", "Use \u2018Save rules as templates\u2019 to create some.")
+            return
+        st.dataframe(tpl[["TEMPLATE_ID", "TEMPLATE_NAME", "RULE_SETS", "SEVERITY", "VERSION", "USED_BY", "OUT_OF_DATE"]],
+                     hide_index=True, use_container_width=True,
+                     column_config={"USED_BY": "Used by (rules)", "OUT_OF_DATE": "Not yet synced"})
+        opts = {f"#{r.TEMPLATE_ID} \u00b7 {r.TEMPLATE_NAME}": r for r in tpl.itertuples()}
+        t = opts[st.selectbox("Template", list(opts), key="lib_tpl")]
+        meta = json_lib.loads(t.KWARGS_TEMPLATE)
+
+        c1, c2 = st.columns([1, 2])
+        with c1:
+            sev = st.selectbox("Severity", SEVERITIES,
+                               index=SEVERITIES.index(t.SEVERITY) if t.SEVERITY in SEVERITIES else 2,
+                               key=f"lib_sev_{t.TEMPLATE_ID}")
+            col_label = t.COLUMN_TEMPLATE or "\u2014"
+            st.caption(f"Column: `{col_label}` \u00b7 version {t.VERSION}")
+        with c2:
+            kw_txt = st.text_area("Config template (JSON)", json_lib.dumps(meta.get("kwargs"), indent=2), height=180,
+                                  key=f"lib_kw_{t.TEMPLATE_ID}",
+                                  help="{{COL:X}} = column mapped per dataset; {{SOURCE_*}} / {{RECON_*}} = "
+                                       "resolved from the dataset's matching CORE table.")
+        b1, b2, _ = st.columns([1.4, 1, 3])
+        with b1:
+            if st.button("\U0001f4be  Save & sync linked rules", type="primary", key=f"lib_upd_{t.TEMPLATE_ID}"):
+                try:
+                    kw_new = json_lib.loads(kw_txt)
+                except ValueError as e:
+                    st.error(f"Config is not valid JSON: {e}")
+                    kw_new = None
+                if kw_new is not None:
+                    out = call_library("UPDATE_TEMPLATE", {"template_id": int(t.TEMPLATE_ID), "severity": sev,
+                                                           "kwargs_template": kw_new})
+                    _show_sync(out)
+        with b2:
+            if st.button("\U0001f504  Sync only", key=f"lib_sync_{t.TEMPLATE_ID}"):
+                _show_sync(call_library("SYNC", {"template_id": int(t.TEMPLATE_ID)}))
+
+        st.markdown("**Where it's used**")
+        use = load_usage(int(t.TEMPLATE_ID))
+        if use.empty:
+            st.caption("Not applied to any dataset yet.")
+        else:
+            st.dataframe(use, hide_index=True, use_container_width=True)
+
+
+def _show_sync(out):
+    if out.get("status") != "SUCCESS":
+        st.error(f"Sync failed: {out.get('error') or out}")
+        return
+    rows = out.get("rules") or []
+    upd = sum(1 for r in rows if r["status"] == "UPDATED")
+    st.success(f"Template v{out['version']}: {upd} linked rule(s) updated.")
+    for r in rows:
+        if r["status"] != "UPDATED":
+            st.warning(f"Rule {r['rule_config_id']} {r['status'].lower()}: {r.get('reason')}")
+    _refresh()
+*
+���� d10cf87cc4979dfed07e77faf8fe36ed
+�:
+app/pages/reuse.py�:# Reuse rules tab: apply a rule set or another dataset's rules to this dataset, with column mapping and preview
+# Co-authored with CoCo
+
+import json as json_lib
+import pandas as pd
+import streamlit as st
+from shared.db import session, FQN
+from shared.helpers import empty_state
+
+STATUS_ICON = {"VALID": "\u2705", "WARN": "\u26a0\ufe0f", "NEEDS_MAPPING": "\U0001f9e9", "INVALID": "\u274c",
+               "DUPLICATE": "\u267b\ufe0f", "SKIPPED": "\u23ed\ufe0f"}
+
+
+def call_library(action, args):
+    """Fixed CALL; action and args are bound parameters."""
+    raw = session.sql(f"CALL {FQN}.SP_RULE_LIBRARY(?, PARSE_JSON(?)::OBJECT)",
+                      params=[action, json_lib.dumps(args)]).collect()[0][0]
+    return json_lib.loads(raw) if isinstance(raw, str) else raw
+
+
+@st.cache_data(ttl=60)
+def load_rule_sets():
+    return session.sql(
+        f"SELECT s.RULE_SET_ID, s.RULE_SET_NAME, COUNT(m.TEMPLATE_ID) AS TEMPLATES "
+        f"FROM {FQN}.DQ_RULE_SET s LEFT JOIN {FQN}.DQ_RULE_SET_MEMBER m ON m.RULE_SET_ID = s.RULE_SET_ID "
+        f"GROUP BY 1, 2 ORDER BY 2").to_pandas()
+
+
+@st.cache_data(ttl=60)
+def load_other_datasets(ds_id):
+    return session.sql(
+        f"SELECT d.DATASET_ID, d.DATASET_NAME, d.PROJECT_NAME, COUNT(r.RULE_CONFIG_ID) AS RULES "
+        f"FROM {FQN}.DQ_DATASET d JOIN {FQN}.DQ_RULE_CONFIG r ON r.DATASET_ID = d.DATASET_ID AND r.IS_ACTIVE "
+        f"WHERE d.DATASET_ID <> ? GROUP BY 1, 2, 3 ORDER BY 3, 2", params=[ds_id]).to_pandas()
+
+
+def render_reuse_tab(ds_id, ds_name, on_change=None):
+    st.caption("Reuse rules from a rule set or another dataset. Columns and source tables are re-pointed at "
+               f"\u201c{ds_name}\u201d, every rule is validated and dry-run, and nothing is saved until you apply.")
+    state_key = f"reuse_{ds_id}"
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        src_type = st.radio("Reuse from", ["Rule set", "Another dataset"], horizontal=True, key=f"{state_key}_type")
+    with c2:
+        if src_type == "Rule set":
+            sets = load_rule_sets()
+            if sets.empty:
+                empty_state("\U0001f4da", "No rule sets yet",
+                            "Create one on the Rule Library page, or save existing rules as templates.")
+                return
+            opts = {f"{r.RULE_SET_NAME} ({r.TEMPLATES} rules)": int(r.RULE_SET_ID) for r in sets.itertuples()}
+            source_id = opts[st.selectbox("Rule set", list(opts), key=f"{state_key}_set")]
+        else:
+            others = load_other_datasets(ds_id)
+            if others.empty:
+                empty_state("\U0001f4e6", "No other dataset has rules yet")
+                return
+            opts = {f"{r.PROJECT_NAME} \u203a {r.DATASET_NAME} ({r.RULES} rules)": int(r.DATASET_ID)
+                    for r in others.itertuples()}
+            source_id = opts[st.selectbox("Dataset", list(opts), key=f"{state_key}_ds")]
+    link = st.toggle("Keep linked to the template (updates sync)", value=True, key=f"{state_key}_link",
+                     help="Linked rules follow later template edits. Off = independent copies. "
+                          "Copying from a dataset links only rules that came from a template.")
+    source = {"source_type": "RULE_SET" if src_type == "Rule set" else "DATASET", "source_id": source_id}
+
+    if st.button("\U0001f50d  Preview", key=f"{state_key}_preview"):
+        st.session_state[state_key] = {"source": source, "column_map": {}, "skip": []}
+    ctx = st.session_state.get(state_key)
+    if not ctx or ctx["source"] != source:
+        return
+
+    with st.spinner("Resolving and validating rules\u2026"):
+        res = call_library("REUSE", {**ctx["source"], "target_dataset_id": ds_id, "column_map": ctx["column_map"],
+                                     "skip": ctx["skip"], "link": link, "apply": False})
+    if res.get("status") != "SUCCESS":
+        st.error(f"Preview failed: {res.get('error') or res}")
+        return
+    rules = res["rules"]
+    st.markdown(" \u00b7 ".join(f"{STATUS_ICON.get(k, '')} {k.replace('_', ' ').title()}: **{v}**"
+                                for k, v in res["counts"].items()))
+
+    # column mapping for rules that need it
+    needs = {}
+    for r in rules:
+        for orig, cands in (r.get("candidates") or {}).items():
+            needs.setdefault(orig, cands)
+    new_map = dict(ctx["column_map"])
+    if needs:
+        st.markdown("**Map columns that don't exist in this dataset**")
+        cols = st.columns(min(3, len(needs)))
+        for i, (orig, cands) in enumerate(sorted(needs.items())):
+            with cols[i % len(cols)]:
+                choice = st.selectbox(orig, ["\u2014 not mapped \u2014"] + cands, key=f"{state_key}_map_{orig}",
+                                      help="Only columns of a compatible type are listed")
+                if choice != "\u2014 not mapped \u2014":
+                    new_map[orig] = choice
+
+    df = pd.DataFrame([{
+        "INCLUDE": r["status"] in ("VALID", "WARN"),
+        "STATUS": f"{STATUS_ICON.get(r['status'], '')} {r['status']}",
+        "RULE": r["expectation"], "COLUMN": r.get("column"), "SEVERITY": r.get("severity"),
+        "PASS_RATE": r.get("pass_rate"), "NOTES": "; ".join(r.get("messages") or []),
+        "CONFIG": json_lib.dumps(r.get("kwargs")) if r.get("kwargs") else None, "KEY": r["key"],
+    } for r in rules])
+    edited = st.data_editor(
+        df, hide_index=True, use_container_width=True, key=f"{state_key}_grid",
+        disabled=[c for c in df.columns if c != "INCLUDE"],
+        column_config={"KEY": None, "PASS_RATE": st.column_config.NumberColumn("Pass % today", format="%.1f"),
+                       "INCLUDE": st.column_config.CheckboxColumn("Apply"),
+                       "CONFIG": st.column_config.TextColumn("Resolved config", width="medium"),
+                       "NOTES": st.column_config.TextColumn("Notes", width="large")})
+    skip = [k for k, inc in zip(edited["KEY"], edited["INCLUDE"]) if not inc]
+
+    b1, b2, _ = st.columns([1, 1, 3])
+    with b1:
+        if st.button("\U0001f504  Re-check", key=f"{state_key}_recheck", disabled=new_map == ctx["column_map"]):
+            ctx.update({"column_map": new_map})
+            st.rerun()
+    with b2:
+        ready = [r for r in rules if r["key"] not in skip and r["status"] in ("VALID", "WARN")]
+        if st.button(f"\u2714\ufe0f  Apply {len(ready)} rule(s)", type="primary", key=f"{state_key}_apply",
+                     disabled=not ready or new_map != ctx["column_map"]):
+            with st.spinner("Creating rules\u2026"):
+                out = call_library("REUSE", {**ctx["source"], "target_dataset_id": ds_id, "column_map": new_map,
+                                             "skip": skip, "link": link, "apply": True})
+            if out.get("status") == "SUCCESS":
+                st.success(f"Created {out['applied']} rule(s) on \u201c{ds_name}\u201d.")
+                st.session_state.pop(state_key, None)
+                if on_change:
+                    on_change()
+            else:
+                st.error(f"Apply failed: {out.get('error') or out}")
+    if new_map != ctx["column_map"]:
+        st.info("Column mapping changed \u2014 click Re-check to validate before applying.")
+    blocked = [r for r in rules if r["status"] in ("NEEDS_MAPPING", "INVALID") and r["key"] not in skip]
+    if blocked:
+        st.caption(f"{len(blocked)} rule(s) can't be applied until mapped or fixed; untick them to skip.")
+*
+߱�� 1e028e742ce609050e55fd189b98206f
+�I
+#DATA QUALITY APP (EA)/pages/home.py�H# Dashboard/Home page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import pandas as pd
+from shared.db import session, FQN
+from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header
+from shared.charts import chart_donut
+
+# Shared Snowflake dashboard: dashboard/dq-cost.dash
+COST_DASHBOARD_URL = "https://app.snowflake.com/ibptmkf/cs15635/#/artifact/37b38972-a514-4fe6-8c07-c2397223a174"
+
+
+def page():
+    sticky_header("Home", "Overview of data quality health")
+
+    st.link_button("\U0001f4b0  Open DQ cost dashboard", COST_DASHBOARD_URL,
+                   help="Credits and USD/INR cost by project, dataset and date")
+
+    @st.cache_data(ttl=60)
+    def dash_stats():
+        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
+        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
+        rt = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG").to_pandas()["C"][0])
+        ra = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
+        ).to_pandas()["C"][0])
+        return p, d, rt, ra
+
+    @st.cache_data(ttl=60)
+    def dash_sev_dist():
+        return session.sql(
+            f"SELECT SEVERITY, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
+            f"WHERE IS_ACTIVE=TRUE GROUP BY SEVERITY ORDER BY CNT DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_dim_dist():
+        return session.sql(
+            f"SELECT DIMENSION, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
+            f"GROUP BY DIMENSION ORDER BY CNT DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_recent_runs():
+        return session.sql(f"""
+            SELECT d.DATASET_NAME, l.RUN_STATUS,
+                   l.SUCCESSFULL_EXPECTATIONS, l.UNSUCCESSFULL_EXPECTATIONS,
+                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP
+            FROM {FQN}.DQ_DATASET_RUN_LOG l
+            LEFT JOIN {FQN}.DQ_DATASET d ON l.DATASET_ID = d.DATASET_ID
+            ORDER BY l.CREATED_TIMESTAMP DESC LIMIT 8
+        """).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_recon_health():
+        try:
+            return session.sql(f"""
+                SELECT d.DATASET_NAME,
+                       SUM(CASE WHEN rr.RESULT='PASS' THEN 1 ELSE 0 END) AS PASSED,
+                       COUNT(*) AS TOTAL, MAX(rr.AUDIT_TIMESTAMP) AS LAST_RUN
+                FROM {FQN}.DQ_RECON_RESULTS rr
+                LEFT JOIN {FQN}.DQ_DATASET d ON rr.DATASET_ID = d.DATASET_ID
+                WHERE rr.DATASET_RUN_ID IN (
+                    SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS GROUP BY DATASET_ID
+                )
+                GROUP BY d.DATASET_NAME
+            """).to_pandas()
+        except Exception:
+            return pd.DataFrame()
+
+    @st.cache_data(ttl=60)
+    def dash_audit():
+        return session.sql(f"""
+            SELECT CREATED_BY AS "User", CREATED_TIMESTAMP AS "Timestamp",
+                   'Project Created' AS "Action", PROJECT_NAME AS "Detail"
+            FROM {FQN}.DQ_PROJECTS
+            UNION ALL
+            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Dataset Created', DATASET_NAME
+            FROM {FQN}.DQ_DATASET
+            UNION ALL
+            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Rule Created', EXPECTATION_NAME
+            FROM {FQN}.DQ_RULE_CONFIG
+            ORDER BY "Timestamp" DESC LIMIT 20
+        """).to_pandas()
+
+    p, d, rt, ra = dash_stats()
+    active_pct = round(100 * ra / rt) if rt else 0
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1: st.metric("Projects", p)
+    with k2: st.metric("Datasets", d)
+    with k3: st.metric("Total Rules", rt)
+    with k4: st.metric("Active Rules", ra, delta=f"{active_pct}% activated")
+
+    recon_health = dash_recon_health()
+    if not recon_health.empty:
+        failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]
+        if not failed_recon.empty:
+            names = ", ".join(failed_recon["DATASET_NAME"].dropna().tolist())
+            st.error(f"\u26a0\ufe0f  **Reconciliation failures detected** in: {names}")
+        else:
+            st.success(f"\u2705  All reconciliation checks passing across {len(recon_health)} dataset(s).")
+
+    div()
+    col_l, col_r = st.columns([5, 7])
+
+    with col_l:
+        st.markdown("## Severity Distribution")
+        sev_df = dash_sev_dist()
+        sev_colors = {"CRITICAL": "#F85149", "HIGH": "#FFA657",
+                      "MEDIUM": "#D29922", "LOW": "#3FB950"}
+        if not sev_df.empty:
+            for _, row in sev_df.iterrows():
+                s = str(row["SEVERITY"]).upper()
+                cnt = int(row["CNT"])
+                pct = round(100 * cnt / rt) if rt else 0
+                c = sev_colors.get(s, "#F15A22")
+                st.markdown(f"""
+                <div style="margin-bottom:.75rem">
+                  <div style="display:flex;justify-content:space-between;
+                              font-size:.8125rem;font-weight:600;margin-bottom:4px">
+                    <span>{sev_badge(s)}</span>
+                    <span style="color:var(--c-text-sub)">{cnt} rules</span>
+                  </div>
+                  {pct_bar(pct, c)}
+                </div>""", unsafe_allow_html=True)
+        else:
+            empty_state("\U0001f4ca", "No rules yet")
+
+        st.markdown("## By Dimension")
+        dim_df = dash_dim_dist()
+        if not dim_df.empty:
+            dim_pal = {"COMPLETENESS": "#3FB950", "UNIQUENESS": "#58A6FF", "VALIDITY": "#FFA657",
+                       "CONSISTENCY": "#BC8CFF", "ACCURACY": "#FF7B72", "TIMELINESS": "#79C0FF",
+                       "SCHEMA": "#D29922", "RECONCILIATION": "#F15A22", "VOLUME": "#39D353",
+                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72"}
+            st.altair_chart(chart_donut(dim_df, "DIMENSION", "CNT", dim_pal, height=240),
+                            use_container_width=True)
+        else:
+            st.caption("No rules configured yet.")
+
+        if not recon_health.empty:
+            st.markdown("## Reconciliation Health")
+            for _, r in recon_health.iterrows():
+                ok = int(r["PASSED"]) == int(r["TOTAL"])
+                pct = round(100 * int(r["PASSED"]) / int(r["TOTAL"])) if r["TOTAL"] else 0
+                c = "#3FB950" if ok else "#F85149"
+                ts = (pd.to_datetime(r["LAST_RUN"]).strftime("%b %d %H:%M")
+                       if pd.notna(r.get("LAST_RUN")) else "")
+                st.markdown(f"""
+                <div class="info-item">
+                  <span class="info-label">{r['DATASET_NAME']}</span>
+                  <span style="display:flex;align-items:center;gap:.75rem">
+                    <span style="font-size:.75rem;color:var(--c-text-muted)">{ts}</span>
+                    <span style="font-weight:800;color:{c}">{pct}%</span>
+                  </span>
+                </div>""", unsafe_allow_html=True)
+
+    with col_r:
+        st.markdown("## Recent Executions")
+        try:
+            runs_df = dash_recent_runs()
+            if not runs_df.empty:
+                for _, r in runs_df.iterrows():
+                    sp = float(r.get("SUCCESS_PERCENT", 0) or 0)
+                    passed = int(r.get("SUCCESSFULL_EXPECTATIONS", 0) or 0)
+                    failed = int(r.get("UNSUCCESSFULL_EXPECTATIONS", 0) or 0)
+                    color = "#3FB950" if sp >= 100 else "#D29922" if sp >= 80 else "#F85149"
+                    ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
+                          if pd.notna(r["CREATED_TIMESTAMP"]) else "")
+                    st.markdown(f"""
+                    <div style="background:var(--c-surface2);border:1px solid var(--c-border);
+                                border-radius:var(--r-md);padding:.875rem 1rem;margin-bottom:.5rem">
+                      <div style="display:flex;justify-content:space-between;align-items:center">
+                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}</span>
+                        <span style="font-size:.75rem;color:var(--c-text-sub)">{ts}</span>
+                      </div>
+                      <div style="display:flex;gap:.75rem;margin-top:.375rem;
+                                  font-size:.8rem;color:var(--c-text-sub)">
+                        <span>\u2713 {passed}</span><span>\u2717 {failed}</span>
+                        <span style="color:{color};font-weight:700">{sp:.1f}%</span>
+                      </div>
+                      {pct_bar(sp, color)}
+                    </div>""", unsafe_allow_html=True)
+            else:
+                empty_state("\u23f1\ufe0f", "No executions yet", "Run DQ rules to see results here")
+        except Exception:
+            st.info("Run history not available yet.")
+
+    div()
+    st.markdown("## Recent Activity")
+    try:
+        audit_df = dash_audit()
+        if not audit_df.empty:
+            st.dataframe(audit_df, use_container_width=True, hide_index=True,
+                column_config={"Timestamp": st.column_config.DatetimeColumn(
+                    format="MMM DD, YYYY HH:mm")})
+        else:
+            empty_state("\U0001f4cb", "No activity yet")
+    except Exception:
+        st.info("Audit log not available.")
+*
+���� 0eb8133bc5f6d1e144b6fb3e0473adc7
+�(
+&DATA QUALITY APP (EA)/streamlit_app.py�'# DQ Framework multi-page Streamlit app entry point
+
+import streamlit as st
+import sys
+import os
+
+# Ensure app directory is on the import path for shared/ and pages/
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+st.set_page_config(
+    page_title="DQ Framework",
+    page_icon="\U0001f3af",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── Inject fonts + CSS ──
+from shared.style import inject_fonts, inject_css
+inject_fonts()
+inject_css()
+
+# ── Import pages ──
+from pages.home import page as home_page
+from pages.projects import page as projects_page
+from pages.datasets import page as datasets_page
+from pages.rules import page as rules_page
+from pages.jobs import page as jobs_page
+from pages.results import page as results_page
+from pages.reconciliation import page as recon_page
+from pages.schedules import page as schedules_page
+
+# ── Page registry ──
+PAGE_MAP = {
+    "\U0001f3e0 Home": home_page,
+    "\U0001f4c1 Projects": projects_page,
+    "\U0001f4e6 Datasets": datasets_page,
+    "\u2699\ufe0f Rules": rules_page,
+    "\U0001f680 Jobs": jobs_page,
+    "\U0001f4ca Results": results_page,
+    "\U0001f504 Reconciliation": recon_page,
+    "\u23f0 Schedules": schedules_page,
+}
+
+# Grouped navigation definition
+NAV_GROUPS = [
+    ("", ["\U0001f3e0 Home"]),
+    ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules"]),
+    ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
+    ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
+]
+
+# ── Sidebar ──
+with st.sidebar:
+    # Gradient logo badge
+    st.markdown("""
+    <div class="sidebar-logo">
+      <div class="logo-badge">
+        <div class="logo-icon">\U0001f6e1</div>
+        <div>
+          <div class="logo-text">DATA QUALITY APP</div>
+          <div class="logo-sub">Tiger Analytics</div>
+        </div>
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+    # Initialize page state
+    if "page" not in st.session_state:
+        st.session_state.page = "\U0001f3e0 Home"
+
+    # Grouped button navigation
+    for _grp_label, _items in NAV_GROUPS:
+        if _grp_label:
+            st.markdown(
+                f'<div class="nav-section-label">{_grp_label}</div>',
+                unsafe_allow_html=True,
+            )
+        for _item in _items:
+            _active = st.session_state.page == _item
+            if st.button(
+                _item,
+                key=f"nav_{_item}",
+                use_container_width=True,
+                type="primary" if _active else "secondary",
+            ):
+                st.session_state.page = _item
+                st.rerun()
+
+    # Quick-stats strip
+    from shared.db import session, FQN
+    try:
+        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
+        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
+        ra = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
+        ).to_pandas()["C"][0])
+        st.markdown(f"""
+        <div style="padding:.75rem 1rem;border-top:1px solid rgba(255,255,255,.07);margin-top:1rem">
+          <div class="stat-row"><span class="stat-dot" style="background:#F15A22"></span> {p} Projects</div>
+          <div class="stat-row"><span class="stat-dot" style="background:#00E5A0"></span> {d} Datasets</div>
+          <div class="stat-row"><span class="stat-dot" style="background:#7C6DF0"></span> {ra} Active Rules</div>
+        </div>""", unsafe_allow_html=True)
+    except Exception:
+        pass
+
+    # Connection pill
+    try:
+        user = session.sql("SELECT CURRENT_USER()").collect()[0][0]
+        role = session.sql("SELECT CURRENT_ROLE()").collect()[0][0]
+        wh = session.sql("SELECT CURRENT_WAREHOUSE()").collect()[0][0]
+        st.markdown(f"""
+        <div class="connection-pill">
+          <span class="conn-dot"></span>
+          <div>
+            <div style="color:var(--c-text-sub);font-size:11px;font-family:var(--mono)">SNOWFLAKE</div>
+            <div style="font-size:10px;color:var(--c-text-muted);font-family:var(--mono)">
+              {user} &middot; {role} &middot; {wh}
+            </div>
+          </div>
+        </div>""", unsafe_allow_html=True)
+    except Exception:
+        pass
+
+    st.markdown("""
+    <div class="ta-sidebar-footer">
+      <span style="font-size:.65rem;color:var(--c-text-muted);font-family:var(--mono)">
+        v2.0 &middot; Neon Console
+      </span>
+    </div>""", unsafe_allow_html=True)
+
+# ── Run the selected page ──
+page_fn = PAGE_MAP.get(st.session_state.page, home_page)
+page_fn()
+
+# ── Footer ──
+st.markdown(
+    '<div style="margin-top:3rem;padding-top:1rem;border-top:1px solid var(--c-border);'
+    'text-align:center;font-size:0.75rem;color:var(--c-text-muted);letter-spacing:.03em;">'
+    'Snowflake Native App &middot; Powered by '
+    '<span style="color:#F15A22;font-weight:700">Tiger Analytics</span>'
+    '</div>',
+    unsafe_allow_html=True,
+)
+*
+���� b6702eabb04a59272e14ac3fd0a7ad66
+�I
+app/pages/home.py�H# Dashboard/Home page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import pandas as pd
+from shared.db import session, FQN
+from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header
+from shared.charts import chart_donut
+
+# Shared Snowflake dashboard: dashboard/dq-cost.dash
+COST_DASHBOARD_URL = "https://app.snowflake.com/ibptmkf/cs15635/#/artifact/37b38972-a514-4fe6-8c07-c2397223a174"
+
+
+def page():
+    sticky_header("Home", "Overview of data quality health")
+
+    st.link_button("\U0001f4b0  Open DQ cost dashboard", COST_DASHBOARD_URL,
+                   help="Credits and USD/INR cost by project, dataset and date")
+
+    @st.cache_data(ttl=60)
+    def dash_stats():
+        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
+        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
+        rt = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG").to_pandas()["C"][0])
+        ra = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
+        ).to_pandas()["C"][0])
+        return p, d, rt, ra
+
+    @st.cache_data(ttl=60)
+    def dash_sev_dist():
+        return session.sql(
+            f"SELECT SEVERITY, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
+            f"WHERE IS_ACTIVE=TRUE GROUP BY SEVERITY ORDER BY CNT DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_dim_dist():
+        return session.sql(
+            f"SELECT DIMENSION, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
+            f"GROUP BY DIMENSION ORDER BY CNT DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_recent_runs():
+        return session.sql(f"""
+            SELECT d.DATASET_NAME, l.RUN_STATUS,
+                   l.SUCCESSFULL_EXPECTATIONS, l.UNSUCCESSFULL_EXPECTATIONS,
+                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP
+            FROM {FQN}.DQ_DATASET_RUN_LOG l
+            LEFT JOIN {FQN}.DQ_DATASET d ON l.DATASET_ID = d.DATASET_ID
+            ORDER BY l.CREATED_TIMESTAMP DESC LIMIT 8
+        """).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_recon_health():
+        try:
+            return session.sql(f"""
+                SELECT d.DATASET_NAME,
+                       SUM(CASE WHEN rr.RESULT='PASS' THEN 1 ELSE 0 END) AS PASSED,
+                       COUNT(*) AS TOTAL, MAX(rr.AUDIT_TIMESTAMP) AS LAST_RUN
+                FROM {FQN}.DQ_RECON_RESULTS rr
+                LEFT JOIN {FQN}.DQ_DATASET d ON rr.DATASET_ID = d.DATASET_ID
+                WHERE rr.DATASET_RUN_ID IN (
+                    SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS GROUP BY DATASET_ID
+                )
+                GROUP BY d.DATASET_NAME
+            """).to_pandas()
+        except Exception:
+            return pd.DataFrame()
+
+    @st.cache_data(ttl=60)
+    def dash_audit():
+        return session.sql(f"""
+            SELECT CREATED_BY AS "User", CREATED_TIMESTAMP AS "Timestamp",
+                   'Project Created' AS "Action", PROJECT_NAME AS "Detail"
+            FROM {FQN}.DQ_PROJECTS
+            UNION ALL
+            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Dataset Created', DATASET_NAME
+            FROM {FQN}.DQ_DATASET
+            UNION ALL
+            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Rule Created', EXPECTATION_NAME
+            FROM {FQN}.DQ_RULE_CONFIG
+            ORDER BY "Timestamp" DESC LIMIT 20
+        """).to_pandas()
+
+    p, d, rt, ra = dash_stats()
+    active_pct = round(100 * ra / rt) if rt else 0
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1: st.metric("Projects", p)
+    with k2: st.metric("Datasets", d)
+    with k3: st.metric("Total Rules", rt)
+    with k4: st.metric("Active Rules", ra, delta=f"{active_pct}% activated")
+
+    recon_health = dash_recon_health()
+    if not recon_health.empty:
+        failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]
+        if not failed_recon.empty:
+            names = ", ".join(failed_recon["DATASET_NAME"].dropna().tolist())
+            st.error(f"\u26a0\ufe0f  **Reconciliation failures detected** in: {names}")
+        else:
+            st.success(f"\u2705  All reconciliation checks passing across {len(recon_health)} dataset(s).")
+
+    div()
+    col_l, col_r = st.columns([5, 7])
+
+    with col_l:
+        st.markdown("## Severity Distribution")
+        sev_df = dash_sev_dist()
+        sev_colors = {"CRITICAL": "#F85149", "HIGH": "#FFA657",
+                      "MEDIUM": "#D29922", "LOW": "#3FB950"}
+        if not sev_df.empty:
+            for _, row in sev_df.iterrows():
+                s = str(row["SEVERITY"]).upper()
+                cnt = int(row["CNT"])
+                pct = round(100 * cnt / rt) if rt else 0
+                c = sev_colors.get(s, "#F15A22")
+                st.markdown(f"""
+                <div style="margin-bottom:.75rem">
+                  <div style="display:flex;justify-content:space-between;
+                              font-size:.8125rem;font-weight:600;margin-bottom:4px">
+                    <span>{sev_badge(s)}</span>
+                    <span style="color:var(--c-text-sub)">{cnt} rules</span>
+                  </div>
+                  {pct_bar(pct, c)}
+                </div>""", unsafe_allow_html=True)
+        else:
+            empty_state("\U0001f4ca", "No rules yet")
+
+        st.markdown("## By Dimension")
+        dim_df = dash_dim_dist()
+        if not dim_df.empty:
+            dim_pal = {"COMPLETENESS": "#3FB950", "UNIQUENESS": "#58A6FF", "VALIDITY": "#FFA657",
+                       "CONSISTENCY": "#BC8CFF", "ACCURACY": "#FF7B72", "TIMELINESS": "#79C0FF",
+                       "SCHEMA": "#D29922", "RECONCILIATION": "#F15A22", "VOLUME": "#39D353",
+                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72"}
+            st.altair_chart(chart_donut(dim_df, "DIMENSION", "CNT", dim_pal, height=240),
+                            use_container_width=True)
+        else:
+            st.caption("No rules configured yet.")
+
+        if not recon_health.empty:
+            st.markdown("## Reconciliation Health")
+            for _, r in recon_health.iterrows():
+                ok = int(r["PASSED"]) == int(r["TOTAL"])
+                pct = round(100 * int(r["PASSED"]) / int(r["TOTAL"])) if r["TOTAL"] else 0
+                c = "#3FB950" if ok else "#F85149"
+                ts = (pd.to_datetime(r["LAST_RUN"]).strftime("%b %d %H:%M")
+                       if pd.notna(r.get("LAST_RUN")) else "")
+                st.markdown(f"""
+                <div class="info-item">
+                  <span class="info-label">{r['DATASET_NAME']}</span>
+                  <span style="display:flex;align-items:center;gap:.75rem">
+                    <span style="font-size:.75rem;color:var(--c-text-muted)">{ts}</span>
+                    <span style="font-weight:800;color:{c}">{pct}%</span>
+                  </span>
+                </div>""", unsafe_allow_html=True)
+
+    with col_r:
+        st.markdown("## Recent Executions")
+        try:
+            runs_df = dash_recent_runs()
+            if not runs_df.empty:
+                for _, r in runs_df.iterrows():
+                    sp = float(r.get("SUCCESS_PERCENT", 0) or 0)
+                    passed = int(r.get("SUCCESSFULL_EXPECTATIONS", 0) or 0)
+                    failed = int(r.get("UNSUCCESSFULL_EXPECTATIONS", 0) or 0)
+                    color = "#3FB950" if sp >= 100 else "#D29922" if sp >= 80 else "#F85149"
+                    ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
+                          if pd.notna(r["CREATED_TIMESTAMP"]) else "")
+                    st.markdown(f"""
+                    <div style="background:var(--c-surface2);border:1px solid var(--c-border);
+                                border-radius:var(--r-md);padding:.875rem 1rem;margin-bottom:.5rem">
+                      <div style="display:flex;justify-content:space-between;align-items:center">
+                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}</span>
+                        <span style="font-size:.75rem;color:var(--c-text-sub)">{ts}</span>
+                      </div>
+                      <div style="display:flex;gap:.75rem;margin-top:.375rem;
+                                  font-size:.8rem;color:var(--c-text-sub)">
+                        <span>\u2713 {passed}</span><span>\u2717 {failed}</span>
+                        <span style="color:{color};font-weight:700">{sp:.1f}%</span>
+                      </div>
+                      {pct_bar(sp, color)}
+                    </div>""", unsafe_allow_html=True)
+            else:
+                empty_state("\u23f1\ufe0f", "No executions yet", "Run DQ rules to see results here")
+        except Exception:
+            st.info("Run history not available yet.")
+
+    div()
+    st.markdown("## Recent Activity")
+    try:
+        audit_df = dash_audit()
+        if not audit_df.empty:
+            st.dataframe(audit_df, use_container_width=True, hide_index=True,
+                column_config={"Timestamp": st.column_config.DatetimeColumn(
+                    format="MMM DD, YYYY HH:mm")})
+        else:
+            empty_state("\U0001f4cb", "No activity yet")
+    except Exception:
+        st.info("Audit log not available.")
+*
+���� 9d28666a9931b0b34d7961cd049d42d6
 ��
 %DATA QUALITY APP (EA)/shared/style.py��# CSS injection and font loading for the DQ Framework Streamlit app
 # Co-authored with CoCo
@@ -2198,205 +3618,6 @@ def page():
                 )
 *
 ϑ�� 6d91b2df80146f2db26cb8e702546154
-�F
-#DATA QUALITY APP (EA)/pages/home.py�F# Dashboard/Home page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header
-from shared.charts import chart_donut
-
-
-def page():
-    sticky_header("Home", "Overview of data quality health")
-
-    @st.cache_data(ttl=60)
-    def dash_stats():
-        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
-        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
-        rt = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG").to_pandas()["C"][0])
-        ra = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
-        ).to_pandas()["C"][0])
-        return p, d, rt, ra
-
-    @st.cache_data(ttl=60)
-    def dash_sev_dist():
-        return session.sql(
-            f"SELECT SEVERITY, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
-            f"WHERE IS_ACTIVE=TRUE GROUP BY SEVERITY ORDER BY CNT DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_dim_dist():
-        return session.sql(
-            f"SELECT DIMENSION, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
-            f"GROUP BY DIMENSION ORDER BY CNT DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_recent_runs():
-        return session.sql(f"""
-            SELECT d.DATASET_NAME, l.RUN_STATUS,
-                   l.SUCCESSFULL_EXPECTATIONS, l.UNSUCCESSFULL_EXPECTATIONS,
-                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP
-            FROM {FQN}.DQ_DATASET_RUN_LOG l
-            LEFT JOIN {FQN}.DQ_DATASET d ON l.DATASET_ID = d.DATASET_ID
-            ORDER BY l.CREATED_TIMESTAMP DESC LIMIT 8
-        """).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_recon_health():
-        try:
-            return session.sql(f"""
-                SELECT d.DATASET_NAME,
-                       SUM(CASE WHEN rr.RESULT='PASS' THEN 1 ELSE 0 END) AS PASSED,
-                       COUNT(*) AS TOTAL, MAX(rr.AUDIT_TIMESTAMP) AS LAST_RUN
-                FROM {FQN}.DQ_RECON_RESULTS rr
-                LEFT JOIN {FQN}.DQ_DATASET d ON rr.DATASET_ID = d.DATASET_ID
-                WHERE rr.DATASET_RUN_ID IN (
-                    SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS GROUP BY DATASET_ID
-                )
-                GROUP BY d.DATASET_NAME
-            """).to_pandas()
-        except Exception:
-            return pd.DataFrame()
-
-    @st.cache_data(ttl=60)
-    def dash_audit():
-        return session.sql(f"""
-            SELECT CREATED_BY AS "User", CREATED_TIMESTAMP AS "Timestamp",
-                   'Project Created' AS "Action", PROJECT_NAME AS "Detail"
-            FROM {FQN}.DQ_PROJECTS
-            UNION ALL
-            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Dataset Created', DATASET_NAME
-            FROM {FQN}.DQ_DATASET
-            UNION ALL
-            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Rule Created', EXPECTATION_NAME
-            FROM {FQN}.DQ_RULE_CONFIG
-            ORDER BY "Timestamp" DESC LIMIT 20
-        """).to_pandas()
-
-    p, d, rt, ra = dash_stats()
-    active_pct = round(100 * ra / rt) if rt else 0
-
-    k1, k2, k3, k4 = st.columns(4)
-    with k1: st.metric("Projects", p)
-    with k2: st.metric("Datasets", d)
-    with k3: st.metric("Total Rules", rt)
-    with k4: st.metric("Active Rules", ra, delta=f"{active_pct}% activated")
-
-    recon_health = dash_recon_health()
-    if not recon_health.empty:
-        failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]
-        if not failed_recon.empty:
-            names = ", ".join(failed_recon["DATASET_NAME"].dropna().tolist())
-            st.error(f"\u26a0\ufe0f  **Reconciliation failures detected** in: {names}")
-        else:
-            st.success(f"\u2705  All reconciliation checks passing across {len(recon_health)} dataset(s).")
-
-    div()
-    col_l, col_r = st.columns([5, 7])
-
-    with col_l:
-        st.markdown("## Severity Distribution")
-        sev_df = dash_sev_dist()
-        sev_colors = {"CRITICAL": "#F85149", "HIGH": "#FFA657",
-                      "MEDIUM": "#D29922", "LOW": "#3FB950"}
-        if not sev_df.empty:
-            for _, row in sev_df.iterrows():
-                s = str(row["SEVERITY"]).upper()
-                cnt = int(row["CNT"])
-                pct = round(100 * cnt / rt) if rt else 0
-                c = sev_colors.get(s, "#F15A22")
-                st.markdown(f"""
-                <div style="margin-bottom:.75rem">
-                  <div style="display:flex;justify-content:space-between;
-                              font-size:.8125rem;font-weight:600;margin-bottom:4px">
-                    <span>{sev_badge(s)}</span>
-                    <span style="color:var(--c-text-sub)">{cnt} rules</span>
-                  </div>
-                  {pct_bar(pct, c)}
-                </div>""", unsafe_allow_html=True)
-        else:
-            empty_state("\U0001f4ca", "No rules yet")
-
-        st.markdown("## By Dimension")
-        dim_df = dash_dim_dist()
-        if not dim_df.empty:
-            dim_pal = {"COMPLETENESS": "#3FB950", "UNIQUENESS": "#58A6FF", "VALIDITY": "#FFA657",
-                       "CONSISTENCY": "#BC8CFF", "ACCURACY": "#FF7B72", "TIMELINESS": "#79C0FF",
-                       "SCHEMA": "#D29922", "RECONCILIATION": "#F15A22", "VOLUME": "#39D353",
-                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72"}
-            st.altair_chart(chart_donut(dim_df, "DIMENSION", "CNT", dim_pal, height=240),
-                            use_container_width=True)
-        else:
-            st.caption("No rules configured yet.")
-
-        if not recon_health.empty:
-            st.markdown("## Reconciliation Health")
-            for _, r in recon_health.iterrows():
-                ok = int(r["PASSED"]) == int(r["TOTAL"])
-                pct = round(100 * int(r["PASSED"]) / int(r["TOTAL"])) if r["TOTAL"] else 0
-                c = "#3FB950" if ok else "#F85149"
-                ts = (pd.to_datetime(r["LAST_RUN"]).strftime("%b %d %H:%M")
-                       if pd.notna(r.get("LAST_RUN")) else "")
-                st.markdown(f"""
-                <div class="info-item">
-                  <span class="info-label">{r['DATASET_NAME']}</span>
-                  <span style="display:flex;align-items:center;gap:.75rem">
-                    <span style="font-size:.75rem;color:var(--c-text-muted)">{ts}</span>
-                    <span style="font-weight:800;color:{c}">{pct}%</span>
-                  </span>
-                </div>""", unsafe_allow_html=True)
-
-    with col_r:
-        st.markdown("## Recent Executions")
-        try:
-            runs_df = dash_recent_runs()
-            if not runs_df.empty:
-                for _, r in runs_df.iterrows():
-                    sp = float(r.get("SUCCESS_PERCENT", 0) or 0)
-                    passed = int(r.get("SUCCESSFULL_EXPECTATIONS", 0) or 0)
-                    failed = int(r.get("UNSUCCESSFULL_EXPECTATIONS", 0) or 0)
-                    color = "#3FB950" if sp >= 100 else "#D29922" if sp >= 80 else "#F85149"
-                    ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
-                          if pd.notna(r["CREATED_TIMESTAMP"]) else "")
-                    st.markdown(f"""
-                    <div style="background:var(--c-surface2);border:1px solid var(--c-border);
-                                border-radius:var(--r-md);padding:.875rem 1rem;margin-bottom:.5rem">
-                      <div style="display:flex;justify-content:space-between;align-items:center">
-                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}</span>
-                        <span style="font-size:.75rem;color:var(--c-text-sub)">{ts}</span>
-                      </div>
-                      <div style="display:flex;gap:.75rem;margin-top:.375rem;
-                                  font-size:.8rem;color:var(--c-text-sub)">
-                        <span>\u2713 {passed}</span><span>\u2717 {failed}</span>
-                        <span style="color:{color};font-weight:700">{sp:.1f}%</span>
-                      </div>
-                      {pct_bar(sp, color)}
-                    </div>""", unsafe_allow_html=True)
-            else:
-                empty_state("\u23f1\ufe0f", "No executions yet", "Run DQ rules to see results here")
-        except Exception:
-            st.info("Run history not available yet.")
-
-    div()
-    st.markdown("## Recent Activity")
-    try:
-        audit_df = dash_audit()
-        if not audit_df.empty:
-            st.dataframe(audit_df, use_container_width=True, hide_index=True,
-                column_config={"Timestamp": st.column_config.DatetimeColumn(
-                    format="MMM DD, YYYY HH:mm")})
-        else:
-            empty_state("\U0001f4cb", "No activity yet")
-    except Exception:
-        st.info("Audit log not available.")
-*
-ˑ�� fc259da7060042e7dfc941318df6bf20
 �R
 'DATA QUALITY APP (EA)/pages/datasets.py�Q# Datasets CRUD page for DQ Framework app
 # Co-authored with CoCo
@@ -2586,970 +3807,10 @@ def page():
                         st.error(f"\u274c  {e}")
 *
 Ǒ�� 42ad2a884ca90079ccdcd37a42733bfd
-�*
-#DATA QUALITY APP (EA)/pages/cost.py�)# Cost observability page: credits by component, dataset, rule, AI usage and compute pool
-# Co-authored with CoCo
-
-import streamlit as st
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import empty_state, sticky_header
-
-WINDOWS = {"Last 7 days": 7, "Last 30 days": 30, "Last 90 days": 90}
-
-
-def page():
-    sticky_header("Cost", "Credits used by profiling, AI recommendations, DQ runs and the app")
-
-    days = WINDOWS[st.radio("Window", list(WINDOWS), index=1, horizontal=True,
-                            label_visibility="collapsed")]
-
-    @st.cache_data(ttl=300)
-    def by_component(n_days):
-        return session.sql(f"""
-            SELECT USAGE_DATE, COMPONENT, DATASET_NAME,
-                   SUM(COMPUTE_CREDITS) AS COMPUTE_CREDITS, SUM(AI_CREDITS) AS AI_CREDITS,
-                   SUM(EXECUTIONS) AS EXECUTIONS
-            FROM {FQN}.V_DQ_COST_BY_COMPONENT
-            WHERE USAGE_DATE >= DATEADD(day, -?, CURRENT_DATE())
-            GROUP BY ALL
-        """, params=[n_days]).to_pandas()
-
-    @st.cache_data(ttl=300)
-    def by_rule(n_days):
-        return session.sql(f"""
-            SELECT DATASET_NAME, RULE_CONFIG_ID, EXPECTATION_NAME,
-                   COUNT(*) AS RUNS, SUM(COMPUTE_CREDITS) AS COMPUTE_CREDITS,
-                   AVG(COMPUTE_CREDITS) AS AVG_CREDITS_PER_RUN
-            FROM {FQN}.V_DQ_COST_BY_RULE
-            WHERE START_TIME >= DATEADD(day, -?, CURRENT_TIMESTAMP())
-            GROUP BY ALL ORDER BY COMPUTE_CREDITS DESC LIMIT 20
-        """, params=[n_days]).to_pandas()
-
-    @st.cache_data(ttl=300)
-    def ai_usage(n_days):
-        return session.sql(f"""
-            SELECT MODEL_NAME, DATASET_NAME, COUNT(*) AS CALLS,
-                   SUM(INPUT_TOKENS) AS INPUT_TOKENS, SUM(OUTPUT_TOKENS) AS OUTPUT_TOKENS,
-                   SUM(AI_CREDITS) AS AI_CREDITS
-            FROM {FQN}.V_DQ_AI_USAGE
-            WHERE START_TIME >= DATEADD(day, -?, CURRENT_TIMESTAMP())
-            GROUP BY ALL ORDER BY AI_CREDITS DESC
-        """, params=[n_days]).to_pandas()
-
-    @st.cache_data(ttl=300)
-    def pool_credits(n_days):
-        return session.sql(f"""
-            SELECT USAGE_DATE, SUM(CREDITS) AS CREDITS
-            FROM {FQN}.V_DQ_APP_POOL_CREDITS
-            WHERE USAGE_DATE >= DATEADD(day, -?, CURRENT_DATE())
-            GROUP BY ALL ORDER BY USAGE_DATE
-        """, params=[n_days]).to_pandas()
-
-    try:
-        with st.spinner("Loading cost data…"):
-            comp = by_component(days)
-            rules = by_rule(days)
-            ai = ai_usage(days)
-            pool = pool_credits(days)
-    except Exception as e:
-        empty_state("\U0001f512", "Cost data unavailable",
-                    "Your role needs SNOWFLAKE.USAGE_VIEWER (ACCOUNT_USAGE access) to see costs. "
-                    f"Details: {str(e)[:200]}")
-        return
-
-    st.caption("Compute credits can take up to 8 hours to appear, AI credits a few minutes. "
-               "Warehouse idle time and cloud-services credits are not attributed to individual queries.")
-
-    def total(component, col):
-        return float(comp.loc[comp["COMPONENT"] == component, col].sum()) if not comp.empty else 0.0
-
-    k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Profiler", f"{total('PROFILER', 'COMPUTE_CREDITS'):.4f}")
-    k2.metric("AI recommend", f"{total('AI_RECOMMEND', 'COMPUTE_CREDITS') + total('AI_RECOMMEND', 'AI_CREDITS'):.4f}",
-              help="Warehouse credits for dry runs plus AI_COMPLETE credits")
-    k3.metric("DQ runs", f"{total('DQ_RUN', 'COMPUTE_CREDITS'):.4f}")
-    k4.metric("App queries", f"{total('APP', 'COMPUTE_CREDITS'):.4f}")
-    k5.metric("App compute pool", f"{float(pool['CREDITS'].sum()) if not pool.empty else 0.0:.4f}")
-
-    if comp.empty:
-        empty_state("\U0001f4b0", "No attributed cost yet",
-                    "Run a profile, recommendation or DQ job; costs appear once Snowflake publishes usage.")
-    else:
-        comp["CREDITS"] = comp["COMPUTE_CREDITS"].astype(float) + comp["AI_CREDITS"].astype(float)
-        st.subheader("Daily credits by component")
-        trend = comp.pivot_table(index="USAGE_DATE", columns="COMPONENT", values="CREDITS",
-                                 aggfunc="sum", fill_value=0)
-        st.bar_chart(trend)
-
-        st.subheader("Top datasets")
-        ds = (comp.dropna(subset=["DATASET_NAME"])
-                  .groupby(["DATASET_NAME", "COMPONENT"], as_index=False)["CREDITS"].sum()
-                  .pivot_table(index="DATASET_NAME", columns="COMPONENT", values="CREDITS", fill_value=0))
-        if not ds.empty:
-            ds["TOTAL"] = ds.sum(axis=1)
-            st.dataframe(ds.sort_values("TOTAL", ascending=False).head(10), use_container_width=True)
-
-    c1, c2 = st.columns(2)
-    with c1:
-        st.subheader("Most expensive rules")
-        if rules.empty:
-            st.caption("No rule-level cost yet.")
-        else:
-            st.dataframe(rules, hide_index=True, use_container_width=True)
-    with c2:
-        st.subheader("AI usage by model")
-        if ai.empty:
-            st.caption("No AI usage yet.")
-        else:
-            st.dataframe(ai, hide_index=True, use_container_width=True)
-
-    if not pool.empty:
-        st.subheader("App compute pool (DQM_COMPUTE_POOL_XS)")
-        st.line_chart(pool.set_index("USAGE_DATE")["CREDITS"])
-*
-Ñ�� 88a0ac74922a352be20dd82b284a0fab
 {
 'DATA QUALITY APP (EA)/pages/__init__.py$# DQ Framework page modules package
 *
 ���� 57afec11783e18ea52edfe45b7dcb6e0
-�(
-&DATA QUALITY APP (EA)/streamlit_app.py�(# DQ Framework multi-page Streamlit app entry point
-
-import streamlit as st
-import sys
-import os
-
-# Ensure app directory is on the import path for shared/ and pages/
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-st.set_page_config(
-    page_title="DQ Framework",
-    page_icon="\U0001f3af",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-# ── Inject fonts + CSS ──
-from shared.style import inject_fonts, inject_css
-inject_fonts()
-inject_css()
-
-# ── Import pages ──
-from pages.home import page as home_page
-from pages.projects import page as projects_page
-from pages.datasets import page as datasets_page
-from pages.rules import page as rules_page
-from pages.jobs import page as jobs_page
-from pages.results import page as results_page
-from pages.reconciliation import page as recon_page
-from pages.schedules import page as schedules_page
-from pages.cost import page as cost_page
-
-# ── Page registry ──
-PAGE_MAP = {
-    "\U0001f3e0 Home": home_page,
-    "\U0001f4c1 Projects": projects_page,
-    "\U0001f4e6 Datasets": datasets_page,
-    "\u2699\ufe0f Rules": rules_page,
-    "\U0001f680 Jobs": jobs_page,
-    "\U0001f4ca Results": results_page,
-    "\U0001f504 Reconciliation": recon_page,
-    "\u23f0 Schedules": schedules_page,
-    "\U0001f4b0 Cost": cost_page,
-}
-
-# Grouped navigation definition
-NAV_GROUPS = [
-    ("", ["\U0001f3e0 Home"]),
-    ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules"]),
-    ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
-    ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
-    ("Observability", ["\U0001f4b0 Cost"]),
-]
-
-# ── Sidebar ──
-with st.sidebar:
-    # Gradient logo badge
-    st.markdown("""
-    <div class="sidebar-logo">
-      <div class="logo-badge">
-        <div class="logo-icon">\U0001f6e1</div>
-        <div>
-          <div class="logo-text">DATA QUALITY APP</div>
-          <div class="logo-sub">Tiger Analytics</div>
-        </div>
-      </div>
-    </div>""", unsafe_allow_html=True)
-
-    # Initialize page state
-    if "page" not in st.session_state:
-        st.session_state.page = "\U0001f3e0 Home"
-
-    # Grouped button navigation
-    for _grp_label, _items in NAV_GROUPS:
-        if _grp_label:
-            st.markdown(
-                f'<div class="nav-section-label">{_grp_label}</div>',
-                unsafe_allow_html=True,
-            )
-        for _item in _items:
-            _active = st.session_state.page == _item
-            if st.button(
-                _item,
-                key=f"nav_{_item}",
-                use_container_width=True,
-                type="primary" if _active else "secondary",
-            ):
-                st.session_state.page = _item
-                st.rerun()
-
-    # Quick-stats strip
-    from shared.db import session, FQN
-    try:
-        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
-        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
-        ra = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
-        ).to_pandas()["C"][0])
-        st.markdown(f"""
-        <div style="padding:.75rem 1rem;border-top:1px solid rgba(255,255,255,.07);margin-top:1rem">
-          <div class="stat-row"><span class="stat-dot" style="background:#F15A22"></span> {p} Projects</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#00E5A0"></span> {d} Datasets</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#7C6DF0"></span> {ra} Active Rules</div>
-        </div>""", unsafe_allow_html=True)
-    except Exception:
-        pass
-
-    # Connection pill
-    try:
-        user = session.sql("SELECT CURRENT_USER()").collect()[0][0]
-        role = session.sql("SELECT CURRENT_ROLE()").collect()[0][0]
-        wh = session.sql("SELECT CURRENT_WAREHOUSE()").collect()[0][0]
-        st.markdown(f"""
-        <div class="connection-pill">
-          <span class="conn-dot"></span>
-          <div>
-            <div style="color:var(--c-text-sub);font-size:11px;font-family:var(--mono)">SNOWFLAKE</div>
-            <div style="font-size:10px;color:var(--c-text-muted);font-family:var(--mono)">
-              {user} &middot; {role} &middot; {wh}
-            </div>
-          </div>
-        </div>""", unsafe_allow_html=True)
-    except Exception:
-        pass
-
-    st.markdown("""
-    <div class="ta-sidebar-footer">
-      <span style="font-size:.65rem;color:var(--c-text-muted);font-family:var(--mono)">
-        v2.0 &middot; Neon Console
-      </span>
-    </div>""", unsafe_allow_html=True)
-
-# ── Run the selected page ──
-page_fn = PAGE_MAP.get(st.session_state.page, home_page)
-page_fn()
-
-# ── Footer ──
-st.markdown(
-    '<div style="margin-top:3rem;padding-top:1rem;border-top:1px solid var(--c-border);'
-    'text-align:center;font-size:0.75rem;color:var(--c-text-muted);letter-spacing:.03em;">'
-    'Snowflake Native App &middot; Powered by '
-    '<span style="color:#F15A22;font-weight:700">Tiger Analytics</span>'
-    '</div>',
-    unsafe_allow_html=True,
-)
-*
-���� a5b6a437627a3dc34220b822f173f920
-�
-app/pages/rules.py��# Rule configuration page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import json as json_lib
-from shared.db import (session, FQN, get_databases, get_schemas, get_tables,
-                       get_columns, get_columns_with_types, filter_cols_by_type)
-from shared.helpers import (empty_state, search_df, paginate, style_table,
-                            render_stepper, sticky_header)
-from pages.recommend import render_recommend_tab
-
-
-def _safe_columns(db, sch, tbl):
-    """Column list for a table, or [] with a warning if it doesn't exist / isn't accessible."""
-    try:
-        return get_columns(db, sch, tbl)
-    except Exception as e:
-        st.warning(f"Table {db}.{sch}.{tbl} is not accessible: {str(e).splitlines()[0][:200]}")
-        return []
-
-
-def page():
-    sticky_header("Configuration &rsaquo; Rules", "Configure DQ rule checks")
-
-    @st.cache_data(ttl=60)
-    def load_datasets_for_rules():
-        return session.sql(
-            f"SELECT d.DATASET_ID,d.DATASET_NAME,d.DATABASE_NAME,d.SCHEMA_NAME,"
-            f"d.TABLE_NAME,d.DATASET_TYPE,COALESCE(p.PROJECT_NAME,'\u2014') AS PROJECT_NAME "
-            f"FROM {FQN}.DQ_DATASET d "
-            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
-            f"ORDER BY d.DATASET_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_expectations():
-        return session.sql(
-            f"SELECT EXPECTATION_ID,VALIDATION_NAME,DESCRIPTION,DIMENSION,"
-            f"CHECK_TYPE,CHECK_LEVEL,EXPECTED_DATATYPE "
-            f"FROM {FQN}.DQ_EXPECTATION_MASTER WHERE IS_ACTIVE='Y' ORDER BY VALIDATION_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_exp_args(eid):
-        return session.sql(
-            f"SELECT ARGUMENT_NAME,ARGUMENT_TYPE,ARGUMENT_DESC,IS_MANDATORY,"
-            f"DEFAULT_VALUE,HELP_TEXT FROM {FQN}.DQ_EXPECTATION_ARGUMENTS "
-            f"WHERE EXPECTATION_ID=?", params=[int(eid)]
-        ).to_pandas()
-
-    @st.cache_data(ttl=30)
-    def load_rules(dsid):
-        return session.sql(
-            f"SELECT RULE_CONFIG_ID,EXPECTATION_NAME,COLUMN_NAME,KWARGS,"
-            f"DIMENSION,SEVERITY,IS_ACTIVE FROM {FQN}.DQ_RULE_CONFIG "
-            f"WHERE DATASET_ID=? ORDER BY RULE_CONFIG_ID", params=[int(dsid)]
-        ).to_pandas()
-
-    ds_df = load_datasets_for_rules()
-    if ds_df.empty:
-        empty_state("\U0001f4e6", "No datasets found", "Create a dataset before configuring rules.")
-        return
-
-    ds_opts = dict(zip(ds_df["DATASET_NAME"], ds_df["DATASET_ID"]))
-    r_dataset = st.selectbox("Dataset", list(ds_opts.keys()),
-                             help="Select a dataset to view or add rules")
-    ds_id = int(ds_opts[r_dataset])
-    ds_row = ds_df[ds_df["DATASET_ID"] == ds_id].iloc[0]
-
-    rule_count = int(session.sql(
-        f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=?",
-        params=[ds_id]).to_pandas()["C"][0])
-    render_stepper(ds_row["PROJECT_NAME"], r_dataset, rule_count)
-
-    tab_view, tab_add, tab_rec = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule", "\u2728  Recommend"])
-
-    with tab_rec:
-        render_recommend_tab(ds_id, r_dataset, on_change=load_rules.clear)
-
-    with tab_view:
-        rules_df = load_rules(ds_id)
-        if rules_df.empty:
-            empty_state("\u2705", "No rules yet",
-                        f"Dataset \u201c{r_dataset}\u201d has no validation rules configured.",
-                        "\u2192  Open the \u2018\u2795  Add Rule\u2019 tab above to create your first rule.")
-        else:
-            bar_l, bar_r = st.columns([5, 1])
-            with bar_l:
-                srch_r = st.text_input("\U0001f50d  Search rules\u2026",
-                                       label_visibility="collapsed", key="r_search")
-            with bar_r:
-                with st.popover("\u2699\ufe0f  Filters", use_container_width=True):
-                    fs = st.multiselect("Severity", ["CRITICAL", "HIGH", "MEDIUM", "LOW"], key="rf_sev")
-                    fx = st.multiselect("Status", ["Active", "Inactive"], key="rf_stat")
-                    fd = st.multiselect("Dimension", sorted(rules_df["DIMENSION"].dropna().unique()), key="rf_dim")
-                    fc = st.multiselect("Column", sorted(rules_df["COLUMN_NAME"].dropna().unique()), key="rf_col")
-
-            disp = rules_df.copy()
-            if fs: disp = disp[disp["SEVERITY"].isin(fs)]
-            if fx: disp = disp[disp["IS_ACTIVE"].isin(
-                [{"Active": True, "Inactive": False}[s] for s in fx])]
-            if fd: disp = disp[disp["DIMENSION"].isin(fd)]
-            if fc: disp = disp[disp["COLUMN_NAME"].isin(fc)]
-            disp = search_df(disp, srch_r)
-            st.caption(f"{len(disp)} of {len(rules_df)} rules")
-            page_df = paginate(disp, "rules")
-            st.dataframe(style_table(page_df), use_container_width=True, hide_index=True,
-                column_config={
-                    "RULE_CONFIG_ID":   st.column_config.NumberColumn("ID", width=55),
-                    "EXPECTATION_NAME": st.column_config.TextColumn("Expectation", width=200),
-                    "COLUMN_NAME":      st.column_config.TextColumn("Column", width=130),
-                    "DIMENSION":        st.column_config.TextColumn("Dimension", width=120),
-                    "SEVERITY":         st.column_config.TextColumn("Severity", width=90),
-                    "IS_ACTIVE":        st.column_config.CheckboxColumn("Active", width=65),
-                    "KWARGS":           st.column_config.TextColumn("Config", width=200),
-                })
-
-    with tab_add:
-        exp_df = load_expectations()
-        if exp_df.empty:
-            st.warning("\u26a0\ufe0f  No active expectations found \u2014 contact administrator.")
-            return
-
-        st.markdown('<div class="card"><div class="card-title">\U0001f3af  Choose Expectation</div>',
-                    unsafe_allow_html=True)
-        c1, c2 = st.columns(2)
-        with c1:
-            dims = sorted(exp_df["DIMENSION"].dropna().unique().tolist())
-            r_dim = st.selectbox("Quality Dimension *", dims)
-        with c2:
-            fexp = exp_df[exp_df["DIMENSION"] == r_dim]
-            exp_opts = dict(zip(fexp["VALIDATION_NAME"], fexp["EXPECTATION_ID"]))
-            r_exp = st.selectbox("Expectation *", list(exp_opts.keys()))
-
-        eid = int(exp_opts[r_exp])
-        exp_row = fexp[fexp["EXPECTATION_ID"] == eid].iloc[0]
-        if exp_row["DESCRIPTION"]:
-            st.info(f"\U0001f4d6  {exp_row['DESCRIPTION']}")
-        st.markdown('</div>', unsafe_allow_html=True)
-
-        st.markdown('<div class="card"><div class="card-title">\u2699\ufe0f  Arguments</div>',
-                    unsafe_allow_html=True)
-        args_df = load_exp_args(eid)
-        col_list = []
-        if (ds_row["DATASET_TYPE"] == "TABLE"
-                and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"]):
-            try:
-                col_type_map = get_columns_with_types(
-                    ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
-            except Exception as e:
-                st.warning(f"Source table {ds_row['DATABASE_NAME']}.{ds_row['SCHEMA_NAME']}."
-                           f"{ds_row['TABLE_NAME']} is not accessible, so its columns can't be listed: "
-                           f"{str(e).splitlines()[0][:200]}")
-                col_type_map = {}
-            col_list = filter_cols_by_type(
-                col_type_map, exp_row.get("EXPECTED_DATATYPE", "ALL"))
-
-        kwargs_dict = {}
-        RECON_EXP = "expect_table_row_count_to_equal_other_table"
-        SRCFILE_EXP = "expect_table_row_count_to_equal_source_file"
-
-        if r_exp == RECON_EXP:
-            _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset)
-        elif r_exp == SRCFILE_EXP:
-            _render_srcfile_args(kwargs_dict, ds_row, r_dataset)
-        elif not args_df.empty:
-            _render_generic_args(args_df, kwargs_dict, col_list, ds_df, r_dataset)
-        else:
-            st.caption("No arguments required for this expectation.")
-        st.markdown('</div>', unsafe_allow_html=True)
-
-        st.markdown('<div class="card"><div class="card-title">\U0001f3f7\ufe0f  Rule Settings</div>',
-                    unsafe_allow_html=True)
-        s1, s2 = st.columns(2)
-        with s1: r_sev = st.selectbox("Severity *", ["CRITICAL", "HIGH", "MEDIUM", "LOW"])
-        with s2: r_act = st.checkbox("Enable Immediately", value=True)
-        r_desc = st.text_area("Rule Description",
-                              placeholder="Why this validation matters\u2026", height=80)
-        st.markdown('</div>', unsafe_allow_html=True)
-
-        if st.button("\u2728  Create Rule", use_container_width=True, type="primary"):
-            if r_exp == RECON_EXP:
-                missing = ["SOURCE_TABLE"] if not kwargs_dict.get("source_table") else []
-                if kwargs_dict.get("scd_type") in (1, 2) and not kwargs_dict.get("partition_keys"):
-                    missing.append("BUSINESS / PARTITION KEYS")
-            else:
-                missing = ([r["ARGUMENT_NAME"].upper()
-                            for _, r in args_df.iterrows()
-                            if r["IS_MANDATORY"] and not kwargs_dict.get(r["ARGUMENT_NAME"])]
-                           if not args_df.empty else [])
-            if missing:
-                st.error(f"\u274c  Missing required arguments: {', '.join(missing)}")
-            else:
-                try:
-                    kw_json = json_lib.dumps(kwargs_dict) if kwargs_dict else None
-                    col_name = (kwargs_dict.get("column")
-                                or kwargs_dict.get("column_name")
-                                or kwargs_dict.get("COLUMN"))
-                    if not col_name:
-                        parts = [v for k, v in kwargs_dict.items()
-                                 if k.lower() in ("column_a", "column_b") and v]
-                        col_name = ",".join(parts) if parts else None
-                    nid = int(session.sql(
-                        f"SELECT COALESCE(MAX(RULE_CONFIG_ID),0)+1 n "
-                        f"FROM {FQN}.DQ_RULE_CONFIG"
-                    ).to_pandas()["N"][0])
-                    session.sql(
-                        f"INSERT INTO {FQN}.DQ_RULE_CONFIG "
-                        f"(RULE_CONFIG_ID,EXPECTATION_ID,DATASET_ID,EXPECTATION_NAME,"
-                        f"EXPECTATION_TYPE,CHECK_TYPE,KWARGS,DIMENSION,COLUMN_NAME,"
-                        f"RULE_DESCRIPTION,SEVERITY,IS_ACTIVE,CREATED_BY,CREATED_TIMESTAMP) "
-                        f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
-                        params=[nid, eid, ds_id, r_exp.upper(),
-                                str(exp_row["CHECK_TYPE"]).upper(),
-                                str(exp_row["CHECK_TYPE"]).upper(),
-                                kw_json, r_dim.upper(),
-                                col_name.upper() if col_name else None,
-                                r_desc.strip().capitalize() or None,
-                                r_sev.upper(), r_act],
-                    ).collect()
-                    st.success(f"\u2705  Rule **{r_exp.upper()}** created \u2014 ID {nid}")
-                    load_rules.clear()
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"\u274c  {e}")
-
-
-def _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset):
-    st.caption(f"\U0001f3af  Target (validated) = **{r_dataset}** \u00b7 pick the SOURCE table below.")
-    sc1, sc2, sc3 = st.columns(3)
-    with sc1:
-        s_db = st.selectbox("Source Database *", get_databases(), key="rc_sdb")
-    with sc2:
-        s_sch = st.selectbox("Source Schema *",
-                             get_schemas(s_db) if s_db else [], key="rc_ssch")
-    with sc3:
-        src_tbls = get_tables(s_db, s_sch) if s_db and s_sch else []
-        if s_db == ds_row["DATABASE_NAME"] and s_sch == ds_row["SCHEMA_NAME"]:
-            src_tbls = [t for t in src_tbls if t != ds_row["TABLE_NAME"]]
-        s_tbl = st.selectbox("Source Table *", src_tbls, key="rc_stbl")
-    kwargs_dict["source_database"] = (s_db or "").upper() or None
-    kwargs_dict["source_schema"] = (s_sch or "").upper() or None
-    kwargs_dict["source_table"] = (s_tbl or "").upper() or None
-    TYPE_OPTS = {
-        "Simple count": (0, "Total rows in source must equal total rows in target. No keys or dates used."),
-        "SCD Type 1": (1, "Target overwrites changes in place. Source is de-duplicated on business keys, then counts are compared."),
-        "SCD Type 2": (2, "Target keeps history with an active flag. Active and inactive counts are checked separately."),
-    }
-    rc_mode = st.radio("1. How does the target table store data?", list(TYPE_OPTS),
-                       index=2, horizontal=True, key="rc_mode")
-    scd, type_help = TYPE_OPTS[rc_mode]
-    st.caption(type_help)
-    kwargs_dict["scd_type"] = scd
-
-    if scd in (1, 2):
-        SCOPE_OPTS = {
-            "Latest load": ("latest_load", "Compares only the most recent load on each side, "
-                                           "matching rows on business keys. Recommended."),
-            "All rows": ("full", "Compares the complete tables every run (counts only). "
-                                 "For SCD Type 2 only the active count is checked."),
-        }
-        scope = st.radio("2. Which rows should be compared?", list(SCOPE_OPTS),
-                         horizontal=True, key="rc_recon_mode")
-        kwargs_dict["recon_mode"], scope_help = SCOPE_OPTS[scope]
-        st.caption(scope_help)
-    else:
-        kwargs_dict["recon_mode"] = "full"
-    kwargs_dict["data_source"] = (st.text_input(
-        "Data Source label", value="MDM", key="rc_dsrc",
-        help="Shown as DATA_SOURCE in recon results (e.g. MDM)") or "").strip().upper() or None
-    if scd in (1, 2):
-        if col_list:
-            pkeys = st.multiselect("Business / Partition Keys *", col_list, key="rc_pk")
-            kwargs_dict["partition_keys"] = [k.upper() for k in pkeys]
-        else:
-            pk_txt = st.text_input("Business / Partition Keys * (comma-separated)", key="rc_pk_txt")
-            kwargs_dict["partition_keys"] = [k.strip().upper() for k in pk_txt.split(",") if k.strip()]
-        src_cols = _safe_columns(s_db, s_sch, s_tbl) if (s_db and s_sch and s_tbl) else []
-        tgt_cols = (_safe_columns(ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
-                    if ds_row["DATASET_TYPE"] == "TABLE"
-                    and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"] else [])
-
-        def _date_idx(cols, default):
-            return cols.index(default) if default in cols else 0
-
-        d1, d2 = st.columns(2)
-        with d1:
-            if src_cols:
-                kwargs_dict["core_insert_date_col"] = st.selectbox(
-                    "Source Date Col", src_cols,
-                    index=_date_idx(src_cols, "INSERT_DATE_TIME"), key="rc_cdate").upper()
-            else:
-                kwargs_dict["core_insert_date_col"] = (st.text_input(
-                    "Source Date Col", value="INSERT_DATE_TIME", key="rc_cdate") or "INSERT_DATE_TIME").upper()
-        with d2:
-            if tgt_cols:
-                kwargs_dict["conformed_update_date_col"] = st.selectbox(
-                    "Comparison Date Col", tgt_cols,
-                    index=_date_idx(tgt_cols, "UPDATE_DATE_TIME"), key="rc_udate").upper()
-            else:
-                kwargs_dict["conformed_update_date_col"] = (st.text_input(
-                    "Comparison Date Col", value="UPDATE_DATE_TIME", key="rc_udate") or "UPDATE_DATE_TIME").upper()
-        if scd == 2:
-            f1, f2, f3 = st.columns(3)
-            with f1:
-                kwargs_dict["active_flag_col"] = (st.text_input(
-                    "Active Flag Col", value="IS_ACTIVE", key="rc_flagc") or "IS_ACTIVE").upper()
-            with f2:
-                kwargs_dict["active_value"] = st.text_input("Active Value", value="Y", key="rc_av") or "Y"
-            with f3:
-                kwargs_dict["inactive_value"] = st.text_input("Inactive Value", value="N", key="rc_iv") or "N"
-
-
-def _render_srcfile_args(kwargs_dict, ds_row, r_dataset):
-    st.caption(f"\U0001f3af  Validates CORE table **{r_dataset}** against source-file counts "
-               f"recorded in an audit-control table.")
-    DEF_DB, DEF_SCH, DEF_TBL = "PRISM_META_PROD", "META", "AUDIT_CONTROL"
-
-    def _sel_idx(opts, default):
-        return opts.index(default) if default in opts else 0
-
-    dbs = get_databases()
-    a1, a2, a3 = st.columns(3)
-    with a1:
-        a_db = st.selectbox("Audit Database", dbs, index=_sel_idx(dbs, DEF_DB), key="sf_db")
-    with a2:
-        a_schs = get_schemas(a_db) if a_db else []
-        a_sch = st.selectbox("Audit Schema", a_schs, index=_sel_idx(a_schs, DEF_SCH), key="sf_sch")
-    with a3:
-        a_tbls = get_tables(a_db, a_sch) if a_db and a_sch else []
-        a_tbl = st.selectbox("Audit Table", a_tbls, index=_sel_idx(a_tbls, DEF_TBL), key="sf_tbl")
-    if a_db and a_sch and a_tbl:
-        kwargs_dict["audit_control_table"] = f"{a_db}.{a_sch}.{a_tbl}".upper()
-
-    a_cols = _safe_columns(a_db, a_sch, a_tbl) if (a_db and a_sch and a_tbl) else []
-    cc1, cc2 = st.columns(2)
-    with cc1:
-        if a_cols:
-            kwargs_dict["source_count_col"] = st.selectbox(
-                "Source Count Column", a_cols,
-                index=_sel_idx(a_cols, "NUMBER_OF_RECORDS_SOURCE"), key="sf_srccol").upper()
-        else:
-            kwargs_dict["source_count_col"] = (st.text_input(
-                "Source Count Column", value="NUMBER_OF_RECORDS_SOURCE",
-                key="sf_srccol") or "NUMBER_OF_RECORDS_SOURCE").upper()
-    with cc2:
-        if a_cols:
-            kwargs_dict["target_count_col"] = st.selectbox(
-                "Target (CORE) Count Column", a_cols,
-                index=_sel_idx(a_cols, "NUMBER_OF_RECORDS_TARGET"), key="sf_tgtcol").upper()
-        else:
-            kwargs_dict["target_count_col"] = (st.text_input(
-                "Target (CORE) Count Column", value="NUMBER_OF_RECORDS_TARGET",
-                key="sf_tgtcol") or "NUMBER_OF_RECORDS_TARGET").upper()
-
-
-def _render_generic_args(args_df, kwargs_dict, col_list, ds_df, r_dataset):
-    arg_rows = list(args_df.iterrows())
-    for i in range(0, len(arg_rows), 2):
-        cols = st.columns(2)
-        for j, col_ctx in enumerate(cols):
-            if i + j >= len(arg_rows):
-                break
-            _, arg = arg_rows[i + j]
-            aname = arg["ARGUMENT_NAME"]
-            atype = str(arg["ARGUMENT_TYPE"] or "str").lower()
-            mand = arg["IS_MANDATORY"]
-            defv = str(arg["DEFAULT_VALUE"] or "").strip()
-            help_t = str(arg["HELP_TEXT"] or "").strip()
-            desc = str(arg["ARGUMENT_DESC"] or "").strip()
-            label = f"{aname.upper()} {'*' if mand else ''}"
-            is_col = aname.lower() in ("column", "column_a", "column_b") and col_list
-            is_cols = aname.lower() in ("column_set", "column_list", "columns") and col_list
-            is_bool = "bool" in atype
-            is_num = any(t in atype for t in ("int", "float", "number", "comparable"))
-            is_pct = "mostly" in aname.lower()
-            is_list = any(t in atype for t in ("list", "set"))
-            is_other_ds = aname.lower() == "other_dataset_name"
-            with col_ctx:
-                if is_other_ds:
-                    other_opts = [n for n in ds_df["DATASET_NAME"].tolist() if n != r_dataset]
-                    v = st.selectbox(label, [""] + other_opts, key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v or None
-                elif is_cols:
-                    v = st.multiselect(label, col_list, key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v or None
-                elif is_col:
-                    v = st.selectbox(label, [""] + col_list, key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v or None
-                elif is_bool:
-                    v = st.selectbox(label, ["TRUE", "FALSE"],
-                                     index=0 if defv.lower() in ("true", "1") else 1,
-                                     key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v == "TRUE"
-                elif is_pct:
-                    v = st.number_input(label, 0.0, 1.0,
-                                        float(defv) if defv else 1.0,
-                                        step=0.01, format="%.2f",
-                                        key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v
-                elif is_num:
-                    v = st.number_input(label, value=float(defv) if defv else 0.0,
-                                        key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v
-                elif is_list:
-                    v = st.text_input(label, value=defv, key=f"a_{aname}",
-                                      help=desc, placeholder=help_t or "Comma-separated values")
-                    kwargs_dict[aname] = (
-                        "[" + ",".join(f"'{x.strip()}'" for x in v.split(",") if x.strip()) + "]"
-                        if v else None
-                    )
-                else:
-                    v = st.text_input(label, value=defv, key=f"a_{aname}",
-                                      help=desc, placeholder=help_t)
-                    kwargs_dict[aname] = v or None
-*
-���� 6c798982e95c51fd066d819152c7dd43
-�)
-app/pages/cost.py�)# Cost observability page: credits by component, dataset, rule, AI usage and compute pool
-# Co-authored with CoCo
-
-import streamlit as st
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import empty_state, sticky_header
-
-WINDOWS = {"Last 7 days": 7, "Last 30 days": 30, "Last 90 days": 90}
-
-
-def page():
-    sticky_header("Cost", "Credits used by profiling, AI recommendations, DQ runs and the app")
-
-    days = WINDOWS[st.radio("Window", list(WINDOWS), index=1, horizontal=True,
-                            label_visibility="collapsed")]
-
-    @st.cache_data(ttl=300)
-    def by_component(n_days):
-        return session.sql(f"""
-            SELECT USAGE_DATE, COMPONENT, DATASET_NAME,
-                   SUM(COMPUTE_CREDITS) AS COMPUTE_CREDITS, SUM(AI_CREDITS) AS AI_CREDITS,
-                   SUM(EXECUTIONS) AS EXECUTIONS
-            FROM {FQN}.V_DQ_COST_BY_COMPONENT
-            WHERE USAGE_DATE >= DATEADD(day, -?, CURRENT_DATE())
-            GROUP BY ALL
-        """, params=[n_days]).to_pandas()
-
-    @st.cache_data(ttl=300)
-    def by_rule(n_days):
-        return session.sql(f"""
-            SELECT DATASET_NAME, RULE_CONFIG_ID, EXPECTATION_NAME,
-                   COUNT(*) AS RUNS, SUM(COMPUTE_CREDITS) AS COMPUTE_CREDITS,
-                   AVG(COMPUTE_CREDITS) AS AVG_CREDITS_PER_RUN
-            FROM {FQN}.V_DQ_COST_BY_RULE
-            WHERE START_TIME >= DATEADD(day, -?, CURRENT_TIMESTAMP())
-            GROUP BY ALL ORDER BY COMPUTE_CREDITS DESC LIMIT 20
-        """, params=[n_days]).to_pandas()
-
-    @st.cache_data(ttl=300)
-    def ai_usage(n_days):
-        return session.sql(f"""
-            SELECT MODEL_NAME, DATASET_NAME, COUNT(*) AS CALLS,
-                   SUM(INPUT_TOKENS) AS INPUT_TOKENS, SUM(OUTPUT_TOKENS) AS OUTPUT_TOKENS,
-                   SUM(AI_CREDITS) AS AI_CREDITS
-            FROM {FQN}.V_DQ_AI_USAGE
-            WHERE START_TIME >= DATEADD(day, -?, CURRENT_TIMESTAMP())
-            GROUP BY ALL ORDER BY AI_CREDITS DESC
-        """, params=[n_days]).to_pandas()
-
-    @st.cache_data(ttl=300)
-    def pool_credits(n_days):
-        return session.sql(f"""
-            SELECT USAGE_DATE, SUM(CREDITS) AS CREDITS
-            FROM {FQN}.V_DQ_APP_POOL_CREDITS
-            WHERE USAGE_DATE >= DATEADD(day, -?, CURRENT_DATE())
-            GROUP BY ALL ORDER BY USAGE_DATE
-        """, params=[n_days]).to_pandas()
-
-    try:
-        with st.spinner("Loading cost data…"):
-            comp = by_component(days)
-            rules = by_rule(days)
-            ai = ai_usage(days)
-            pool = pool_credits(days)
-    except Exception as e:
-        empty_state("\U0001f512", "Cost data unavailable",
-                    "Your role needs SNOWFLAKE.USAGE_VIEWER (ACCOUNT_USAGE access) to see costs. "
-                    f"Details: {str(e)[:200]}")
-        return
-
-    st.caption("Compute credits can take up to 8 hours to appear, AI credits a few minutes. "
-               "Warehouse idle time and cloud-services credits are not attributed to individual queries.")
-
-    def total(component, col):
-        return float(comp.loc[comp["COMPONENT"] == component, col].sum()) if not comp.empty else 0.0
-
-    k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Profiler", f"{total('PROFILER', 'COMPUTE_CREDITS'):.4f}")
-    k2.metric("AI recommend", f"{total('AI_RECOMMEND', 'COMPUTE_CREDITS') + total('AI_RECOMMEND', 'AI_CREDITS'):.4f}",
-              help="Warehouse credits for dry runs plus AI_COMPLETE credits")
-    k3.metric("DQ runs", f"{total('DQ_RUN', 'COMPUTE_CREDITS'):.4f}")
-    k4.metric("App queries", f"{total('APP', 'COMPUTE_CREDITS'):.4f}")
-    k5.metric("App compute pool", f"{float(pool['CREDITS'].sum()) if not pool.empty else 0.0:.4f}")
-
-    if comp.empty:
-        empty_state("\U0001f4b0", "No attributed cost yet",
-                    "Run a profile, recommendation or DQ job; costs appear once Snowflake publishes usage.")
-    else:
-        comp["CREDITS"] = comp["COMPUTE_CREDITS"].astype(float) + comp["AI_CREDITS"].astype(float)
-        st.subheader("Daily credits by component")
-        trend = comp.pivot_table(index="USAGE_DATE", columns="COMPONENT", values="CREDITS",
-                                 aggfunc="sum", fill_value=0)
-        st.bar_chart(trend)
-
-        st.subheader("Top datasets")
-        ds = (comp.dropna(subset=["DATASET_NAME"])
-                  .groupby(["DATASET_NAME", "COMPONENT"], as_index=False)["CREDITS"].sum()
-                  .pivot_table(index="DATASET_NAME", columns="COMPONENT", values="CREDITS", fill_value=0))
-        if not ds.empty:
-            ds["TOTAL"] = ds.sum(axis=1)
-            st.dataframe(ds.sort_values("TOTAL", ascending=False).head(10), use_container_width=True)
-
-    c1, c2 = st.columns(2)
-    with c1:
-        st.subheader("Most expensive rules")
-        if rules.empty:
-            st.caption("No rule-level cost yet.")
-        else:
-            st.dataframe(rules, hide_index=True, use_container_width=True)
-    with c2:
-        st.subheader("AI usage by model")
-        if ai.empty:
-            st.caption("No AI usage yet.")
-        else:
-            st.dataframe(ai, hide_index=True, use_container_width=True)
-
-    if not pool.empty:
-        st.subheader("App compute pool (DQM_COMPUTE_POOL_XS)")
-        st.line_chart(pool.set_index("USAGE_DATE")["CREDITS"])
-*
-���� f74d2adb9f2a859df8846c3ebae7cf7d
-�(
-app/streamlit_app.py�(# DQ Framework multi-page Streamlit app entry point
-
-import streamlit as st
-import sys
-import os
-
-# Ensure app directory is on the import path for shared/ and pages/
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-st.set_page_config(
-    page_title="DQ Framework",
-    page_icon="\U0001f3af",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-# ── Inject fonts + CSS ──
-from shared.style import inject_fonts, inject_css
-inject_fonts()
-inject_css()
-
-# ── Import pages ──
-from pages.home import page as home_page
-from pages.projects import page as projects_page
-from pages.datasets import page as datasets_page
-from pages.rules import page as rules_page
-from pages.jobs import page as jobs_page
-from pages.results import page as results_page
-from pages.reconciliation import page as recon_page
-from pages.schedules import page as schedules_page
-from pages.cost import page as cost_page
-
-# ── Page registry ──
-PAGE_MAP = {
-    "\U0001f3e0 Home": home_page,
-    "\U0001f4c1 Projects": projects_page,
-    "\U0001f4e6 Datasets": datasets_page,
-    "\u2699\ufe0f Rules": rules_page,
-    "\U0001f680 Jobs": jobs_page,
-    "\U0001f4ca Results": results_page,
-    "\U0001f504 Reconciliation": recon_page,
-    "\u23f0 Schedules": schedules_page,
-    "\U0001f4b0 Cost": cost_page,
-}
-
-# Grouped navigation definition
-NAV_GROUPS = [
-    ("", ["\U0001f3e0 Home"]),
-    ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules"]),
-    ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
-    ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
-    ("Observability", ["\U0001f4b0 Cost"]),
-]
-
-# ── Sidebar ──
-with st.sidebar:
-    # Gradient logo badge
-    st.markdown("""
-    <div class="sidebar-logo">
-      <div class="logo-badge">
-        <div class="logo-icon">\U0001f6e1</div>
-        <div>
-          <div class="logo-text">DATA QUALITY APP</div>
-          <div class="logo-sub">Tiger Analytics</div>
-        </div>
-      </div>
-    </div>""", unsafe_allow_html=True)
-
-    # Initialize page state
-    if "page" not in st.session_state:
-        st.session_state.page = "\U0001f3e0 Home"
-
-    # Grouped button navigation
-    for _grp_label, _items in NAV_GROUPS:
-        if _grp_label:
-            st.markdown(
-                f'<div class="nav-section-label">{_grp_label}</div>',
-                unsafe_allow_html=True,
-            )
-        for _item in _items:
-            _active = st.session_state.page == _item
-            if st.button(
-                _item,
-                key=f"nav_{_item}",
-                use_container_width=True,
-                type="primary" if _active else "secondary",
-            ):
-                st.session_state.page = _item
-                st.rerun()
-
-    # Quick-stats strip
-    from shared.db import session, FQN
-    try:
-        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
-        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
-        ra = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
-        ).to_pandas()["C"][0])
-        st.markdown(f"""
-        <div style="padding:.75rem 1rem;border-top:1px solid rgba(255,255,255,.07);margin-top:1rem">
-          <div class="stat-row"><span class="stat-dot" style="background:#F15A22"></span> {p} Projects</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#00E5A0"></span> {d} Datasets</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#7C6DF0"></span> {ra} Active Rules</div>
-        </div>""", unsafe_allow_html=True)
-    except Exception:
-        pass
-
-    # Connection pill
-    try:
-        user = session.sql("SELECT CURRENT_USER()").collect()[0][0]
-        role = session.sql("SELECT CURRENT_ROLE()").collect()[0][0]
-        wh = session.sql("SELECT CURRENT_WAREHOUSE()").collect()[0][0]
-        st.markdown(f"""
-        <div class="connection-pill">
-          <span class="conn-dot"></span>
-          <div>
-            <div style="color:var(--c-text-sub);font-size:11px;font-family:var(--mono)">SNOWFLAKE</div>
-            <div style="font-size:10px;color:var(--c-text-muted);font-family:var(--mono)">
-              {user} &middot; {role} &middot; {wh}
-            </div>
-          </div>
-        </div>""", unsafe_allow_html=True)
-    except Exception:
-        pass
-
-    st.markdown("""
-    <div class="ta-sidebar-footer">
-      <span style="font-size:.65rem;color:var(--c-text-muted);font-family:var(--mono)">
-        v2.0 &middot; Neon Console
-      </span>
-    </div>""", unsafe_allow_html=True)
-
-# ── Run the selected page ──
-page_fn = PAGE_MAP.get(st.session_state.page, home_page)
-page_fn()
-
-# ── Footer ──
-st.markdown(
-    '<div style="margin-top:3rem;padding-top:1rem;border-top:1px solid var(--c-border);'
-    'text-align:center;font-size:0.75rem;color:var(--c-text-muted);letter-spacing:.03em;">'
-    'Snowflake Native App &middot; Powered by '
-    '<span style="color:#F15A22;font-weight:700">Tiger Analytics</span>'
-    '</div>',
-    unsafe_allow_html=True,
-)
-*
-���� 5c7e7c7a2765d7f19defc96c037aa593
 �
 app/shared/db.py�# Shared database connection and Snowflake helper functions for DQ Framework
 # Co-authored with CoCo
@@ -3833,205 +4094,6 @@ def page():
                         st.error(f"\u274c  {e}")
 *
 �؂� 351cf07fc4a324819b8a1441264c592d
-�F
-app/pages/home.py�F# Dashboard/Home page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header
-from shared.charts import chart_donut
-
-
-def page():
-    sticky_header("Home", "Overview of data quality health")
-
-    @st.cache_data(ttl=60)
-    def dash_stats():
-        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
-        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
-        rt = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG").to_pandas()["C"][0])
-        ra = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
-        ).to_pandas()["C"][0])
-        return p, d, rt, ra
-
-    @st.cache_data(ttl=60)
-    def dash_sev_dist():
-        return session.sql(
-            f"SELECT SEVERITY, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
-            f"WHERE IS_ACTIVE=TRUE GROUP BY SEVERITY ORDER BY CNT DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_dim_dist():
-        return session.sql(
-            f"SELECT DIMENSION, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
-            f"GROUP BY DIMENSION ORDER BY CNT DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_recent_runs():
-        return session.sql(f"""
-            SELECT d.DATASET_NAME, l.RUN_STATUS,
-                   l.SUCCESSFULL_EXPECTATIONS, l.UNSUCCESSFULL_EXPECTATIONS,
-                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP
-            FROM {FQN}.DQ_DATASET_RUN_LOG l
-            LEFT JOIN {FQN}.DQ_DATASET d ON l.DATASET_ID = d.DATASET_ID
-            ORDER BY l.CREATED_TIMESTAMP DESC LIMIT 8
-        """).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_recon_health():
-        try:
-            return session.sql(f"""
-                SELECT d.DATASET_NAME,
-                       SUM(CASE WHEN rr.RESULT='PASS' THEN 1 ELSE 0 END) AS PASSED,
-                       COUNT(*) AS TOTAL, MAX(rr.AUDIT_TIMESTAMP) AS LAST_RUN
-                FROM {FQN}.DQ_RECON_RESULTS rr
-                LEFT JOIN {FQN}.DQ_DATASET d ON rr.DATASET_ID = d.DATASET_ID
-                WHERE rr.DATASET_RUN_ID IN (
-                    SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS GROUP BY DATASET_ID
-                )
-                GROUP BY d.DATASET_NAME
-            """).to_pandas()
-        except Exception:
-            return pd.DataFrame()
-
-    @st.cache_data(ttl=60)
-    def dash_audit():
-        return session.sql(f"""
-            SELECT CREATED_BY AS "User", CREATED_TIMESTAMP AS "Timestamp",
-                   'Project Created' AS "Action", PROJECT_NAME AS "Detail"
-            FROM {FQN}.DQ_PROJECTS
-            UNION ALL
-            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Dataset Created', DATASET_NAME
-            FROM {FQN}.DQ_DATASET
-            UNION ALL
-            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Rule Created', EXPECTATION_NAME
-            FROM {FQN}.DQ_RULE_CONFIG
-            ORDER BY "Timestamp" DESC LIMIT 20
-        """).to_pandas()
-
-    p, d, rt, ra = dash_stats()
-    active_pct = round(100 * ra / rt) if rt else 0
-
-    k1, k2, k3, k4 = st.columns(4)
-    with k1: st.metric("Projects", p)
-    with k2: st.metric("Datasets", d)
-    with k3: st.metric("Total Rules", rt)
-    with k4: st.metric("Active Rules", ra, delta=f"{active_pct}% activated")
-
-    recon_health = dash_recon_health()
-    if not recon_health.empty:
-        failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]
-        if not failed_recon.empty:
-            names = ", ".join(failed_recon["DATASET_NAME"].dropna().tolist())
-            st.error(f"\u26a0\ufe0f  **Reconciliation failures detected** in: {names}")
-        else:
-            st.success(f"\u2705  All reconciliation checks passing across {len(recon_health)} dataset(s).")
-
-    div()
-    col_l, col_r = st.columns([5, 7])
-
-    with col_l:
-        st.markdown("## Severity Distribution")
-        sev_df = dash_sev_dist()
-        sev_colors = {"CRITICAL": "#F85149", "HIGH": "#FFA657",
-                      "MEDIUM": "#D29922", "LOW": "#3FB950"}
-        if not sev_df.empty:
-            for _, row in sev_df.iterrows():
-                s = str(row["SEVERITY"]).upper()
-                cnt = int(row["CNT"])
-                pct = round(100 * cnt / rt) if rt else 0
-                c = sev_colors.get(s, "#F15A22")
-                st.markdown(f"""
-                <div style="margin-bottom:.75rem">
-                  <div style="display:flex;justify-content:space-between;
-                              font-size:.8125rem;font-weight:600;margin-bottom:4px">
-                    <span>{sev_badge(s)}</span>
-                    <span style="color:var(--c-text-sub)">{cnt} rules</span>
-                  </div>
-                  {pct_bar(pct, c)}
-                </div>""", unsafe_allow_html=True)
-        else:
-            empty_state("\U0001f4ca", "No rules yet")
-
-        st.markdown("## By Dimension")
-        dim_df = dash_dim_dist()
-        if not dim_df.empty:
-            dim_pal = {"COMPLETENESS": "#3FB950", "UNIQUENESS": "#58A6FF", "VALIDITY": "#FFA657",
-                       "CONSISTENCY": "#BC8CFF", "ACCURACY": "#FF7B72", "TIMELINESS": "#79C0FF",
-                       "SCHEMA": "#D29922", "RECONCILIATION": "#F15A22", "VOLUME": "#39D353",
-                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72"}
-            st.altair_chart(chart_donut(dim_df, "DIMENSION", "CNT", dim_pal, height=240),
-                            use_container_width=True)
-        else:
-            st.caption("No rules configured yet.")
-
-        if not recon_health.empty:
-            st.markdown("## Reconciliation Health")
-            for _, r in recon_health.iterrows():
-                ok = int(r["PASSED"]) == int(r["TOTAL"])
-                pct = round(100 * int(r["PASSED"]) / int(r["TOTAL"])) if r["TOTAL"] else 0
-                c = "#3FB950" if ok else "#F85149"
-                ts = (pd.to_datetime(r["LAST_RUN"]).strftime("%b %d %H:%M")
-                       if pd.notna(r.get("LAST_RUN")) else "")
-                st.markdown(f"""
-                <div class="info-item">
-                  <span class="info-label">{r['DATASET_NAME']}</span>
-                  <span style="display:flex;align-items:center;gap:.75rem">
-                    <span style="font-size:.75rem;color:var(--c-text-muted)">{ts}</span>
-                    <span style="font-weight:800;color:{c}">{pct}%</span>
-                  </span>
-                </div>""", unsafe_allow_html=True)
-
-    with col_r:
-        st.markdown("## Recent Executions")
-        try:
-            runs_df = dash_recent_runs()
-            if not runs_df.empty:
-                for _, r in runs_df.iterrows():
-                    sp = float(r.get("SUCCESS_PERCENT", 0) or 0)
-                    passed = int(r.get("SUCCESSFULL_EXPECTATIONS", 0) or 0)
-                    failed = int(r.get("UNSUCCESSFULL_EXPECTATIONS", 0) or 0)
-                    color = "#3FB950" if sp >= 100 else "#D29922" if sp >= 80 else "#F85149"
-                    ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
-                          if pd.notna(r["CREATED_TIMESTAMP"]) else "")
-                    st.markdown(f"""
-                    <div style="background:var(--c-surface2);border:1px solid var(--c-border);
-                                border-radius:var(--r-md);padding:.875rem 1rem;margin-bottom:.5rem">
-                      <div style="display:flex;justify-content:space-between;align-items:center">
-                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}</span>
-                        <span style="font-size:.75rem;color:var(--c-text-sub)">{ts}</span>
-                      </div>
-                      <div style="display:flex;gap:.75rem;margin-top:.375rem;
-                                  font-size:.8rem;color:var(--c-text-sub)">
-                        <span>\u2713 {passed}</span><span>\u2717 {failed}</span>
-                        <span style="color:{color};font-weight:700">{sp:.1f}%</span>
-                      </div>
-                      {pct_bar(sp, color)}
-                    </div>""", unsafe_allow_html=True)
-            else:
-                empty_state("\u23f1\ufe0f", "No executions yet", "Run DQ rules to see results here")
-        except Exception:
-            st.info("Run history not available yet.")
-
-    div()
-    st.markdown("## Recent Activity")
-    try:
-        audit_df = dash_audit()
-        if not audit_df.empty:
-            st.dataframe(audit_df, use_container_width=True, hide_index=True,
-                column_config={"Timestamp": st.column_config.DatetimeColumn(
-                    format="MMM DD, YYYY HH:mm")})
-        else:
-            empty_state("\U0001f4cb", "No activity yet")
-    except Exception:
-        st.info("Audit log not available.")
-*
-�؂� 81c8f7b4a8f05177753c87b6737e9396
 �w
 app/pages/jobs.py�v# Execution/Jobs page for DQ Framework app
 # Co-authored with CoCo
@@ -6061,8 +6123,8 @@ for path in sys.argv[1:]:
 sys.exit(rc)
 *
 �؂� 1dc5e3982431c0586f8b855c1945494a
-�K
-CHANGELOG.md�K# Changelog
+�\
+CHANGELOG.md�[# Changelog
 
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
@@ -6098,6 +6160,36 @@ reported per pool only; runs before this change have no log rows.
 
 Verified here: AI usage (7,906 input / 2,196 output tokens, 0.034 credits) and compute-pool credits
 show in the views; compute rows pending the attribution delay.
+
+### Cost dashboard linked from Home; Cost page removed
+
+- Dashboard is now `dashboard/dq-cost.dash` (shared artifact
+  https://app.snowflake.com/ibptmkf/cs15635/#/artifact/37b38972-a514-4fe6-8c07-c2397223a174).
+  Adds sparklines on credit KPIs, and USD/INR cost cards plus a COST column using this account's
+  compute rate from `ORGANIZATION_USAGE.RATE_SHEET_DAILY` and an *INR per USD* control.
+- `pages/cost.py` removed from both app folders (nav entry and `snowflake.yml` artifact too).
+- `pages/home.py`: "Open DQ cost dashboard" button (`COST_DASHBOARD_URL`). **The other account
+  needs its own dashboard artifact URL here** — artifact links are account-specific.
+
+### Cost reporting moved to a Snowflake dashboard
+
+- **New** `dashboards/dq_cost.dash` ("DQ Framework Cost"), built on the V1.6.0 cost views:
+  scorecards (Profiler, AI recommend, DQ runs, App queries, App compute pool), daily credits by
+  component, top datasets, most expensive rules, AI usage by model, compute-pool trend, notes tile
+  with a link to the app.
+- Filters: cascading **Project → Dataset** (from `DQ_DATASET`) and **Date** range (default last 30 days).
+  App queries and the compute pool follow the date filter only (no dataset).
+- `app/pages/cost.py` (both app folders) now only points to the dashboard. Set `COST_DASHBOARD_URL`
+  after sharing the dashboard.
+- Viewers need SELECT on `DQ_FRAMEWORK.METADATA`, `SNOWFLAKE.USAGE_VIEWER`, and a warehouse
+  (dashboard queries run with the viewer's role).
+
+### `DATA QUALITY APP (EA)/` folder brought up to date with `app/`
+
+Workspace **Run** on `DATA QUALITY APP (EA)/streamlit_app.py` launched an old copy (no Recommend tab,
+Cost page, onboarding profiling or crash fixes). All code files were copied from `app/`; its own
+`snowflake.yml` keeps its title/warehouse/pool, with `artifacts` extended to every page and shared
+module. Keep both folders identical from now on (or use `app/` only).
 
 ### Bug fix — Rules page crashed on a missing source table
 
@@ -6221,9 +6313,10 @@ snow streamlit deploy --replace --role DWHBI_DEVELOPER --warehouse DWHBI_DEVELOP
 - [ ] Deploy `ddl_dml/V1.6.0__cost_observability.sql`
 - [ ] Redeploy `R__sp_data_profiler`, `R__sp_recommend_dq_rules`, `R__execute_dq_rules_master` (cost logging + pandas fix) and `V1.4.0` (task QUERY_TAG)
 - [ ] Redeploy the app with `snow streamlit deploy --replace`
+- [ ] Open `dashboard/dq-cost.dash`, save/share it in that account, and set `COST_DASHBOARD_URL` in `pages/home.py` to its artifact link
 - [ ] Optionally fix V1.2 in the repo (`$$` wrapping, task warehouse) so both accounts deploy from identical scripts
 *
-���� a0d594827504f08a5c38114b1a0f695d
+Χ�� 3878b33d312a2ddfdf7501dad063e06d
 �K
 Misc/issue_and_fix.md�J# DQM Framework — Full Analysis & Resolution Tracker
 
@@ -6840,6 +6933,696 @@ The framework has been significantly improved. The critical issues (unsafe paral
 75,175,Active,70,2026-02-19 09:04:51.280,normal_end@test.com,,10,50
 *
 �؂� fdefcd0310a64d9b7e5c23a6f23d6a82
+��
+!procedures/R__sp_rule_library.sql��-- Rule library: save rules as reusable templates, reuse a rule set or another dataset's rules on a target
+-- dataset (placeholders resolved, columns mapped, validated, dry-run), and sync linked rules on template edits.
+--   CALL SP_RULE_LIBRARY('SAVE_TEMPLATES', {'rule_config_ids': [..], 'rule_set_name': '..', 'description': '..'});
+--   CALL SP_RULE_LIBRARY('REUSE', {'source_type': 'RULE_SET'|'DATASET', 'source_id': n, 'target_dataset_id': n,
+--                                  'column_map': {'ORIG': 'TARGET'}, 'skip': ['key'], 'link': TRUE, 'apply': FALSE});
+--   CALL SP_RULE_LIBRARY('UPDATE_TEMPLATE', {'template_id': n, 'severity': '..', 'kwargs_template': {..}, 'description': '..'});
+--   CALL SP_RULE_LIBRARY('SYNC', {'template_id': n});
+USE DATABASE {{framework_db}};
+USE SCHEMA {{framework_schema}};
+CREATE OR REPLACE PROCEDURE SP_RULE_LIBRARY("P_ACTION" VARCHAR, "P_ARGS" OBJECT)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS $$
+import json
+import re
+
+PASS_RATE_WARN = 90.0
+DRY_RUN_SAMPLE = 100000
+IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+COL_RE = re.compile(r"\{\{COL:([^}]+)\}\}")
+SRC_COL_RE = re.compile(r"\{\{SRC_COL:([^}]+)\}\}")
+RECON_EXP = "expect_table_row_count_to_equal_other_table"
+NUMERIC_EXPS = {"expect_column_values_to_be_between", "expect_column_min_to_be_between", "expect_column_max_to_be_between",
+                "expect_column_mean_to_be_between", "expect_column_median_to_be_between", "expect_column_sum_to_be_between",
+                "expect_column_stdev_to_be_between", "expect_column_value_z_scores_to_be_less_than"}
+TEXT_EXPS = {"expect_column_value_lengths_to_be_between", "expect_column_value_lengths_to_equal",
+             "expect_column_values_to_match_regex", "expect_column_values_to_not_match_regex",
+             "expect_column_values_to_match_regex_list", "expect_column_values_to_not_match_regex_list"}
+TEMPORAL_EXPS = {"expect_column_values_to_be_recent"}
+# kwargs keys whose values name columns of the dataset itself vs. of the recon source table
+SOURCE_COL_KEYS = {"core_insert_date_col"}
+RECON_SOURCE_KEYS = {"source_database": "{{SOURCE_DATABASE}}", "source_schema": "{{SOURCE_SCHEMA}}",
+                     "source_table": "{{SOURCE_TABLE}}"}
+
+
+def q_ident(name):
+    return '"' + str(name).strip('"').replace('"', '""') + '"'
+
+
+def type_family(t):
+    t = (t or "").upper()
+    if any(x in t for x in ("NUMBER", "DECIMAL", "INT", "FLOAT", "DOUBLE", "REAL", "LONG", "FIXED")):
+        return "NUMERIC"
+    if any(x in t for x in ("DATE", "TIME")):
+        return "TEMPORAL"
+    if "BOOL" in t:
+        return "BOOLEAN"
+    return "TEXT"
+
+
+def is_col_key(k):
+    k = k.lower()
+    return k in ("column", "column_a", "column_b", "column_list", "column_set") or k.endswith("_col") \
+        or k.endswith("_cols") or k.endswith("_columns") or k == "partition_keys"
+
+
+def main(session, P_ACTION, P_ARGS):
+    args = P_ARGS if isinstance(P_ARGS, dict) else json.loads(P_ARGS or "{}")
+    cfg = session.sql("SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM DQ_FRAMEWORK.METADATA.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()
+    fw = f"{q_ident(cfg[0]['DQ_DB_NAME'])}.{q_ident(cfg[0]['DQ_SCHEMA_NAME'])}" if cfg else '"DQ_FRAMEWORK"."METADATA"'
+
+    # ── shared lookups ──
+    def dataset(ds_id):
+        r = session.sql(f"SELECT DATASET_ID, DATASET_NAME, DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, CUSTOM_SQL, "
+                        f"PRIMARY_KEY_COLUMNS FROM {fw}.DQ_DATASET WHERE DATASET_ID = ?", params=[int(ds_id)]).collect()
+        if not r:
+            raise ValueError(f"Dataset {ds_id} not found")
+        d = r[0].as_dict()
+        d["is_table"] = (d["DATASET_TYPE"] or "TABLE").upper() != "QUERY" and bool(d["TABLE_NAME"])
+        d["src"] = (f"{q_ident(d['DATABASE_NAME'])}.{q_ident(d['SCHEMA_NAME'])}.{q_ident(d['TABLE_NAME'])}"
+                    if d["is_table"] else f"({d['CUSTOM_SQL']})")
+        return d
+
+    def columns_of(src):
+        """{UPPER name: (name, type family)} for any table or query, via a zero-row select."""
+        return {f.name.strip('"').upper(): (f.name.strip('"'), type_family(str(f.datatype)))
+                for f in session.sql(f"SELECT * FROM {src} LIMIT 0").schema.fields}
+
+    _catalog = {}
+
+    def catalog():
+        if not _catalog:
+            for r in session.sql(
+                    f"SELECT m.EXPECTATION_ID, m.VALIDATION_NAME, m.DIMENSION, a.ARGUMENT_NAME, a.IS_MANDATORY "
+                    f"FROM {fw}.DQ_EXPECTATION_MASTER m "
+                    f"JOIN {fw}.DQ_EXPECTATION_HANDLER_MAPPING h ON UPPER(h.EXPECTATION_TYPE) = UPPER(m.VALIDATION_NAME) AND h.IS_ACTIVE "
+                    f"LEFT JOIN {fw}.DQ_EXPECTATION_ARGUMENTS a ON a.EXPECTATION_ID = m.EXPECTATION_ID").collect():
+                e = _catalog.setdefault(r["VALIDATION_NAME"].lower(), {"id": r["EXPECTATION_ID"], "dimension": r["DIMENSION"],
+                                                                        "mandatory": set()})
+                if r["ARGUMENT_NAME"] and r["IS_MANDATORY"]:
+                    e["mandatory"].add(r["ARGUMENT_NAME"])
+        return _catalog
+
+    # ── templatize: turn a concrete rule into placeholders ──
+    def templatize(rule, ds):
+        cols = columns_of(ds["src"])
+        kw = json.loads(rule["KWARGS"]) if isinstance(rule["KWARGS"], str) and rule["KWARGS"] else (rule["KWARGS"] or {})
+        exp = (rule["EXPECTATION_NAME"] or "").lower()
+        col_types = {}
+        is_recon = exp == RECON_EXP and kw.get("source_table")
+        src_cols = {}
+        if is_recon:
+            src_cols = columns_of(f"{q_ident(kw.get('source_database') or ds['DATABASE_NAME'])}."
+                                  f"{q_ident(kw['source_schema'])}.{q_ident(kw['source_table'])}")
+
+        def col_ph(name):
+            u = str(name).upper()
+            if u in cols:
+                col_types[u] = cols[u][1]
+                return "{{COL:" + u + "}}"
+            return name
+
+        out = {}
+        for k, v in kw.items():
+            if is_recon and k in RECON_SOURCE_KEYS:
+                out[k] = RECON_SOURCE_KEYS[k]
+            elif is_recon and k == "partition_keys":
+                out[k] = "{{RECON_KEYS}}"
+            elif is_recon and k == "business_id_cols":
+                out[k] = "{{RECON_BUSINESS_ID}}"
+            elif is_recon and k in SOURCE_COL_KEYS and isinstance(v, str):
+                out[k] = "{{SRC_COL:" + v.upper() + "}}" if v.upper() in src_cols else v
+            elif is_col_key(k) and isinstance(v, str):
+                out[k] = col_ph(v)
+            elif is_col_key(k) and isinstance(v, list):
+                out[k] = [col_ph(x) if isinstance(x, str) else x for x in v]
+            elif isinstance(v, str) and ds["is_table"] and v.upper() in (ds["DATABASE_NAME"].upper(), ds["SCHEMA_NAME"].upper(),
+                                                                        ds["TABLE_NAME"].upper()):
+                out[k] = {ds["DATABASE_NAME"].upper(): "{{DATABASE}}", ds["SCHEMA_NAME"].upper(): "{{SCHEMA}}",
+                          ds["TABLE_NAME"].upper(): "{{TABLE}}"}[v.upper()]
+            else:
+                out[k] = v
+        col_t = None
+        if rule["COLUMN_NAME"]:
+            col_t = ",".join(col_ph(c.strip()) for c in str(rule["COLUMN_NAME"]).split(","))
+        return {"kwargs": out, "col_types": col_types}, col_t
+
+    # ── recon source detection on the target (same heuristic as the recommender, schema-only) ──
+    def detect_recon_source(ds, tcols):
+        if not ds["is_table"]:
+            return None
+        flag = next((n for u, (n, f) in tcols.items() if re.search(r"(ACTIVE|CURRENT|FLAG)", u)), None)
+        conf_upd = next((n for u, (n, f) in tcols.items() if f == "TEMPORAL" and re.search(r"UPDATE|MODIFIED", u)), None)
+        meta = {"INSERT_DATE_TIME", "UPDATE_DATE_TIME", (flag or "").upper()}
+        tgt = {u for u, (n, f) in tcols.items() if f != "TEMPORAL" and not u.endswith("_SK")} - meta
+        best = None
+        for r in session.sql(
+                f"SELECT TABLE_SCHEMA, TABLE_NAME, ARRAY_AGG(UPPER(COLUMN_NAME)) AS COLS, "
+                f"ARRAY_AGG(IFF(DATA_TYPE LIKE 'TIMESTAMP%' OR DATA_TYPE = 'DATE', UPPER(COLUMN_NAME), NULL)) AS DATES "
+                f"FROM {q_ident(ds['DATABASE_NAME'])}.INFORMATION_SCHEMA.COLUMNS "
+                f"WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA' AND NOT (TABLE_SCHEMA = ? AND TABLE_NAME = ?) "
+                f"GROUP BY 1, 2", params=[ds["SCHEMA_NAME"], ds["TABLE_NAME"]]).collect():
+            scols, sdates = set(json.loads(r["COLS"])), [d for d in json.loads(r["DATES"]) if d]
+            overlap = tgt & scols
+            if len(overlap) >= 2 and len(overlap) >= 0.6 * len(tgt) and sdates:
+                score = len(overlap) / len(tgt) + (0.2 if re.search(r"CORE|STAGE|RAW", r["TABLE_SCHEMA"], re.I) else 0)
+                if not best or score > best[0]:
+                    best = (score, r["TABLE_SCHEMA"], r["TABLE_NAME"], overlap, sdates)
+        if not best:
+            return None
+        _, s_sch, s_tbl, overlap, sdates = best
+        keys = [tcols[u][0] for u in tcols if u in overlap]
+        return {"schema": s_sch, "table": s_tbl, "keys": keys, "flag": flag, "conf_upd": conf_upd,
+                "business_id": next((k for k in keys if k.upper().endswith("_ID")), keys[0]),
+                "src_cols": set(json.loads(json.dumps(list(overlap)))) | set(sdates),
+                "src_dates": sdates}
+
+    # ── resolve a template against a target dataset ──
+    def auto_map(orig, ftype, tcols, ds):
+        """Same name first; then, for identifier-like columns only, an entity-prefix swap
+        (CUSTOMER_MDM_ID -> PRODUCT_MDM_ID) of the same type family. Generic names (…_NAME, …_DATE) are never guessed."""
+        if orig in tcols:
+            return tcols[orig][0], "same name"
+        if "_" in orig and re.search(r"_(ID|KEY|CODE|SK)$", orig):
+            suffix = orig.split("_", 1)[1]
+            hits = [n for u, (n, f) in tcols.items() if u.split("_", 1)[-1] == suffix and (not ftype or f == ftype)]
+            if len(hits) == 1:
+                return hits[0], f"matched by suffix _{suffix}"
+        pk = [c.strip().upper() for c in (ds["PRIMARY_KEY_COLUMNS"] or "").split(",") if c.strip()]
+        if orig.endswith("_ID") and len(pk) == 1 and pk[0] in tcols:
+            return tcols[pk[0]][0], "dataset primary key"
+        return None, None
+
+    def resolve(tmpl, ds, column_map, recon_cache):
+        tcols = columns_of(ds["src"])
+        meta = json.loads(tmpl["KWARGS_TEMPLATE"]) if isinstance(tmpl["KWARGS_TEMPLATE"], str) else tmpl["KWARGS_TEMPLATE"]
+        kw_t, col_types = meta.get("kwargs", {}), meta.get("col_types", {})
+        exp = (tmpl["EXPECTATION_NAME"] or "").lower()
+        msgs, unmapped, used_map, candidates = [], [], {}, {}
+        text = json.dumps(kw_t) + "\n" + (tmpl["COLUMN_TEMPLATE"] or "")
+
+        # column placeholders
+        for orig in sorted(set(COL_RE.findall(text))):
+            ftype = col_types.get(orig)
+            tgt = column_map.get(orig)
+            how = "mapped"
+            if tgt:
+                if tgt.upper() not in tcols:
+                    msgs.append(f"mapped column {tgt} not in target")
+                    tgt = None
+            else:
+                tgt, how = auto_map(orig, ftype, tcols, ds)
+            if tgt:
+                used_map[orig] = tgt
+                if how != "same name":
+                    msgs.append(f"{orig} -> {tgt} ({how})")
+            else:
+                unmapped.append(orig)
+                candidates[orig] = [n for u, (n, f) in tcols.items() if not ftype or f == ftype]
+
+        # recon source placeholders
+        recon = None
+        if any(p in text for p in ("{{SOURCE_", "{{RECON_", "{{SRC_COL:")):
+            if ds["DATASET_ID"] not in recon_cache:
+                recon_cache[ds["DATASET_ID"]] = detect_recon_source(ds, tcols)
+            recon = recon_cache[ds["DATASET_ID"]]
+            if not recon:
+                unmapped.append("RECON_SOURCE")
+                msgs.append("no matching source (CORE) table found for this dataset")
+
+        def sub(v):
+            if isinstance(v, list):
+                return [sub(x) for x in v]
+            if not isinstance(v, str):
+                return v
+            if v == "{{RECON_KEYS}}":
+                return recon["keys"] if recon else v
+            if v == "{{RECON_BUSINESS_ID}}":
+                return [recon["business_id"]] if recon else v
+            m = SRC_COL_RE.fullmatch(v)
+            if m:
+                if not recon:
+                    return v
+                if m.group(1) in recon["src_cols"]:
+                    return m.group(1)
+                alt = next((d for d in recon["src_dates"] if re.search(r"INSERT|LOAD|CREATE", d)), None)
+                if alt:
+                    msgs.append(f"source column {m.group(1)} -> {alt}")
+                    return alt
+                unmapped.append("SRC:" + m.group(1))
+                return v
+            v = COL_RE.sub(lambda mm: used_map.get(mm.group(1), mm.group(0)), v)
+            reps = {"{{DATABASE}}": ds["DATABASE_NAME"], "{{SCHEMA}}": ds["SCHEMA_NAME"], "{{TABLE}}": ds["TABLE_NAME"],
+                    "{{SOURCE_DATABASE}}": ds["DATABASE_NAME"],
+                    "{{SOURCE_SCHEMA}}": recon["schema"] if recon else None,
+                    "{{SOURCE_TABLE}}": recon["table"] if recon else None}
+            for ph, val in reps.items():
+                if ph in v and val:
+                    v = v.replace(ph, val)
+            return v
+
+        kw = {k: sub(v) for k, v in kw_t.items()}
+        # SCD2 template on an SCD1 target (no active flag column): adapt instead of failing
+        if exp == RECON_EXP and recon is not None:
+            if kw.get("active_flag_col") and str(kw["active_flag_col"]).upper() not in tcols:
+                if recon["flag"]:
+                    kw["active_flag_col"] = recon["flag"]
+                    unmapped[:] = [u for u in unmapped if not re.search(r"ACTIVE|FLAG|CURRENT", u)]
+                else:
+                    for k in ("active_flag_col", "active_value", "inactive_value"):
+                        kw.pop(k, None)
+                    kw["scd_type"] = 1
+                    unmapped[:] = [u for u in unmapped if not re.search(r"ACTIVE|FLAG|CURRENT", u)]
+                    msgs.append("adapted to SCD1 (target has no active-flag column)")
+            if kw.get("conformed_update_date_col") and str(kw["conformed_update_date_col"]).upper() not in tcols \
+                    and recon["conf_upd"]:
+                orig = COL_RE.fullmatch(str(kw_t.get("conformed_update_date_col", "")))
+                kw["conformed_update_date_col"] = recon["conf_upd"]
+                if orig:
+                    unmapped[:] = [u for u in unmapped if u != orig.group(1)]
+            msgs.append(f"source -> {ds['DATABASE_NAME']}.{recon['schema']}.{recon['table']}")
+        col = sub(tmpl["COLUMN_TEMPLATE"]) if tmpl["COLUMN_TEMPLATE"] else None
+        candidates = {k: v for k, v in candidates.items() if k in unmapped}
+        return {"kwargs": kw, "column": col, "unmapped": unmapped, "candidates": candidates, "msgs": msgs,
+                "column_map": used_map, "tcols": tcols}
+
+    def pass_rate(exp, col, kw, src):
+        qc = q_ident(col) if col and "," not in col else None
+        sample = f"(SELECT * FROM {src} SAMPLE ({DRY_RUN_SAMPLE} ROWS))"
+        fail_sql = {
+            "expect_column_values_to_not_be_null": lambda: (f"COUNT_IF({qc} IS NULL)", []),
+            "expect_column_values_to_be_null": lambda: (f"COUNT_IF({qc} IS NOT NULL)", []),
+            "expect_column_values_to_be_unique": lambda: (f"COUNT(*) - COUNT(DISTINCT {qc}) - COUNT_IF({qc} IS NULL)", []),
+            "expect_column_values_to_be_in_set": lambda: (
+                f"COUNT_IF({qc} IS NOT NULL AND NOT ARRAY_CONTAINS({qc}::VARCHAR::VARIANT, PARSE_JSON(?)))",
+                [json.dumps([str(v) for v in kw["value_set"]])]),
+            "expect_column_values_to_not_be_in_set": lambda: (
+                f"COUNT_IF(ARRAY_CONTAINS({qc}::VARCHAR::VARIANT, PARSE_JSON(?)))", [json.dumps([str(v) for v in kw["value_set"]])]),
+            "expect_column_values_to_be_between": lambda: (f"COUNT_IF({qc} < ? OR {qc} > ?)",
+                                                           [float(kw["min_value"]), float(kw["max_value"])]),
+            "expect_column_value_lengths_to_be_between": lambda: (
+                f"COUNT_IF(LENGTH({qc}) < ? OR LENGTH({qc}) > ?)", [int(kw["min_value"]), int(kw["max_value"])]),
+            "expect_column_values_to_match_regex": lambda: (
+                f"COUNT_IF({qc} IS NOT NULL AND NOT REGEXP_LIKE({qc}::VARCHAR, ?))", [kw["regex"]]),
+            "expect_column_values_to_not_match_regex": lambda: (f"COUNT_IF(REGEXP_LIKE({qc}::VARCHAR, ?))", [kw["regex"]]),
+        }.get(exp)
+        if fail_sql and qc:
+            expr, params = fail_sql()
+            r = session.sql(f"SELECT COUNT(*) AS N, {expr} AS F FROM {sample}", params=params).collect()[0]
+            return round(100.0 * (r["N"] - r["F"]) / r["N"], 2) if r["N"] else None
+        return None
+
+    def validate(tmpl, res, ds, existing):
+        exp = (tmpl["EXPECTATION_NAME"] or "").lower()
+        e = catalog().get(exp)
+        msgs = list(res["msgs"])
+        if res["unmapped"]:
+            return "NEEDS_MAPPING", msgs + [f"no target column for {', '.join(res['unmapped'])}"], None
+        if not e:
+            return "INVALID", msgs + ["expectation has no active handler"], None
+        kw, col = res["kwargs"], res["column"]
+        for k, v in kw.items():
+            vals = v if isinstance(v, list) else [v]
+            if is_col_key(k):
+                for c in vals:
+                    if isinstance(c, str) and (not IDENT_RE.match(c) or "{{" in c):
+                        return "INVALID", msgs + [f"bad column reference {c}"], None
+        missing = sorted(m for m in e["mandatory"] if kw.get(m) in (None, "", []))
+        if missing:
+            return "INVALID", msgs + [f"missing {', '.join(missing)}"], None
+        fam = res["tcols"].get((col or "").upper(), (None, None))[1] if col and "," not in col else None
+        need = "NUMERIC" if exp in NUMERIC_EXPS else "TEXT" if exp in TEXT_EXPS else "TEMPORAL" if exp in TEMPORAL_EXPS else None
+        if need and fam and fam != need and not (need == "TEXT" and fam in ("TEXT",)):
+            return "INVALID", msgs + [f"{col} is {fam.lower()}, this check needs a {need.lower()} column"], None
+        key = (e["id"], (col or "").upper(), json.dumps(kw, sort_keys=True) if not col else "")
+        if key in existing:
+            return "DUPLICATE", msgs + ["same rule already on this dataset"], None
+        status, rate = "VALID", None
+        try:
+            rate = pass_rate(exp, col, kw, ds["src"])
+        except Exception as ex:
+            msgs.append(f"dry run failed: {str(ex)[:150]}")
+        if rate is not None and rate < PASS_RATE_WARN:
+            status = "WARN"
+            msgs.append(f"only {rate}% of current rows pass")
+        if exp == RECON_EXP:
+            msgs.append("recon result available after the first run")
+        return status, msgs, rate
+
+    def existing_keys(ds_id):
+        out = set()
+        for r in session.sql(f"SELECT EXPECTATION_ID, COLUMN_NAME, KWARGS FROM {fw}.DQ_RULE_CONFIG "
+                             f"WHERE DATASET_ID = ? AND IS_ACTIVE", params=[int(ds_id)]).collect():
+            try:
+                kw = json.loads(r["KWARGS"]) if r["KWARGS"] else {}
+            except Exception:
+                kw = {}
+            col = (r["COLUMN_NAME"] or "").upper()
+            out.add((r["EXPECTATION_ID"], col, json.dumps(kw, sort_keys=True) if not col else ""))
+        return out
+
+    def next_rule_id():
+        return int(session.sql(f"SELECT COALESCE(MAX(RULE_CONFIG_ID), 0) + 1 AS N FROM {fw}.DQ_RULE_CONFIG").collect()[0]["N"])
+
+    # ── actions ──
+    action = (P_ACTION or "").upper()
+
+    if action == "SAVE_TEMPLATES":
+        ids = [int(x) for x in args.get("rule_config_ids") or []]
+        if not ids:
+            return {"status": "ERROR", "error": "rule_config_ids is required"}
+        rules = [r.as_dict() for r in session.sql(
+            f"SELECT * FROM {fw}.DQ_RULE_CONFIG WHERE ARRAY_CONTAINS(RULE_CONFIG_ID::VARIANT, PARSE_JSON(?))",
+            params=[json.dumps(ids)]).collect()]
+        set_id = None
+        if args.get("rule_set_name"):
+            ex = session.sql(f"SELECT RULE_SET_ID FROM {fw}.DQ_RULE_SET WHERE RULE_SET_NAME = ?",
+                             params=[args["rule_set_name"]]).collect()
+            if ex:
+                set_id = ex[0]["RULE_SET_ID"]
+            else:
+                session.sql(f"INSERT INTO {fw}.DQ_RULE_SET (RULE_SET_NAME, DESCRIPTION) VALUES (?, ?)",
+                            params=[args["rule_set_name"], args.get("description")]).collect()
+                set_id = session.sql(f"SELECT MAX(RULE_SET_ID) AS ID FROM {fw}.DQ_RULE_SET WHERE RULE_SET_NAME = ?",
+                                     params=[args["rule_set_name"]]).collect()[0]["ID"]
+        created = []
+        ds_cache = {}
+        for r in rules:
+            ds = ds_cache.setdefault(r["DATASET_ID"], dataset(r["DATASET_ID"]))
+            meta, col_t = templatize(r, ds)
+            name = f"{r['EXPECTATION_NAME']}" + (f" on {r['COLUMN_NAME']}" if r["COLUMN_NAME"] else "")
+            session.sql(f"INSERT INTO {fw}.DQ_RULE_TEMPLATE (TEMPLATE_NAME, EXPECTATION_ID, EXPECTATION_NAME, CHECK_TYPE, "
+                        f"DIMENSION, SEVERITY, COLUMN_TEMPLATE, KWARGS_TEMPLATE, RULE_DESCRIPTION, SOURCE_RULE_CONFIG_ID) "
+                        f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        params=[name, r["EXPECTATION_ID"], r["EXPECTATION_NAME"], r["CHECK_TYPE"], r["DIMENSION"],
+                                r["SEVERITY"], col_t, json.dumps(meta), r["RULE_DESCRIPTION"], r["RULE_CONFIG_ID"]]).collect()
+            tid = session.sql(f"SELECT MAX(TEMPLATE_ID) AS ID FROM {fw}.DQ_RULE_TEMPLATE WHERE SOURCE_RULE_CONFIG_ID = ?",
+                              params=[r["RULE_CONFIG_ID"]]).collect()[0]["ID"]
+            identity = {c: c for c in meta["col_types"]}
+            session.sql(f"UPDATE {fw}.DQ_RULE_CONFIG SET TEMPLATE_ID = ?, TEMPLATE_VERSION = 1, IS_OVERRIDDEN = FALSE, "
+                        f"COLUMN_MAP = ? WHERE RULE_CONFIG_ID = ? AND TEMPLATE_ID IS NULL",
+                        params=[tid, json.dumps(identity), r["RULE_CONFIG_ID"]]).collect()
+            if set_id:
+                session.sql(f"MERGE INTO {fw}.DQ_RULE_SET_MEMBER t USING (SELECT ? AS S, ? AS T) s "
+                            f"ON t.RULE_SET_ID = s.S AND t.TEMPLATE_ID = s.T "
+                            f"WHEN NOT MATCHED THEN INSERT (RULE_SET_ID, TEMPLATE_ID) VALUES (s.S, s.T)",
+                            params=[set_id, tid]).collect()
+            created.append({"template_id": tid, "rule_config_id": r["RULE_CONFIG_ID"], "name": name})
+        return {"status": "SUCCESS", "rule_set_id": set_id, "templates": created}
+
+    if action == "REUSE":
+        tgt = dataset(args["target_dataset_id"])
+        column_map = {str(k).upper(): v for k, v in (args.get("column_map") or {}).items() if v}
+        skip = set(str(s) for s in (args.get("skip") or []))
+        link, do_apply = bool(args.get("link", True)), bool(args.get("apply", False))
+        stype = (args.get("source_type") or "RULE_SET").upper()
+        items = []   # (key, template-like dict, template_id or None)
+        if stype == "RULE_SET":
+            for t in session.sql(f"SELECT t.* FROM {fw}.DQ_RULE_TEMPLATE t JOIN {fw}.DQ_RULE_SET_MEMBER m "
+                                 f"ON m.TEMPLATE_ID = t.TEMPLATE_ID WHERE m.RULE_SET_ID = ? AND t.IS_ACTIVE "
+                                 f"ORDER BY t.TEMPLATE_ID", params=[int(args["source_id"])]).collect():
+                t = t.as_dict()
+                items.append((f"T{t['TEMPLATE_ID']}", t, t["TEMPLATE_ID"]))
+        else:
+            src_ds = dataset(args["source_id"])
+            for r in session.sql(f"SELECT * FROM {fw}.DQ_RULE_CONFIG WHERE DATASET_ID = ? AND IS_ACTIVE "
+                                 f"ORDER BY RULE_CONFIG_ID", params=[src_ds["DATASET_ID"]]).collect():
+                r = r.as_dict()
+                if link and r.get("TEMPLATE_ID"):
+                    t = session.sql(f"SELECT * FROM {fw}.DQ_RULE_TEMPLATE WHERE TEMPLATE_ID = ?",
+                                    params=[r["TEMPLATE_ID"]]).collect()
+                    if t:
+                        items.append((f"R{r['RULE_CONFIG_ID']}", t[0].as_dict(), r["TEMPLATE_ID"]))
+                        continue
+                meta, col_t = templatize(r, src_ds)
+                items.append((f"R{r['RULE_CONFIG_ID']}", {
+                    "EXPECTATION_ID": r["EXPECTATION_ID"], "EXPECTATION_NAME": r["EXPECTATION_NAME"],
+                    "CHECK_TYPE": r["CHECK_TYPE"], "DIMENSION": r["DIMENSION"], "SEVERITY": r["SEVERITY"],
+                    "COLUMN_TEMPLATE": col_t, "KWARGS_TEMPLATE": json.dumps(meta),
+                    "RULE_DESCRIPTION": r["RULE_DESCRIPTION"], "VERSION": None}, None))
+        existing = existing_keys(tgt["DATASET_ID"])
+        recon_cache, preview, applied = {}, [], 0
+        for key, t, tid in items:
+            row = {"key": key, "template_id": tid, "expectation": t["EXPECTATION_NAME"], "severity": t["SEVERITY"]}
+            if key in skip:
+                preview.append({**row, "status": "SKIPPED", "messages": ["skipped by user"]})
+                continue
+            try:
+                res = resolve(t, tgt, column_map, recon_cache)
+                status, msgs, rate = validate(t, res, tgt, existing)
+            except Exception as ex:
+                preview.append({**row, "status": "INVALID", "messages": [str(ex)[:300]]})
+                continue
+            row.update({"column": res["column"], "kwargs": res["kwargs"], "status": status, "messages": msgs,
+                        "pass_rate": rate, "unmapped": res["unmapped"], "candidates": res["candidates"],
+                        "column_map": res["column_map"]})
+            if do_apply and status in ("VALID", "WARN"):
+                nid = next_rule_id()
+                ct = (t["CHECK_TYPE"] or t["EXPECTATION_NAME"] or "").upper()
+                session.sql(
+                    f"INSERT INTO {fw}.DQ_RULE_CONFIG (RULE_CONFIG_ID, EXPECTATION_ID, DATASET_ID, EXPECTATION_NAME, "
+                    f"EXPECTATION_TYPE, CHECK_TYPE, KWARGS, DIMENSION, COLUMN_NAME, RULE_DESCRIPTION, SEVERITY, IS_ACTIVE, "
+                    f"CREATED_BY, CREATED_TIMESTAMP, TEMPLATE_ID, TEMPLATE_VERSION, IS_OVERRIDDEN, COLUMN_MAP) "
+                    f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, CURRENT_USER(), CURRENT_TIMESTAMP(), "
+                    f"TRY_TO_NUMBER(?), TRY_TO_NUMBER(?), FALSE, ?)",
+                    params=[nid, t["EXPECTATION_ID"], tgt["DATASET_ID"], (t["EXPECTATION_NAME"] or "").upper(), ct, ct,
+                            json.dumps(res["kwargs"]), t["DIMENSION"], res["column"], t["RULE_DESCRIPTION"], t["SEVERITY"],
+                            str(tid) if (link and tid) else "", str(t.get("VERSION") or "") if (link and tid) else "",
+                            json.dumps(res["column_map"])]).collect()
+                row["rule_config_id"] = nid
+                existing.add((t["EXPECTATION_ID"], (res["column"] or "").upper(),
+                              json.dumps(res["kwargs"], sort_keys=True) if not res["column"] else ""))
+                applied += 1
+            preview.append(row)
+        counts = {}
+        for p in preview:
+            counts[p["status"]] = counts.get(p["status"], 0) + 1
+        return {"status": "SUCCESS", "applied": applied, "counts": counts, "target_dataset": tgt["DATASET_NAME"],
+                "rules": preview}
+
+    if action in ("UPDATE_TEMPLATE", "SYNC"):
+        tid = int(args["template_id"])
+        if action == "UPDATE_TEMPLATE":
+            t = session.sql(f"SELECT * FROM {fw}.DQ_RULE_TEMPLATE WHERE TEMPLATE_ID = ?", params=[tid]).collect()
+            if not t:
+                return {"status": "ERROR", "error": f"template {tid} not found"}
+            t = t[0].as_dict()
+            meta = json.loads(t["KWARGS_TEMPLATE"])
+            if args.get("kwargs_template") is not None:
+                kt = args["kwargs_template"]
+                meta["kwargs"] = kt if isinstance(kt, dict) else json.loads(kt)
+            session.sql(f"UPDATE {fw}.DQ_RULE_TEMPLATE SET SEVERITY = COALESCE(?, SEVERITY), "
+                        f"RULE_DESCRIPTION = COALESCE(?, RULE_DESCRIPTION), KWARGS_TEMPLATE = ?, VERSION = VERSION + 1, "
+                        f"UPDATED_TIMESTAMP = CURRENT_TIMESTAMP() WHERE TEMPLATE_ID = ?",
+                        params=[args.get("severity"), args.get("description"), json.dumps(meta), tid]).collect()
+        t = session.sql(f"SELECT * FROM {fw}.DQ_RULE_TEMPLATE WHERE TEMPLATE_ID = ?", params=[tid]).collect()[0].as_dict()
+        report, recon_cache = [], {}
+        for r in session.sql(f"SELECT RULE_CONFIG_ID, DATASET_ID, IS_OVERRIDDEN, COLUMN_MAP FROM {fw}.DQ_RULE_CONFIG "
+                             f"WHERE TEMPLATE_ID = ?", params=[tid]).collect():
+            item = {"rule_config_id": r["RULE_CONFIG_ID"], "dataset_id": r["DATASET_ID"]}
+            if r["IS_OVERRIDDEN"]:
+                report.append({**item, "status": "SKIPPED", "reason": "overridden locally"})
+                continue
+            try:
+                ds = dataset(r["DATASET_ID"])
+                cmap = {k.upper(): v for k, v in json.loads(r["COLUMN_MAP"] or "{}").items()}
+                res = resolve(t, ds, cmap, recon_cache)
+                if res["unmapped"]:
+                    report.append({**item, "status": "SKIPPED", "reason": f"column missing: {', '.join(res['unmapped'])}"})
+                    continue
+                session.sql(f"UPDATE {fw}.DQ_RULE_CONFIG SET KWARGS = ?, COLUMN_NAME = ?, SEVERITY = ?, DIMENSION = ?, "
+                            f"RULE_DESCRIPTION = ?, TEMPLATE_VERSION = ?, UPDATED_AT = CURRENT_TIMESTAMP() "
+                            f"WHERE RULE_CONFIG_ID = ?",
+                            params=[json.dumps(res["kwargs"]), res["column"], t["SEVERITY"], t["DIMENSION"],
+                                    t["RULE_DESCRIPTION"], t["VERSION"], r["RULE_CONFIG_ID"]]).collect()
+                report.append({**item, "status": "UPDATED", "dataset": ds["DATASET_NAME"]})
+            except Exception as ex:
+                report.append({**item, "status": "ERROR", "reason": str(ex)[:300]})
+        return {"status": "SUCCESS", "template_id": tid, "version": t["VERSION"], "rules": report}
+
+    return {"status": "ERROR", "error": f"unknown action {P_ACTION}"}
+$$;
+*
+°�� 7be4a675335baee64a3fcbf2c550ccfc
+�/
+demo/01_demo_data_pass.sql�.-- SCD recon demo, step 1: PRISM-style CORE/CONFORMED tables with a PASS baseline
+-- SCD2: CORE.MDM_PRODUCT -> CONFORMED.PRODUCT_MASTER   (keys: PRODUCT_MDM_ID, BRAND_NAME, MARKET_NAME, UNITS_PER_PACKAGE)
+-- SCD1: CORE.MDM_CUSTOMER -> CONFORMED.CUSTOMER_MASTER (keys: CUSTOMER_MDM_ID, CUSTOMER_NAME, CITY)
+CREATE DATABASE IF NOT EXISTS PRISM_MDM_DEMO;
+CREATE SCHEMA IF NOT EXISTS PRISM_MDM_DEMO.CORE;
+CREATE SCHEMA IF NOT EXISTS PRISM_MDM_DEMO.CONFORMED;
+
+-- ───────────────────────────── SCD2: PRODUCT ─────────────────────────────
+CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CORE.MDM_PRODUCT (
+    PRODUCT_MDM_ID     VARCHAR(20),
+    BRAND_NAME         VARCHAR(50),
+    MARKET_NAME        VARCHAR(20),
+    UNITS_PER_PACKAGE  NUMBER,
+    INSERT_DATE_TIME   TIMESTAMP_NTZ
+);
+
+CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER (
+    PRODUCT_SK         NUMBER,
+    PRODUCT_MDM_ID     VARCHAR(20),
+    BRAND_NAME         VARCHAR(50),
+    MARKET_NAME        VARCHAR(20),
+    UNITS_PER_PACKAGE  NUMBER,
+    IS_ACTIVE          VARCHAR(1),
+    INSERT_DATE_TIME   TIMESTAMP_NTZ,
+    UPDATE_DATE_TIME   TIMESTAMP_NTZ
+);
+
+-- CORE: load 1 (27-Nov) and load 2 (28-Nov, latest). Insert/update only - no discontinue concept.
+INSERT INTO PRISM_MDM_DEMO.CORE.MDM_PRODUCT VALUES
+    ('P001', 'AVENTRA',  'US',   12, '2026-11-27 10:00:00'),
+    ('P002', 'BRIXOL',   'US',   20, '2026-11-27 10:00:00'),
+    ('P004', 'DUOVEX',   'EU',    5, '2026-11-27 10:00:00'),
+    ('P005', 'ELIQON',   'APAC',  8, '2026-11-27 10:00:00'),
+    ('P006', 'FORTIVA',  'EU',   15, '2026-11-27 10:00:00'),
+    -- latest load
+    ('P001', 'AVENTRA',  'US',   10, '2026-11-28 10:00:00'),   -- UPDATE: pack size 12 -> 10
+    ('P002', 'BRIXOL',   'US',   20, '2026-11-28 10:00:00'),   -- resend, no change
+    ('P003', 'CALDERA',  'EU',   30, '2026-11-28 10:00:00');   -- INSERT: new product
+
+-- CONFORMED: SCD2 load ran 3 hrs after core (28-Nov 13:00). Expired rows are stamped with the load time.
+INSERT INTO PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER VALUES
+    -- untouched by the latest load (still active from 27-Nov)
+    (4, 'P004', 'DUOVEX',  'EU',    5, 'Y', '2026-11-27 13:00:00', '2026-11-27 13:00:00'),
+    (5, 'P005', 'ELIQON',  'APAC',  8, 'Y', '2026-11-27 13:00:00', '2026-11-27 13:00:00'),
+    (6, 'P006', 'FORTIVA', 'EU',   15, 'Y', '2026-11-27 13:00:00', '2026-11-27 13:00:00'),
+    -- latest load: P001 old version expired, new version inserted
+    (1, 'P001', 'AVENTRA', 'US',   12, 'N', '2026-11-27 13:00:00', '2026-11-28 13:00:00'),
+    (7, 'P001', 'AVENTRA', 'US',   10, 'Y', '2026-11-28 13:00:00', '2026-11-28 13:00:00'),
+    -- latest load: P002 resend touched, P003 inserted
+    (2, 'P002', 'BRIXOL',  'US',   20, 'Y', '2026-11-27 13:00:00', '2026-11-28 13:00:00'),
+    (8, 'P003', 'CALDERA', 'EU',   30, 'Y', '2026-11-28 13:00:00', '2026-11-28 13:00:00');
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+-- ───────────────────────────── SCD1: CUSTOMER ─────────────────────────────
+CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CORE.MDM_CUSTOMER (
+    CUSTOMER_MDM_ID    VARCHAR(20),
+    CUSTOMER_NAME      VARCHAR(100),
+    CITY               VARCHAR(50),
+    INSERT_DATE_TIME   TIMESTAMP_NTZ
+);
+
+CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER (
+    CUSTOMER_MDM_ID    VARCHAR(20),
+    CUSTOMER_NAME      VARCHAR(100),
+    CITY               VARCHAR(50),
+    INSERT_DATE_TIME   TIMESTAMP_NTZ,
+    UPDATE_DATE_TIME   TIMESTAMP_NTZ
+);
+
+INSERT INTO PRISM_MDM_DEMO.CORE.MDM_CUSTOMER VALUES
+    ('C001', 'Northwind Pharmacy', 'Boston',  '2026-11-27 09:00:00'),
+    ('C002', 'Lakeside Clinic',    'Chicago', '2026-11-27 09:00:00'),
+    ('C003', 'Harbor Health',      'Seattle', '2026-11-27 09:00:00'),
+    -- latest load: C002 relocated, C004 new, C005 new
+    ('C002', 'Lakeside Clinic',    'Denver',  '2026-11-28 09:00:00'),
+    ('C004', 'Summit Care',        'Austin',  '2026-11-28 09:00:00'),
+    ('C005', 'Riverbend Rx',       'Miami',   '2026-11-28 09:00:00');
+
+-- SCD1 conformed: overwrite in place, UPDATE_DATE_TIME stamped by the latest load
+INSERT INTO PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER VALUES
+    ('C001', 'Northwind Pharmacy', 'Boston',  '2026-11-27 12:00:00', '2026-11-27 12:00:00'),
+    ('C003', 'Harbor Health',      'Seattle', '2026-11-27 12:00:00', '2026-11-27 12:00:00'),
+    ('C002', 'Lakeside Clinic',    'Denver',  '2026-11-27 12:00:00', '2026-11-28 12:00:00'),
+    ('C004', 'Summit Care',        'Austin',  '2026-11-28 12:00:00', '2026-11-28 12:00:00'),
+    ('C005', 'Riverbend Rx',       'Miami',   '2026-11-28 12:00:00', '2026-11-28 12:00:00');
+
+-- ───────────────────────────── Descriptions (used by the AI rule recommender) ─────────────────────────────
+COMMENT ON TABLE PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER IS 'Conformed SCD2 product master fed from CORE.MDM_PRODUCT';
+COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER.PRODUCT_MDM_ID IS 'MDM product identifier: the letter P followed by 3 digits';
+COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER.MARKET_NAME IS 'Sales market; one of US, EU or APAC';
+COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER.UNITS_PER_PACKAGE IS 'Units in one package; a whole number between 1 and 100';
+COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER.IS_ACTIVE IS 'Y for the current version, N for expired versions';
+COMMENT ON TABLE PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER IS 'Conformed SCD1 customer master fed from CORE.MDM_CUSTOMER';
+COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER.CUSTOMER_MDM_ID IS 'MDM customer identifier: the letter C followed by 3 digits';
+COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER.CITY IS 'US city of the customer site';
+*
+���� 8ef9e325d6c927e2be7154543bdbf5c5
+�
+ ddl_dml/V1.7.0__rule_library.sql�-- Rule library: reusable rule templates, rule sets, and links from applied rules back to templates.
+-- Templates store column references as {{COL:<original name>}} and source tables as {{SOURCE_*}} /
+-- {{DATABASE}} / {{SCHEMA}} / {{TABLE}} placeholders, resolved per target dataset by SP_REUSE_RULES.
+
+USE DATABASE {{framework_db}};
+USE SCHEMA {{framework_schema}};
+
+CREATE TABLE IF NOT EXISTS DQ_RULE_TEMPLATE (
+    TEMPLATE_ID            NUMBER(38, 0) NOT NULL AUTOINCREMENT START 1 INCREMENT 1 NOORDER,
+    TEMPLATE_NAME          VARCHAR(500),
+    EXPECTATION_ID         NUMBER(38, 0),
+    EXPECTATION_NAME       VARCHAR(500),
+    CHECK_TYPE             VARCHAR(500),
+    DIMENSION              VARCHAR(500),
+    SEVERITY               VARCHAR(100),
+    COLUMN_TEMPLATE        VARCHAR(1000),
+    KWARGS_TEMPLATE        VARCHAR(16777216),
+    RULE_DESCRIPTION       VARCHAR(16777216),
+    SOURCE_RULE_CONFIG_ID  NUMBER(38, 0),
+    VERSION                NUMBER(38, 0) DEFAULT 1,
+    IS_ACTIVE              BOOLEAN DEFAULT TRUE,
+    CREATED_BY             VARCHAR(500) DEFAULT CURRENT_USER(),
+    CREATED_TIMESTAMP      TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    UPDATED_TIMESTAMP      TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    CONSTRAINT PK_DQ_RULE_TEMPLATE PRIMARY KEY (TEMPLATE_ID)
+);
+
+CREATE TABLE IF NOT EXISTS DQ_RULE_SET (
+    RULE_SET_ID        NUMBER(38, 0) NOT NULL AUTOINCREMENT START 1 INCREMENT 1 NOORDER,
+    RULE_SET_NAME      VARCHAR(500),
+    DESCRIPTION        VARCHAR(16777216),
+    CREATED_BY         VARCHAR(500) DEFAULT CURRENT_USER(),
+    CREATED_TIMESTAMP  TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    CONSTRAINT PK_DQ_RULE_SET PRIMARY KEY (RULE_SET_ID)
+);
+
+CREATE TABLE IF NOT EXISTS DQ_RULE_SET_MEMBER (
+    RULE_SET_ID  NUMBER(38, 0) NOT NULL,
+    TEMPLATE_ID  NUMBER(38, 0) NOT NULL,
+    CONSTRAINT PK_DQ_RULE_SET_MEMBER PRIMARY KEY (RULE_SET_ID, TEMPLATE_ID)
+);
+
+-- Link applied rules to their template. COLUMN_MAP keeps the {original column -> target column}
+-- mapping used at apply time so SP_SYNC_RULE_TEMPLATE can re-resolve later template edits.
+ALTER TABLE DQ_RULE_CONFIG ADD COLUMN IF NOT EXISTS TEMPLATE_ID NUMBER(38, 0);
+ALTER TABLE DQ_RULE_CONFIG ADD COLUMN IF NOT EXISTS TEMPLATE_VERSION NUMBER(38, 0);
+ALTER TABLE DQ_RULE_CONFIG ADD COLUMN IF NOT EXISTS IS_OVERRIDDEN BOOLEAN DEFAULT FALSE;
+ALTER TABLE DQ_RULE_CONFIG ADD COLUMN IF NOT EXISTS COLUMN_MAP VARCHAR(16777216);
+*
+���� 984a1fed6cb06c1c863734f6bcc29b62
 �%
 &ddl_dml/V1.6.0__cost_observability.sql�$-- Cost observability: query-id log + views attributing warehouse, AI and compute-pool credits
 -- to framework components (PROFILER, AI_RECOMMEND, DQ_RUN, APP), datasets and rules.
@@ -11653,126 +12436,6 @@ TRUNCATE TABLE DQ_FRAMEWORK.METADATA.DQ_FAILED_ROW_KEYS;
 TRUNCATE TABLE DQ_FRAMEWORK.METADATA.DQ_SCHEDULE_RUN_LOG;
 *
 �؂� 3ac640121c9ddf66a738304a6eab5faa
-�0
-demo/01_demo_data_pass.sql�/-- SCD recon demo, step 1: PRISM-style CORE/CONFORMED tables with a PASS baseline
--- SCD2: CORE.MDM_PRODUCT -> CONFORMED.PRODUCT_MASTER   (keys: PRODUCT_MDM_ID, BRAND_NAME, MARKET_NAME, UNITS_PER_PACKAGE)
--- SCD1: CORE.MDM_CUSTOMER -> CONFORMED.CUSTOMER_MASTER (keys: CUSTOMER_MDM_ID, CUSTOMER_NAME, CITY)
-CREATE DATABASE IF NOT EXISTS PRISM_MDM_DEMO;
-CREATE SCHEMA IF NOT EXISTS PRISM_MDM_DEMO.CORE;
-CREATE SCHEMA IF NOT EXISTS PRISM_MDM_DEMO.CONFORMED;
-
--- ───────────────────────────── SCD2: PRODUCT ─────────────────────────────
-CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CORE.MDM_PRODUCT (
-    PRODUCT_MDM_ID     VARCHAR(20),
-    BRAND_NAME         VARCHAR(50),
-    MARKET_NAME        VARCHAR(20),
-    UNITS_PER_PACKAGE  NUMBER,
-    INSERT_DATE_TIME   TIMESTAMP_NTZ
-);
-
-CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER (
-    PRODUCT_SK         NUMBER,
-    PRODUCT_MDM_ID     VARCHAR(20),
-    BRAND_NAME         VARCHAR(50),
-    MARKET_NAME        VARCHAR(20),
-    UNITS_PER_PACKAGE  NUMBER,
-    IS_ACTIVE          VARCHAR(1),
-    INSERT_DATE_TIME   TIMESTAMP_NTZ,
-    UPDATE_DATE_TIME   TIMESTAMP_NTZ
-);
-
--- CORE: load 1 (27-Nov) and load 2 (28-Nov, latest). Insert/update only - no discontinue concept.
-INSERT INTO PRISM_MDM_DEMO.CORE.MDM_PRODUCT VALUES
-    ('P001', 'AVENTRA',  'US',   12, '2026-11-27 10:00:00'),
-    ('P002', 'BRIXOL',   'US',   20, '2026-11-27 10:00:00'),
-    ('P004', 'DUOVEX',   'EU',    5, '2026-11-27 10:00:00'),
-    ('P005', 'ELIQON',   'APAC',  8, '2026-11-27 10:00:00'),
-    ('P006', 'FORTIVA',  'EU',   15, '2026-11-27 10:00:00'),
-    -- latest load
-    ('P001', 'AVENTRA',  'US',   10, '2026-11-28 10:00:00'),   -- UPDATE: pack size 12 -> 10
-    ('P002', 'BRIXOL',   'US',   20, '2026-11-28 10:00:00'),   -- resend, no change
-    ('P003', 'CALDERA',  'EU',   30, '2026-11-28 10:00:00');   -- INSERT: new product
-
--- CONFORMED: SCD2 load ran 3 hrs after core (28-Nov 13:00). Expired rows are stamped with the load time.
-INSERT INTO PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER VALUES
-    -- untouched by the latest load (still active from 27-Nov)
-    (4, 'P004', 'DUOVEX',  'EU',    5, 'Y', '2026-11-27 13:00:00', '2026-11-27 13:00:00'),
-    (5, 'P005', 'ELIQON',  'APAC',  8, 'Y', '2026-11-27 13:00:00', '2026-11-27 13:00:00'),
-    (6, 'P006', 'FORTIVA', 'EU',   15, 'Y', '2026-11-27 13:00:00', '2026-11-27 13:00:00'),
-    -- latest load: P001 old version expired, new version inserted
-    (1, 'P001', 'AVENTRA', 'US',   12, 'N', '2026-11-27 13:00:00', '2026-11-28 13:00:00'),
-    (7, 'P001', 'AVENTRA', 'US',   10, 'Y', '2026-11-28 13:00:00', '2026-11-28 13:00:00'),
-    -- latest load: P002 resend touched, P003 inserted
-    (2, 'P002', 'BRIXOL',  'US',   20, 'Y', '2026-11-27 13:00:00', '2026-11-28 13:00:00'),
-    (8, 'P003', 'CALDERA', 'EU',   30, 'Y', '2026-11-28 13:00:00', '2026-11-28 13:00:00');
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
--- -- ───────────────────────────── SCD1: CUSTOMER ─────────────────────────────
--- CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CORE.MDM_CUSTOMER (
---     CUSTOMER_MDM_ID    VARCHAR(20),
---     CUSTOMER_NAME      VARCHAR(100),
---     CITY               VARCHAR(50),
---     INSERT_DATE_TIME   TIMESTAMP_NTZ
--- );
-
--- CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER (
---     CUSTOMER_MDM_ID    VARCHAR(20),
---     CUSTOMER_NAME      VARCHAR(100),
---     CITY               VARCHAR(50),
---     INSERT_DATE_TIME   TIMESTAMP_NTZ,
---     UPDATE_DATE_TIME   TIMESTAMP_NTZ
--- );
-
--- INSERT INTO PRISM_MDM_DEMO.CORE.MDM_CUSTOMER VALUES
---     ('C001', 'Northwind Pharmacy', 'Boston',  '2026-11-27 09:00:00'),
---     ('C002', 'Lakeside Clinic',    'Chicago', '2026-11-27 09:00:00'),
---     ('C003', 'Harbor Health',      'Seattle', '2026-11-27 09:00:00'),
---     -- latest load: C002 relocated, C004 new, C005 new
---     ('C002', 'Lakeside Clinic',    'Denver',  '2026-11-28 09:00:00'),
---     ('C004', 'Summit Care',        'Austin',  '2026-11-28 09:00:00'),
---     ('C005', 'Riverbend Rx',       'Miami',   '2026-11-28 09:00:00');
-
--- -- SCD1 conformed: overwrite in place, UPDATE_DATE_TIME stamped by the latest load
--- INSERT INTO PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER VALUES
---     ('C001', 'Northwind Pharmacy', 'Boston',  '2026-11-27 12:00:00', '2026-11-27 12:00:00'),
---     ('C003', 'Harbor Health',      'Seattle', '2026-11-27 12:00:00', '2026-11-27 12:00:00'),
---     ('C002', 'Lakeside Clinic',    'Denver',  '2026-11-27 12:00:00', '2026-11-28 12:00:00'),
---     ('C004', 'Summit Care',        'Austin',  '2026-11-28 12:00:00', '2026-11-28 12:00:00'),
---     ('C005', 'Riverbend Rx',       'Miami',   '2026-11-28 12:00:00', '2026-11-28 12:00:00');
-
--- ───────────────────────────── Descriptions (used by the AI rule recommender) ─────────────────────────────
-COMMENT ON TABLE PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER IS 'Conformed SCD2 product master fed from CORE.MDM_PRODUCT';
-COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER.PRODUCT_MDM_ID IS 'MDM product identifier: the letter P followed by 3 digits';
-COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER.MARKET_NAME IS 'Sales market; one of US, EU or APAC';
-COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER.UNITS_PER_PACKAGE IS 'Units in one package; a whole number between 1 and 100';
-COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER.IS_ACTIVE IS 'Y for the current version, N for expired versions';
-COMMENT ON TABLE PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER IS 'Conformed SCD1 customer master fed from CORE.MDM_CUSTOMER';
-COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER.CUSTOMER_MDM_ID IS 'MDM customer identifier: the letter C followed by 3 digits';
-COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER.CITY IS 'US city of the customer site';
-*
-�؂� da7867a1202928880d8bad671f2a5592
 �
 demo/02_framework_config.sql�-- SCD recon demo, step 2: register project, datasets and one recon rule per dataset (idempotent)
 -- Same rule type (expect_table_row_count_to_equal_other_table) handles SCD1 and SCD2 via KWARGS.scd_type
@@ -30271,52 +30934,8 @@ OTHER DEALINGS IN THE FONT SOFTWARE.*
   ]
 }*
 �؂� 0fad38954c71a77e6a706930216a83ab
-�
-#DATA QUALITY APP (EA)/snowflake.yml�definition_version: 2
-entities:
-  streamlit_app:
-    type: streamlit
-    main_file: streamlit_app.py
-    title: "DATA QUALITY APP (EA)"
-    query_warehouse: "DWHBI_DEVELOPER_WH"
-    compute_pool: "DQM_COMPUTE_POOL_XS"
-    artifacts:
-      - pyproject.toml
-      - streamlit_app.py
-      - .streamlit/config.toml
-      - _font_face.css
-      - shared/__init__.py
-      - shared/db.py
-      - shared/style.py
-      - shared/helpers.py
-      - shared/charts.py
-      - pages/__init__.py
-      - pages/home.py
-      - pages/projects.py
-      - pages/datasets.py
-      - pages/rules.py
-      - pages/jobs.py
-      - pages/results.py
-      - pages/reconciliation.py
-      - pages/schedules.py
-      - pages/recommend.py
-      - pages/cost.py
-*
-���� c9c58b13ef2193e4542e3afa4db89e7a
-�
-%DATA QUALITY APP (EA)/environment.yml�# Used only by warehouse runtime (container runtime uses pyproject.toml)
-name: sf_env
-channels:
-  - snowflake
-dependencies:
-  - streamlit=1.52.0
-  - snowflake-snowpark-python
-  - pandas
-  - altair
-*
-���� d437e6e811aa487ecf02273f49a8f373
-�	
-app/snowflake.yml�# created-by: streamlit-in-workspaces; skill-version=1.0.0
+�	
+app/snowflake.yml�# created-by: streamlit-in-workspaces; skill-version=1.0.0
 definition_version: 2
 entities:
   DQM:
@@ -30350,7 +30969,8 @@ mixins:
       - pages/reconciliation.py
       - pages/schedules.py
       - pages/recommend.py
-      - pages/cost.py
+      - pages/reuse.py
+      - pages/library.py
     title: DATA QUALITY APP (EA)
     query_warehouse: DWHBI_DEVELOPER_WH
     compute_pool: DQM_COMPUTE_POOL_XS
@@ -30362,7 +30982,50 @@ mixins:
         with_grant_option: true
     main_file: streamlit_app.py
 *
-���� 8f41cb596acaff2a90b67c18b66d65e4
+���� f63d03db8287ce080f64d9d211753fb0
+�
+#DATA QUALITY APP (EA)/snowflake.yml�definition_version: 2
+entities:
+  streamlit_app:
+    type: streamlit
+    main_file: streamlit_app.py
+    title: "DATA QUALITY APP (EA)"
+    query_warehouse: "DWHBI_DEVELOPER_WH"
+    compute_pool: "DQM_COMPUTE_POOL_XS"
+    artifacts:
+      - pyproject.toml
+      - streamlit_app.py
+      - .streamlit/config.toml
+      - _font_face.css
+      - shared/__init__.py
+      - shared/db.py
+      - shared/style.py
+      - shared/helpers.py
+      - shared/charts.py
+      - pages/__init__.py
+      - pages/home.py
+      - pages/projects.py
+      - pages/datasets.py
+      - pages/rules.py
+      - pages/jobs.py
+      - pages/results.py
+      - pages/reconciliation.py
+      - pages/schedules.py
+      - pages/recommend.py
+*
+���� 9119345e2da9283166946e4453237f6d
+�
+%DATA QUALITY APP (EA)/environment.yml�# Used only by warehouse runtime (container runtime uses pyproject.toml)
+name: sf_env
+channels:
+  - snowflake
+dependencies:
+  - streamlit=1.52.0
+  - snowflake-snowpark-python
+  - pandas
+  - altair
+*
+���� d437e6e811aa487ecf02273f49a8f373
 �
 Misc/schemachange-config.yml�# schemachange configuration for DQ Framework migrations
 # See: https://github.com/Snowflake-Labs/schemachange

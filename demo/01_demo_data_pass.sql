@@ -73,38 +73,38 @@ INSERT INTO PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER VALUES
 
 
 
--- -- ───────────────────────────── SCD1: CUSTOMER ─────────────────────────────
--- CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CORE.MDM_CUSTOMER (
---     CUSTOMER_MDM_ID    VARCHAR(20),
---     CUSTOMER_NAME      VARCHAR(100),
---     CITY               VARCHAR(50),
---     INSERT_DATE_TIME   TIMESTAMP_NTZ
--- );
+-- ───────────────────────────── SCD1: CUSTOMER ─────────────────────────────
+CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CORE.MDM_CUSTOMER (
+    CUSTOMER_MDM_ID    VARCHAR(20),
+    CUSTOMER_NAME      VARCHAR(100),
+    CITY               VARCHAR(50),
+    INSERT_DATE_TIME   TIMESTAMP_NTZ
+);
 
--- CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER (
---     CUSTOMER_MDM_ID    VARCHAR(20),
---     CUSTOMER_NAME      VARCHAR(100),
---     CITY               VARCHAR(50),
---     INSERT_DATE_TIME   TIMESTAMP_NTZ,
---     UPDATE_DATE_TIME   TIMESTAMP_NTZ
--- );
+CREATE OR REPLACE TABLE PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER (
+    CUSTOMER_MDM_ID    VARCHAR(20),
+    CUSTOMER_NAME      VARCHAR(100),
+    CITY               VARCHAR(50),
+    INSERT_DATE_TIME   TIMESTAMP_NTZ,
+    UPDATE_DATE_TIME   TIMESTAMP_NTZ
+);
 
--- INSERT INTO PRISM_MDM_DEMO.CORE.MDM_CUSTOMER VALUES
---     ('C001', 'Northwind Pharmacy', 'Boston',  '2026-11-27 09:00:00'),
---     ('C002', 'Lakeside Clinic',    'Chicago', '2026-11-27 09:00:00'),
---     ('C003', 'Harbor Health',      'Seattle', '2026-11-27 09:00:00'),
---     -- latest load: C002 relocated, C004 new, C005 new
---     ('C002', 'Lakeside Clinic',    'Denver',  '2026-11-28 09:00:00'),
---     ('C004', 'Summit Care',        'Austin',  '2026-11-28 09:00:00'),
---     ('C005', 'Riverbend Rx',       'Miami',   '2026-11-28 09:00:00');
+INSERT INTO PRISM_MDM_DEMO.CORE.MDM_CUSTOMER VALUES
+    ('C001', 'Northwind Pharmacy', 'Boston',  '2026-11-27 09:00:00'),
+    ('C002', 'Lakeside Clinic',    'Chicago', '2026-11-27 09:00:00'),
+    ('C003', 'Harbor Health',      'Seattle', '2026-11-27 09:00:00'),
+    -- latest load: C002 relocated, C004 new, C005 new
+    ('C002', 'Lakeside Clinic',    'Denver',  '2026-11-28 09:00:00'),
+    ('C004', 'Summit Care',        'Austin',  '2026-11-28 09:00:00'),
+    ('C005', 'Riverbend Rx',       'Miami',   '2026-11-28 09:00:00');
 
--- -- SCD1 conformed: overwrite in place, UPDATE_DATE_TIME stamped by the latest load
--- INSERT INTO PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER VALUES
---     ('C001', 'Northwind Pharmacy', 'Boston',  '2026-11-27 12:00:00', '2026-11-27 12:00:00'),
---     ('C003', 'Harbor Health',      'Seattle', '2026-11-27 12:00:00', '2026-11-27 12:00:00'),
---     ('C002', 'Lakeside Clinic',    'Denver',  '2026-11-27 12:00:00', '2026-11-28 12:00:00'),
---     ('C004', 'Summit Care',        'Austin',  '2026-11-28 12:00:00', '2026-11-28 12:00:00'),
---     ('C005', 'Riverbend Rx',       'Miami',   '2026-11-28 12:00:00', '2026-11-28 12:00:00');
+-- SCD1 conformed: overwrite in place, UPDATE_DATE_TIME stamped by the latest load
+INSERT INTO PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER VALUES
+    ('C001', 'Northwind Pharmacy', 'Boston',  '2026-11-27 12:00:00', '2026-11-27 12:00:00'),
+    ('C003', 'Harbor Health',      'Seattle', '2026-11-27 12:00:00', '2026-11-27 12:00:00'),
+    ('C002', 'Lakeside Clinic',    'Denver',  '2026-11-27 12:00:00', '2026-11-28 12:00:00'),
+    ('C004', 'Summit Care',        'Austin',  '2026-11-28 12:00:00', '2026-11-28 12:00:00'),
+    ('C005', 'Riverbend Rx',       'Miami',   '2026-11-28 12:00:00', '2026-11-28 12:00:00');
 
 -- ───────────────────────────── Descriptions (used by the AI rule recommender) ─────────────────────────────
 COMMENT ON TABLE PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER IS 'Conformed SCD2 product master fed from CORE.MDM_PRODUCT';

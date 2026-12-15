@@ -26,4 +26,3 @@ entities:
       - pages/reconciliation.py
       - pages/schedules.py
       - pages/recommend.py
-      - pages/cost.py

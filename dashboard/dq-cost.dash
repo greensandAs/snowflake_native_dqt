@@ -1,0 +1,1309 @@
+{
+  "version": 2,
+  "title": "DQ Framework Cost",
+  "hierarchies": {
+    "dq_scope": {
+      "label": "Project / Dataset",
+      "levels": [
+        {
+          "id": "project",
+          "label": "Project",
+          "key": {
+            "expr": "PROJECT_NAME",
+            "type": "STRING"
+          },
+          "display": "PROJECT_NAME",
+          "group_by": [
+            "PROJECT_NAME"
+          ]
+        },
+        {
+          "id": "dataset",
+          "label": "Dataset",
+          "key": {
+            "expr": "DATASET_NAME",
+            "type": "STRING"
+          },
+          "display": "DATASET_NAME",
+          "group_by": [
+            "DATASET_NAME"
+          ]
+        }
+      ]
+    }
+  },
+  "filters": {
+    "scope": {
+      "label": "Project / Dataset",
+      "options": {
+        "source": "query",
+        "datasources": [
+          "ds-scope-members"
+        ]
+      }
+    },
+    "USAGE_DATE": {
+      "label": "Date",
+      "mode": "range",
+      "valueType": "DATE",
+      "default_values": [
+        "30d"
+      ]
+    }
+  },
+  "datasources": {
+    "ds-scope-members": {
+      "type": "sql",
+      "sql": "SELECT\n    {{ hierarchy_key('dq_scope') }}\nFROM (\n    SELECT\n        PROJECT_NAME,\n        DATASET_NAME\n    FROM DQ_FRAMEWORK.METADATA.DQ_DATASET\n)\nWHERE\n    {{ hierarchy_rows('dq_scope') }}\nGROUP BY\n    {{ hierarchy_key('dq_scope') }}",
+      "hierarchy_bindings": [
+        {
+          "hierarchy_id": "dq_scope"
+        }
+      ]
+    },
+    "ds-daily-by-component": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "USAGE_DATE",
+          "type": "DATE"
+        },
+        {
+          "name": "COMPONENT",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "CREDITS",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "SELECT\n    USAGE_DATE,\n    COMPONENT,\n    SUM(COMPUTE_CREDITS + AI_CREDITS) AS CREDITS\nFROM (\n        SELECT\n            c.*,\n            d.PROJECT_NAME\n        FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT c\n        LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n            ON d.DATASET_ID = c.DATASET_ID\n    )\nWHERE\n    {{ filter('scope') }}\n    AND {{ filter('USAGE_DATE') }}\nGROUP BY\n    USAGE_DATE,\n    COMPONENT\nORDER BY\n    USAGE_DATE",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ]
+    },
+    "ds-top-datasets": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "PROJECT_NAME",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "DATASET_NAME",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "PROFILER",
+          "type": "NUMBER"
+        },
+        {
+          "name": "AI_RECOMMEND",
+          "type": "NUMBER"
+        },
+        {
+          "name": "DQ_RUN",
+          "type": "NUMBER"
+        },
+        {
+          "name": "TOTAL",
+          "type": "NUMBER"
+        },
+        {
+          "name": "COST",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "SELECT\n    PROJECT_NAME,\n    DATASET_NAME,\n    SUM(IFF(COMPONENT = 'PROFILER', COMPUTE_CREDITS + AI_CREDITS, 0)) AS PROFILER,\n    SUM(IFF(COMPONENT = 'AI_RECOMMEND', COMPUTE_CREDITS + AI_CREDITS, 0)) AS AI_RECOMMEND,\n    SUM(IFF(COMPONENT = 'DQ_RUN', COMPUTE_CREDITS + AI_CREDITS, 0)) AS DQ_RUN,\n    SUM(COMPUTE_CREDITS + AI_CREDITS) AS TOTAL,\n    SUM(COMPUTE_CREDITS + AI_CREDITS) * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS COST\nFROM (\n        SELECT\n            c.*,\n            d.PROJECT_NAME\n        FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT c\n        LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n            ON d.DATASET_ID = c.DATASET_ID\n    )\nWHERE\n    DATASET_NAME IS NOT NULL\n    AND {{ filter('scope') }}\n    AND {{ filter('USAGE_DATE') }}\nGROUP BY\n    PROJECT_NAME,\n    DATASET_NAME\nORDER BY\n    TOTAL DESC",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ],
+      "variable_bindings": [
+        {
+          "variable_id": "currency"
+        },
+        {
+          "variable_id": "inr_per_usd"
+        }
+      ]
+    },
+    "ds-top-rules": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DATASET_NAME",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "RULE_ID",
+          "type": "NUMBER"
+        },
+        {
+          "name": "EXPECTATION",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "RUNS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CREDITS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "AVG_PER_RUN",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "SELECT\n    DATASET_NAME,\n    RULE_CONFIG_ID AS RULE_ID,\n    EXPECTATION_NAME AS EXPECTATION,\n    COUNT(*) AS RUNS,\n    SUM(COMPUTE_CREDITS) AS CREDITS,\n    AVG(COMPUTE_CREDITS) AS AVG_PER_RUN\nFROM (\n        SELECT\n            c.*,\n            TO_DATE(c.START_TIME) AS USAGE_DATE,\n            d.PROJECT_NAME\n        FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_RULE c\n        LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n            ON d.DATASET_ID = c.DATASET_ID\n    )\nWHERE\n    {{ filter('scope') }}\n    AND {{ filter('USAGE_DATE') }}\nGROUP BY\n    DATASET_NAME,\n    RULE_CONFIG_ID,\n    EXPECTATION_NAME\nORDER BY\n    CREDITS DESC\nLIMIT 20",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ]
+    },
+    "ds-ai-by-model": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "MODEL",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "DATASET_NAME",
+          "type": "VARCHAR"
+        },
+        {
+          "name": "CALLS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "INPUT_TOKENS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "OUTPUT_TOKENS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "AI_CREDITS",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "SELECT\n    MODEL_NAME AS MODEL,\n    DATASET_NAME,\n    COUNT(*) AS CALLS,\n    SUM(INPUT_TOKENS) AS INPUT_TOKENS,\n    SUM(OUTPUT_TOKENS) AS OUTPUT_TOKENS,\n    SUM(AI_CREDITS) AS AI_CREDITS\nFROM (\n        SELECT\n            c.*,\n            TO_DATE(c.START_TIME) AS USAGE_DATE,\n            d.PROJECT_NAME\n        FROM DQ_FRAMEWORK.METADATA.V_DQ_AI_USAGE c\n        LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n            ON d.DATASET_ID = c.DATASET_ID\n    )\nWHERE\n    {{ filter('scope') }}\n    AND {{ filter('USAGE_DATE') }}\nGROUP BY\n    MODEL_NAME,\n    DATASET_NAME\nORDER BY\n    AI_CREDITS DESC",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ]
+    },
+    "ds-pool-daily": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "USAGE_DATE",
+          "type": "DATE"
+        },
+        {
+          "name": "CREDITS",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "SELECT\n    USAGE_DATE,\n    SUM(CREDITS) AS CREDITS\nFROM DQ_FRAMEWORK.METADATA.V_DQ_APP_POOL_CREDITS\nWHERE\n    {{ filter('USAGE_DATE') }}\nGROUP BY\n    USAGE_DATE\nORDER BY\n    USAGE_DATE",
+      "filter_bindings": [
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ]
+    },
+    "ds-kpi-profiler": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_CREDITS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(COMPUTE_CREDITS + AI_CREDITS) AS DAILY_CREDITS\n    FROM (\n            SELECT\n                c.*,\n                d.PROJECT_NAME\n            FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT c\n            LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n                ON d.DATASET_ID = c.DATASET_ID\n        )\n    WHERE\n        COMPONENT = 'PROFILER'\n        AND {{ filter('scope') }}\n        AND {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS,\n    SUM(DAILY_CREDITS) OVER () AS CURRENT_VALUE\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ]
+    },
+    "ds-kpi-ai-recommend": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_CREDITS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(COMPUTE_CREDITS + AI_CREDITS) AS DAILY_CREDITS\n    FROM (\n            SELECT\n                c.*,\n                d.PROJECT_NAME\n            FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT c\n            LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n                ON d.DATASET_ID = c.DATASET_ID\n        )\n    WHERE\n        COMPONENT = 'AI_RECOMMEND'\n        AND {{ filter('scope') }}\n        AND {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS,\n    SUM(DAILY_CREDITS) OVER () AS CURRENT_VALUE\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ]
+    },
+    "ds-kpi-dq-run": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_CREDITS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(COMPUTE_CREDITS + AI_CREDITS) AS DAILY_CREDITS\n    FROM (\n            SELECT\n                c.*,\n                d.PROJECT_NAME\n            FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT c\n            LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n                ON d.DATASET_ID = c.DATASET_ID\n        )\n    WHERE\n        COMPONENT = 'DQ_RUN'\n        AND {{ filter('scope') }}\n        AND {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS,\n    SUM(DAILY_CREDITS) OVER () AS CURRENT_VALUE\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ]
+    },
+    "ds-kpi-app-queries": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_CREDITS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(COMPUTE_CREDITS) AS DAILY_CREDITS\n    FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT\n    WHERE\n        COMPONENT = 'APP'\n        AND {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS,\n    SUM(DAILY_CREDITS) OVER () AS CURRENT_VALUE\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ]
+    },
+    "ds-kpi-app-pool": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_CREDITS",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(CREDITS) AS DAILY_CREDITS\n    FROM DQ_FRAMEWORK.METADATA.V_DQ_APP_POOL_CREDITS\n    WHERE\n        {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS,\n    SUM(DAILY_CREDITS) OVER () AS CURRENT_VALUE\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ]
+    },
+    "ds-cost-profiler": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_COST",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENCY",
+          "type": "VARCHAR"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(COMPUTE_CREDITS + AI_CREDITS) AS DAILY_CREDITS\n    FROM (\n            SELECT\n                c.*,\n                d.PROJECT_NAME\n            FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT c\n            LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n                ON d.DATASET_ID = c.DATASET_ID\n        )\n    WHERE\n        COMPONENT = 'PROFILER'\n        AND {{ filter('scope') }}\n        AND {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS DAILY_COST,\n    SUM(DAILY_CREDITS) OVER () * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS CURRENT_VALUE,\n    {{ var('currency') }} AS CURRENCY\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ],
+      "variable_bindings": [
+        {
+          "variable_id": "currency"
+        },
+        {
+          "variable_id": "inr_per_usd"
+        }
+      ]
+    },
+    "ds-cost-ai-recommend": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_COST",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENCY",
+          "type": "VARCHAR"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(COMPUTE_CREDITS + AI_CREDITS) AS DAILY_CREDITS\n    FROM (\n            SELECT\n                c.*,\n                d.PROJECT_NAME\n            FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT c\n            LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n                ON d.DATASET_ID = c.DATASET_ID\n        )\n    WHERE\n        COMPONENT = 'AI_RECOMMEND'\n        AND {{ filter('scope') }}\n        AND {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS DAILY_COST,\n    SUM(DAILY_CREDITS) OVER () * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS CURRENT_VALUE,\n    {{ var('currency') }} AS CURRENCY\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ],
+      "variable_bindings": [
+        {
+          "variable_id": "currency"
+        },
+        {
+          "variable_id": "inr_per_usd"
+        }
+      ]
+    },
+    "ds-cost-dq-run": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_COST",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENCY",
+          "type": "VARCHAR"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(COMPUTE_CREDITS + AI_CREDITS) AS DAILY_CREDITS\n    FROM (\n            SELECT\n                c.*,\n                d.PROJECT_NAME\n            FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT c\n            LEFT JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d\n                ON d.DATASET_ID = c.DATASET_ID\n        )\n    WHERE\n        COMPONENT = 'DQ_RUN'\n        AND {{ filter('scope') }}\n        AND {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS DAILY_COST,\n    SUM(DAILY_CREDITS) OVER () * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS CURRENT_VALUE,\n    {{ var('currency') }} AS CURRENCY\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "scope"
+        },
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ],
+      "variable_bindings": [
+        {
+          "variable_id": "currency"
+        },
+        {
+          "variable_id": "inr_per_usd"
+        }
+      ]
+    },
+    "ds-cost-app-queries": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_COST",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENCY",
+          "type": "VARCHAR"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(COMPUTE_CREDITS) AS DAILY_CREDITS\n    FROM DQ_FRAMEWORK.METADATA.V_DQ_COST_BY_COMPONENT\n    WHERE\n        COMPONENT = 'APP'\n        AND {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS DAILY_COST,\n    SUM(DAILY_CREDITS) OVER () * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS CURRENT_VALUE,\n    {{ var('currency') }} AS CURRENCY\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ],
+      "variable_bindings": [
+        {
+          "variable_id": "currency"
+        },
+        {
+          "variable_id": "inr_per_usd"
+        }
+      ]
+    },
+    "ds-cost-app-pool": {
+      "type": "sql",
+      "columns": [
+        {
+          "name": "DAY",
+          "type": "DATE"
+        },
+        {
+          "name": "DAILY_COST",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENT_VALUE",
+          "type": "NUMBER"
+        },
+        {
+          "name": "CURRENCY",
+          "type": "VARCHAR"
+        }
+      ],
+      "sql": "WITH daily AS (\n    SELECT\n        USAGE_DATE AS DAY,\n        SUM(CREDITS) AS DAILY_CREDITS\n    FROM DQ_FRAMEWORK.METADATA.V_DQ_APP_POOL_CREDITS\n    WHERE\n        {{ filter('USAGE_DATE') }}\n    GROUP BY\n        USAGE_DATE\n)\nSELECT\n    DAY,\n    DAILY_CREDITS * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS DAILY_COST,\n    SUM(DAILY_CREDITS) OVER () * (\n        SELECT\n            EFFECTIVE_RATE\n        FROM SNOWFLAKE.ORGANIZATION_USAGE.RATE_SHEET_DAILY\n        WHERE\n            USAGE_TYPE = 'compute'\n            AND ACCOUNT_LOCATOR = CURRENT_ACCOUNT()\n        QUALIFY ROW_NUMBER() OVER (ORDER BY DATE DESC) = 1\n    ) * IFF({{ var('currency') }} = 'INR', {{ var('inr_per_usd') }}, 1) AS CURRENT_VALUE,\n    {{ var('currency') }} AS CURRENCY\nFROM daily\nORDER BY\n    DAY",
+      "filter_bindings": [
+        {
+          "filter_id": "USAGE_DATE"
+        }
+      ],
+      "variable_bindings": [
+        {
+          "variable_id": "currency"
+        },
+        {
+          "variable_id": "inr_per_usd"
+        }
+      ]
+    }
+  },
+  "layout": {
+    "cost": {
+      "meta": {
+        "default": true
+      },
+      "positions": {
+        "kpi-profiler": {
+          "x": 0,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        },
+        "kpi-ai-recommend": {
+          "x": 2,
+          "y": 0,
+          "w": 3,
+          "h": 2
+        },
+        "kpi-dq-run": {
+          "x": 5,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        },
+        "kpi-app-queries": {
+          "x": 7,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        },
+        "kpi-app-pool": {
+          "x": 9,
+          "y": 0,
+          "w": 3,
+          "h": 2
+        },
+        "daily-by-component": {
+          "x": 0,
+          "y": 4,
+          "w": 8,
+          "h": 4
+        },
+        "notes": {
+          "x": 8,
+          "y": 4,
+          "w": 4,
+          "h": 4
+        },
+        "top-datasets": {
+          "x": 0,
+          "y": 8,
+          "w": 12,
+          "h": 4
+        },
+        "top-rules": {
+          "x": 0,
+          "y": 12,
+          "w": 6,
+          "h": 4
+        },
+        "ai-by-model": {
+          "x": 6,
+          "y": 12,
+          "w": 6,
+          "h": 4
+        },
+        "pool-daily": {
+          "x": 0,
+          "y": 16,
+          "w": 12,
+          "h": 3
+        },
+        "cost-profiler": {
+          "x": 0,
+          "y": 2,
+          "w": 2,
+          "h": 2
+        },
+        "cost-ai-recommend": {
+          "x": 2,
+          "y": 2,
+          "w": 3,
+          "h": 2
+        },
+        "cost-dq-run": {
+          "x": 5,
+          "y": 2,
+          "w": 2,
+          "h": 2
+        },
+        "cost-app-queries": {
+          "x": 7,
+          "y": 2,
+          "w": 2,
+          "h": 2
+        },
+        "cost-app-pool": {
+          "x": 9,
+          "y": 2,
+          "w": 3,
+          "h": 2
+        }
+      }
+    }
+  },
+  "tabs": [
+    {
+      "tab_id": "cost",
+      "title": "Cost",
+      "tiles": [
+        {
+          "tile_id": "kpi-profiler",
+          "type": "chart",
+          "title": "Profiler",
+          "description": "Warehouse credits used by SP_DATA_PROFILER runs.",
+          "datasources": [
+            "ds-kpi-profiler"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "",
+                  "format": "decimal",
+                  "decimals": 4,
+                  "abbreviate": false,
+                  "suffix": " cr",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": false,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_CREDITS",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "kpi-ai-recommend",
+          "type": "chart",
+          "title": "AI recommend",
+          "description": "Warehouse credits for recommender dry runs plus AI_COMPLETE credits.",
+          "datasources": [
+            "ds-kpi-ai-recommend"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "",
+                  "format": "decimal",
+                  "decimals": 4,
+                  "abbreviate": false,
+                  "suffix": " cr",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": false,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_CREDITS",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "kpi-dq-run",
+          "type": "chart",
+          "title": "DQ runs",
+          "description": "Warehouse credits used by EXECUTE_DQ_RULES_MASTER and its rule checks.",
+          "datasources": [
+            "ds-kpi-dq-run"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "",
+                  "format": "decimal",
+                  "decimals": 4,
+                  "abbreviate": false,
+                  "suffix": " cr",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": false,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_CREDITS",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "kpi-app-queries",
+          "type": "chart",
+          "title": "App queries",
+          "description": "Credits of queries tagged by the Streamlit app. Date filter only.",
+          "datasources": [
+            "ds-kpi-app-queries"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "",
+                  "format": "decimal",
+                  "decimals": 4,
+                  "abbreviate": false,
+                  "suffix": " cr",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": false,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_CREDITS",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "kpi-app-pool",
+          "type": "chart",
+          "title": "App compute pool",
+          "description": "DQM_COMPUTE_POOL_XS credits. Date filter only.",
+          "datasources": [
+            "ds-kpi-app-pool"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "",
+                  "format": "decimal",
+                  "decimals": 4,
+                  "abbreviate": false,
+                  "suffix": " cr",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": false,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_CREDITS",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "cost-profiler",
+          "type": "chart",
+          "title": "Profiler cost",
+          "description": "Warehouse credits used by SP_DATA_PROFILER runs. Converted at this account's compute rate (RATE_SHEET_DAILY); INR uses the INR per USD control.",
+          "datasources": [
+            "ds-cost-profiler"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "CURRENCY",
+                  "format": "decimal",
+                  "decimals": 2,
+                  "abbreviate": false,
+                  "suffix": "",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": true,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_COST",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "cost-ai-recommend",
+          "type": "chart",
+          "title": "AI recommend cost",
+          "description": "Warehouse credits for recommender dry runs plus AI_COMPLETE credits. Converted at this account's compute rate (RATE_SHEET_DAILY); INR uses the INR per USD control.",
+          "datasources": [
+            "ds-cost-ai-recommend"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "CURRENCY",
+                  "format": "decimal",
+                  "decimals": 2,
+                  "abbreviate": false,
+                  "suffix": "",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": true,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_COST",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "cost-dq-run",
+          "type": "chart",
+          "title": "DQ runs cost",
+          "description": "Warehouse credits used by EXECUTE_DQ_RULES_MASTER and its rule checks. Converted at this account's compute rate (RATE_SHEET_DAILY); INR uses the INR per USD control.",
+          "datasources": [
+            "ds-cost-dq-run"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "CURRENCY",
+                  "format": "decimal",
+                  "decimals": 2,
+                  "abbreviate": false,
+                  "suffix": "",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": true,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_COST",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "cost-app-queries",
+          "type": "chart",
+          "title": "App queries cost",
+          "description": "Credits of queries tagged by the Streamlit app. Date filter only. Converted at this account's compute rate (RATE_SHEET_DAILY); INR uses the INR per USD control.",
+          "datasources": [
+            "ds-cost-app-queries"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "CURRENCY",
+                  "format": "decimal",
+                  "decimals": 2,
+                  "abbreviate": false,
+                  "suffix": "",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": true,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_COST",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "cost-app-pool",
+          "type": "chart",
+          "title": "App compute pool cost",
+          "description": "DQM_COMPUTE_POOL_XS credits. Date filter only. Converted at this account's compute rate (RATE_SHEET_DAILY); INR uses the INR per USD control.",
+          "datasources": [
+            "ds-cost-app-pool"
+          ],
+          "spec": {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+              "name": "values"
+            },
+            "usermeta": {
+              "snowflake": {
+                "chartType": "scorecard",
+                "scorecardConfig": {
+                  "currentColumn": "CURRENT_VALUE",
+                  "labelField": "CURRENCY",
+                  "format": "decimal",
+                  "decimals": 2,
+                  "abbreviate": false,
+                  "suffix": "",
+                  "deltaColorMode": "decreasesBetter",
+                  "comparisonMode": "manual",
+                  "comparisonEnabled": false,
+                  "sparklineEnabled": true,
+                  "labelEnabled": true,
+                  "seriesBucketField": "DAY",
+                  "seriesBucketFieldType": "temporal",
+                  "seriesValueField": "DAILY_COST",
+                  "sparklineColorMode": "fixed"
+                }
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "daily-by-component",
+          "type": "chart",
+          "title": "Daily credits by component",
+          "datasources": [
+            "ds-daily-by-component"
+          ],
+          "spec": {
+            "mark": "bar",
+            "encoding": {
+              "x": {
+                "field": "USAGE_DATE",
+                "type": "temporal",
+                "title": "Date"
+              },
+              "y": {
+                "field": "CREDITS",
+                "type": "quantitative",
+                "aggregate": "sum",
+                "title": "Credits"
+              },
+              "color": {
+                "field": "COMPONENT",
+                "type": "nominal",
+                "title": "Component"
+              },
+              "tooltip": [
+                {
+                  "field": "USAGE_DATE",
+                  "type": "temporal"
+                },
+                {
+                  "field": "COMPONENT",
+                  "type": "nominal"
+                },
+                {
+                  "field": "CREDITS",
+                  "type": "quantitative"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "tile_id": "top-datasets",
+          "type": "table",
+          "title": "Top datasets by credits",
+          "datasources": [
+            "ds-top-datasets"
+          ],
+          "spec": {
+            "columns": [
+              {
+                "field": "PROJECT_NAME"
+              },
+              {
+                "field": "DATASET_NAME"
+              },
+              {
+                "field": "PROFILER",
+                "format": {
+                  "number": {
+                    "precision": 4,
+                    "thousands_sep": true
+                  }
+                }
+              },
+              {
+                "field": "AI_RECOMMEND",
+                "format": {
+                  "number": {
+                    "precision": 4,
+                    "thousands_sep": true
+                  }
+                }
+              },
+              {
+                "field": "DQ_RUN",
+                "format": {
+                  "number": {
+                    "precision": 4,
+                    "thousands_sep": true
+                  }
+                }
+              },
+              {
+                "field": "TOTAL",
+                "format": {
+                  "number": {
+                    "precision": 4,
+                    "thousands_sep": true
+                  }
+                }
+              },
+              {
+                "field": "COST",
+                "format": {
+                  "number": {
+                    "precision": 2,
+                    "thousands_sep": true
+                  }
+                }
+              }
+            ],
+            "sort": [
+              {
+                "field": "TOTAL",
+                "direction": "desc"
+              }
+            ]
+          },
+          "description": "COST is in the selected currency, at this account's compute rate."
+        },
+        {
+          "tile_id": "top-rules",
+          "type": "table",
+          "title": "Most expensive rules",
+          "datasources": [
+            "ds-top-rules"
+          ],
+          "spec": {
+            "columns": [
+              {
+                "field": "DATASET_NAME"
+              },
+              {
+                "field": "RULE_ID"
+              },
+              {
+                "field": "EXPECTATION"
+              },
+              {
+                "field": "RUNS"
+              },
+              {
+                "field": "CREDITS",
+                "format": {
+                  "number": {
+                    "precision": 4,
+                    "thousands_sep": true
+                  }
+                }
+              },
+              {
+                "field": "AVG_PER_RUN",
+                "format": {
+                  "number": {
+                    "precision": 4,
+                    "thousands_sep": true
+                  }
+                }
+              }
+            ],
+            "sort": [
+              {
+                "field": "CREDITS",
+                "direction": "desc"
+              }
+            ]
+          }
+        },
+        {
+          "tile_id": "ai-by-model",
+          "type": "table",
+          "title": "AI usage by model",
+          "datasources": [
+            "ds-ai-by-model"
+          ],
+          "spec": {
+            "columns": [
+              {
+                "field": "MODEL"
+              },
+              {
+                "field": "DATASET_NAME"
+              },
+              {
+                "field": "CALLS"
+              },
+              {
+                "field": "INPUT_TOKENS",
+                "format": {
+                  "number": {
+                    "precision": 0,
+                    "thousands_sep": true
+                  }
+                }
+              },
+              {
+                "field": "OUTPUT_TOKENS",
+                "format": {
+                  "number": {
+                    "precision": 0,
+                    "thousands_sep": true
+                  }
+                }
+              },
+              {
+                "field": "AI_CREDITS",
+                "format": {
+                  "number": {
+                    "precision": 4,
+                    "thousands_sep": true
+                  }
+                }
+              }
+            ],
+            "sort": [
+              {
+                "field": "AI_CREDITS",
+                "direction": "desc"
+              }
+            ]
+          }
+        },
+        {
+          "tile_id": "pool-daily",
+          "type": "chart",
+          "title": "App compute pool credits",
+          "datasources": [
+            "ds-pool-daily"
+          ],
+          "spec": {
+            "mark": "line",
+            "encoding": {
+              "x": {
+                "field": "USAGE_DATE",
+                "type": "temporal",
+                "title": "Date"
+              },
+              "y": {
+                "field": "CREDITS",
+                "type": "quantitative",
+                "title": "Credits"
+              }
+            }
+          }
+        },
+        {
+          "tile_id": "notes",
+          "type": "text",
+          "title": "About this data",
+          "text": "**Data delay:** compute credits can take up to 8 hours to appear, AI credits a few minutes.\n\n**Not attributed:** warehouse idle time and cloud-services credits. App queries and the compute pool have no project or dataset, so they follow the date filter only.\n\nConfigure datasets, rules and runs in the [DQ Framework app](https://app.snowflake.com/IBPTMKF/cs15635/#/streamlit-apps/DQ_FRAMEWORK.APP.DQAPP_EA).\n\n**Cost:** credits × this account's latest compute rate from `ORGANIZATION_USAGE.RATE_SHEET_DAILY` (USD). INR multiplies by the *INR per USD* control."
+        }
+      ]
+    }
+  ],
+  "siArtifactId": "37b38972-a514-4fe6-8c07-c2397223a174",
+  "siArtifactIdempotencyKey": "6b9b240d-5008-48ff-9900-77199bf82b60",
+  "variables": {
+    "currency": {
+      "label": "Currency",
+      "valueType": "STRING",
+      "mode": "single_select",
+      "options": {
+        "source": "static",
+        "values": [
+          "USD",
+          "INR"
+        ]
+      },
+      "default_values": [
+        "USD"
+      ]
+    },
+    "inr_per_usd": {
+      "label": "INR per USD",
+      "valueType": "FLOAT",
+      "mode": "slider",
+      "options": {
+        "source": "static",
+        "values": [
+          "70",
+          "100",
+          "0.01"
+        ]
+      },
+      "default_values": [
+        85
+      ]
+    }
+  },
+  "spec_version": 2,
+  "spec_revision": 24,
+  "package_version": "2.24.2"
+}
