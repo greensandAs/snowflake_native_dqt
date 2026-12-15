@@ -1268,8 +1268,6 @@
       ]
     }
   ],
-  "siArtifactId": "37b38972-a514-4fe6-8c07-c2397223a174",
-  "siArtifactIdempotencyKey": "6b9b240d-5008-48ff-9900-77199bf82b60",
   "variables": {
     "currency": {
       "label": "Currency",

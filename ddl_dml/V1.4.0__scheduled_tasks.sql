@@ -377,8 +377,8 @@ GRANT CREATE TASK ON SCHEMA {{framework_db}}.{{framework_schema}} TO ROLE DQ_APP
 
 -- GRANT CREATE TASK ON SCHEMA DQ_FRAMEWORK.METADATA TO ROLE DQ_DEVELOPER;
 -- GRANT CREATE TASK ON SCHEMA  DQ_FRAMEWORK.METADATA TO ROLE DQ_APP_OWNER;
-GRANT EXECUTE TASK ON ACCOUNT TO ROLE DQ_DEVELOPER;
-GRANT EXECUTE TASK ON ACCOUNT TO ROLE DQ_APP_OWNER;
+-- EXECUTE TASK is an account-level privilege, so it is granted by ACCOUNTADMIN in
+-- infra/V0.0.0__platform_setup.sql (this file runs as the schema owner DWHBI_DEVELOPER).
 
 -- ============================================================================
 -- NOTE: After deploying this migration, call SP_MANAGE_DQ_SCHEDULES() to

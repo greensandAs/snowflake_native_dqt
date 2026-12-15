@@ -73,7 +73,12 @@ html, body, [class*="css"] { font-family: var(--font) !important; color: var(--c
 [data-testid="stSidebarNav"], [data-testid="stSidebarNavItems"], nav[data-testid="stSidebarNav"] { display: none !important; }
 [data-testid="stSidebar"] ul { display: none !important; }
 .sticky-header .sh-top { display: flex; align-items: baseline; justify-content: space-between; }
-.sticky-header .sh-brand { font-size: 0.7rem; color: var(--c-text-muted); letter-spacing: .04em; text-transform: uppercase; }
+  .sticky-header .sh-right { display: flex; align-items: baseline; gap: 1.25rem; }
+  .sticky-header .sh-link { font-size: 0.78rem; color: var(--c-text-sub) !important; text-decoration: none !important;
+    border: 1px solid var(--c-border); border-radius: 6px; padding: 3px 10px; transition: all .15s ease; }
+  .sticky-header .sh-link:hover { color: var(--c-text) !important; border-color: var(--c-blue); background: rgba(88,166,255,.08); }
+  .sticky-header .sh-link-icon { margin-left: 6px; color: var(--c-blue); }
+  .sticky-header .sh-brand { font-size: 0.7rem; color: var(--c-text-muted); letter-spacing: .04em; text-transform: uppercase; }
 .sticky-header .sh-breadcrumb { font-size: 0.78rem; color: var(--c-text-sub); font-family: var(--mono); letter-spacing: .03em; }
 .sticky-header .sh-page { color: var(--ta-orange); font-weight: 600; }
 .sticky-header .sh-sub { font-size: 0.68rem; color: var(--c-text-muted); margin-top: 1px; }

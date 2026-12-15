@@ -134,53 +134,100 @@ The framework ships with **45 pre-built check types** (not-null, uniqueness, ran
 
 ```
 DQM/
-├── DDL/
+├── infra/
+│   └── V0.0.0__platform_setup.sql            # Role, warehouse, compute pool, DB/schemas, ownership
+├── ddl_dml/
 │   ├── V1.0.0__create_framework_tables.sql   # All table + sequence DDL (IF NOT EXISTS)
-│   └── V1.1.0__seed_metadata.sql             # Reference data (DELETE + INSERT)
-├── DML.sql                                    # Idempotent seed (INSERT WHERE NOT EXISTS)
-├── Procedures/
+│   ├── V1.1.0__seed_metadata.sql             # Reference data (DELETE + INSERT)
+│   └── V1.2.0 … V1.7.0__*.sql                # Retention, clustering, schedules, profiler, cost, library
+├── procedures/
 │   ├── R__execute_dq_rules_master.sql         # Dataset orchestrator (Python SP, joblib)
 │   ├── R__execute_dq_rules_project.sql        # Project orchestrator (batch all datasets)
 │   └── Handlers/
 │       ├── R__sp_not_null_check.sql           # One SQL SP per check type
-│       ├── R__sp_uniqueness_check.sql
-│       ├── R__sp_range_value_check.sql
-│       ├── R__sp_scd_recon_check.sql
 │       └── ... (45 handlers total)
 ├── app/
-│   ├── streamlit_app.py                       # Admin UI (7 pages)
-│   ├── snowflake.yml                          # SPCS deployment config
+│   ├── streamlit_app.py                       # Admin UI (multipage)
+│   ├── snowflake.yml                          # Workspace / container-runtime config
 │   ├── pyproject.toml                         # Python dependencies
 │   └── .streamlit/config.toml                 # Theme config
-├── deploy.py                                  # Automated deployer (workspace + CLI)
-├── gen_seed.py                                # Generates seed SQL from live tables
-├── CI.sql                                     # Account setup (warehouses, budgets, RBAC)
-├── early_access_rollout.sql                   # Streamlit EA role hierarchy + grants
-├── data.sql                                   # Sample queries / reference
+├── utility/
+│   ├── deploy.py                              # Automated deployer (workspace + CLI)
+│   └── gen_seed.py                            # Generates seed SQL from live tables
+├── CI.sql                                     # Optional account setup (budgets, tags, cost views)
+├── early_access_rollout.sql                   # Grant file: consumer roles + app access
 └── README.md                                  # This file
 ```
 
 ---
 
+## Platform & Ownership Model
+
+Everything is owned by a single role, **`DWHBI_DEVELOPER`**, which is created automatically by
+`deploy.py` (phase `infra`) — you do not need to create anything by hand.
+
+| Object | Name | Owner | Notes |
+|--------|------|-------|-------|
+| Role | `DWHBI_DEVELOPER` | — | Granted to `SYSADMIN` and to the deploying user |
+| Warehouse | `DWHBI_DEVELOPER_WH` | `DWHBI_DEVELOPER` | X-Small, auto-suspend 60 s; app, procs and tasks run here |
+| Compute pool | `DQM_COMPUTE_POOL_XS` | `DWHBI_DEVELOPER` | `CPU_X64_XS`, 1 node, auto-suspend 300 s; Streamlit container runtime |
+| Database | `DQ_FRAMEWORK` (+ `METADATA`, `DQ_ERRORS`, `APP`) | `DWHBI_DEVELOPER` | Existing objects are transferred with `COPY CURRENT GRANTS` |
+| Streamlit app | `DQ_FRAMEWORK.APP.DQAPP_EA` | `DWHBI_DEVELOPER` | Source stage `DQ_FRAMEWORK.APP.DQAPP_EA_SRC` |
+
+Role hierarchy:
+
+```
+ACCOUNTADMIN → SYSADMIN → DWHBI_DEVELOPER → DQ_DEVELOPER → DQ_APP_OWNER → DQ_APP_EARLY_ACCESS
+```
+
+- **`DWHBI_DEVELOPER`** — owns all objects; tables, procedures, tasks and the app are created under it.
+- **`DQ_APP_OWNER`** — DML on `METADATA`, insert on `DQ_ERRORS`, USAGE on procedures.
+- **`DQ_APP_EARLY_ACCESS`** — read-only on `METADATA` + USAGE on the Streamlit app (consumers).
+
+The app runs with **owner's rights**, so viewers only need USAGE on the app; all queries execute as
+`DWHBI_DEVELOPER` on `DWHBI_DEVELOPER_WH`, which has the `DQ_EARLY_ACCESS_MONITOR` resource monitor
+(50 credits/month, suspend at 100 %).
+
+---
+
 ## Deployment
+
+### Prerequisites
+
+- A user that can use **`ACCOUNTADMIN`** (needed once per run for the `infra` and `grants` phases:
+  creating roles, the warehouse, the compute pool and account-level grants).
+- That's all — role, warehouse, compute pool, database and schemas are created by the deployer.
 
 ### Automated (recommended)
 
-Run `deploy.py` inside a Snowflake Workspace or from CLI:
+Run `utility/deploy.py` inside a Snowflake Workspace or from CLI:
 
 ```bash
-# Full first-time setup (tables + seed + all procedures):
-python deploy.py --phase all
-
-# Redeploy only procedures (safe, non-destructive):
-python deploy.py --phase procedures
+# Full first-time setup (everything below, in order):
+python utility/deploy.py --phase all
 
 # Individual phases:
-python deploy.py --phase tables
-python deploy.py --phase seed
+python utility/deploy.py --phase infra        # role, warehouse, compute pool, DB, ownership   (ACCOUNTADMIN)
+python utility/deploy.py --phase tables       # ddl_dml/V*.sql except seed                     (DWHBI_DEVELOPER)
+python utility/deploy.py --phase seed         # ddl_dml/V*seed*.sql                            (DWHBI_DEVELOPER)
+python utility/deploy.py --phase procedures   # orchestrators + 45 handlers (non-destructive)  (DWHBI_DEVELOPER)
+python utility/deploy.py --phase streamlit    # upload app/ + CREATE OR REPLACE STREAMLIT      (DWHBI_DEVELOPER)
+python utility/deploy.py --phase grants       # early_access_rollout.sql                       (ACCOUNTADMIN)
 ```
 
-Inside a **Snowflake Workspace**, open `deploy.py` and run it — it auto-detects the OAuth session token. No configuration needed.
+| Phase | Runs as | What it does |
+|-------|---------|--------------|
+| `infra` | `ACCOUNTADMIN` | Runs `infra/V0.0.0__platform_setup.sql`, grants `DWHBI_DEVELOPER` to the current user |
+| `tables` / `seed` / `procedures` | `DWHBI_DEVELOPER` | Framework DDL, reference data and procedures |
+| `streamlit` | `DWHBI_DEVELOPER` | Uploads the files listed in `app/snowflake.yml` to `@DQ_FRAMEWORK.APP.DQAPP_EA_SRC` and creates `DQ_FRAMEWORK.APP.DQAPP_EA` with `COMPUTE_POOL = DQM_COMPUTE_POOL_XS`, `QUERY_WAREHOUSE = DWHBI_DEVELOPER_WH` |
+| `grants` | `ACCOUNTADMIN` | Applies `early_access_rollout.sql` (consumer roles, resource monitor, app USAGE) |
+
+> After running `--phase streamlit` on its own, also run `--phase grants`: `CREATE OR REPLACE STREAMLIT`
+> drops the app's existing grants.
+
+All phases are idempotent and safe to re-run.
+
+Inside a **Snowflake Workspace**, open `utility/deploy.py` and run it — it auto-detects the OAuth session token and runs `all`. No configuration needed.
 
 From **CLI**, it resolves credentials in order:
 1. `--connection <name>` (from `~/.snowflake/connections.toml`)
@@ -227,7 +274,23 @@ SELECT * FROM DQ_FRAMEWORK.METADATA.DQ_RULE_AUDIT_LOG WHERE DATASET_RUN_ID = <ru
 
 ## Streamlit Admin UI
 
-Deployed as `DQ_FRAMEWORK.APP.DQAPP_EA` on SPCS (Container Runtime).
+Deployed as `DQ_FRAMEWORK.APP.DQAPP_EA` on the container runtime (`DQM_COMPUTE_POOL_XS`,
+query warehouse `DWHBI_DEVELOPER_WH`, owner `DWHBI_DEVELOPER`). Open it from **Projects → Streamlit**
+in Snowsight; consumers need the `DQ_APP_EARLY_ACCESS` role.
+
+### DQ cost dashboard link
+
+The Home page's **Open DQ cost dashboard** button opens the Snowsight dashboard built from
+`dashboard/dq-cost.dash`. The URL is hard-coded — update it after (re)publishing the dashboard or when
+deploying to a new account:
+
+- **File:** `app/pages/home.py`
+- **Constant:** `COST_DASHBOARD_URL = "https://app.snowflake.com/<org>/<account>/#/artifact/<dashboard-id>"`
+- **How to get the URL:** open the dashboard in Snowsight → copy the browser URL (or **Share → Copy link**).
+- **Apply:** redeploy the app — `python utility/deploy.py --phase streamlit`, then `--phase grants`.
+
+Viewers also need access to the dashboard itself (share it with `DQ_APP_EARLY_ACCESS`), otherwise the
+link opens to a permission error.
 
 | Page | Purpose |
 |------|---------|
@@ -253,4 +316,5 @@ Deployed as `DQ_FRAMEWORK.APP.DQAPP_EA` on SPCS (Container Runtime).
 - **Extensible** — Add a new check type by inserting one row in `DQ_EXPECTATION_MASTER` + one handler SP + one row in `DQ_EXPECTATION_HANDLER_MAPPING`
 - **Schemachange-compatible** — DDL uses `V` prefix (versioned), procedures use `R__` prefix (repeatable)
 - **Dual-mode deployer** — `deploy.py` works both in Snowflake Workspace (OAuth token) and locally (env vars / named connections)
+- **Single owner role** — `DWHBI_DEVELOPER` owns the database, warehouse, compute pool and app; `infra/V0.0.0__platform_setup.sql` creates them idempotently
 - **RBAC-ready** — `early_access_rollout.sql` provisions role hierarchy with read-only enforcement for consumers

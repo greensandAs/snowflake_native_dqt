@@ -12,10 +12,8 @@ COST_DASHBOARD_URL = "https://app.snowflake.com/ibptmkf/cs15635/#/artifact/37b38
 
 
 def page():
-    sticky_header("Home", "Overview of data quality health")
-
-    st.link_button("\U0001f4b0  Open DQ cost dashboard", COST_DASHBOARD_URL,
-                   help="Credits and USD/INR cost by project, dataset and date")
+    sticky_header("Home", "Overview of data quality health",
+                  link=("Cost dashboard", COST_DASHBOARD_URL))
 
     @st.cache_data(ttl=60)
     def dash_stats():

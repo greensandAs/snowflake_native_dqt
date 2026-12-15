@@ -48,6 +48,7 @@ RETURNS VARIANT
 LANGUAGE SQL
 EXECUTE AS OWNER
 AS
+$$
 DECLARE
     v_result VARIANT DEFAULT PARSE_JSON('[]');
     v_table VARCHAR;
@@ -101,6 +102,7 @@ BEGIN
     CLOSE c1;
     RETURN :v_result;
 END;
+$$;
 
 -- ============================================================================
 -- SCHEDULED TASK
@@ -108,7 +110,7 @@ END;
 -- ============================================================================
 
 CREATE TASK IF NOT EXISTS DQ_FRAMEWORK.METADATA.TASK_DATA_RETENTION_CLEANUP
-    WAREHOUSE = COMPUTE_WH
+    WAREHOUSE = DWHBI_DEVELOPER_WH
     SCHEDULE = 'USING CRON 0 2 * * * UTC'
     COMMENT = 'Daily cleanup of expired DQ audit/result data per DQ_RETENTION_CONFIG'
 AS

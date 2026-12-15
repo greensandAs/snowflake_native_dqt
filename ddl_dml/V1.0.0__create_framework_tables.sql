@@ -1,6 +1,6 @@
 -- DQ Framework: baseline DDL for all metadata tables (schemachange versioned, DDL only)
 -- Co-authored with CoCo
-CREATE DATABASE IF NOT EXISTS DQ_FRAMEWORK;
+-- Database DQ_FRAMEWORK is created (and owned by DWHBI_DEVELOPER) in infra/V0.0.0__platform_setup.sql
 
 USE DATABASE DQ_FRAMEWORK;
 

@@ -1,6 +1,8 @@
 # Shared UI helper functions for the DQ Framework Streamlit app
 # Co-authored with CoCo
 
+import html
+
 import streamlit as st
 import pandas as pd
 
@@ -36,8 +38,14 @@ def page_header(title: str, sub: str = "") -> None:
     )
 
 
-def sticky_header(breadcrumb: str, sub: str = "") -> None:
+def sticky_header(breadcrumb: str, sub: str = "", link: tuple[str, str] | None = None) -> None:
+    """link: optional (label, url) shown as a subtle external link at the right of the header."""
     sub_html = f'<div class="sh-sub">{sub}</div>' if sub else ""
+    link_html = ""
+    if link:
+        label, url = (html.escape(x, quote=True) for x in link)
+        link_html = (f'<a class="sh-link" href="{url}" target="_blank" rel="noopener noreferrer">'
+                     f'{label}<span class="sh-link-icon">&#8599;</span></a>')
     if "&rsaquo;" in breadcrumb:
         parent, _, leaf = breadcrumb.rpartition("&rsaquo;")
         crumb_html = f'{parent}&rsaquo; <span class="sh-page">{leaf.strip()}</span>'
@@ -47,7 +55,7 @@ def sticky_header(breadcrumb: str, sub: str = "") -> None:
         f'<div class="sticky-header">'
         f'  <div class="sh-top">'
         f'    <span class="sh-breadcrumb">{crumb_html}</span>'
-        f'    <span class="sh-brand">Tiger Analytics</span>'
+        f'    <span class="sh-right">{link_html}<span class="sh-brand">Tiger Analytics</span></span>'
         f'  </div>'
         f'  {sub_html}'
         f'</div>',
