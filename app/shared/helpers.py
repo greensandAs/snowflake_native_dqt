@@ -6,6 +6,8 @@ import html
 import streamlit as st
 import pandas as pd
 
+from shared.style import palette
+
 
 def sev_badge(s: str) -> str:
     icons = {"CRITICAL": "\U0001f534", "HIGH": "\U0001f7e0", "MEDIUM": "\U0001f7e1", "LOW": "\U0001f7e2"}
@@ -80,7 +82,7 @@ def render_stepper(project_name: str, dataset_name: str, rule_count) -> None:
         </div>''', unsafe_allow_html=True)
 
 
-def pct_bar(pct: float, color: str = "#F15A22", show_label: bool = False) -> str:
+def pct_bar(pct: float, color: str = "var(--ta-orange)", show_label: bool = False) -> str:
     label = (f'<span style="font-size:.7rem;color:{color};font-weight:700;'
              f'margin-top:2px">{pct:.0f}%</span>') if show_label else ""
     return (f'<div class="progress-wrap">'
@@ -139,26 +141,36 @@ def paginate(df: pd.DataFrame, key: str, page_size: int = 12) -> pd.DataFrame:
     return df.iloc[start:end]
 
 
-_SEV_FG = {"CRITICAL": "#F85149", "HIGH": "#FFA657", "MEDIUM": "#D29922", "LOW": "#3FB950"}
+# Severity / status colours. CSS variables for HTML snippets (follow the active theme via
+# shared/style.py); hex from palette() where CSS variables can't be used (pandas Styler, Altair).
+SEV_CSS = {"CRITICAL": "var(--c-red)", "HIGH": "var(--ta-orange)", "MEDIUM": "var(--c-amber)", "LOW": "var(--c-green)"}
+
+
+def sev_hex() -> dict:
+    p = palette()
+    return {"CRITICAL": p["c-red"], "HIGH": p["ta-orange"], "MEDIUM": p["c-amber"], "LOW": p["c-green"]}
 
 
 def style_table(df: pd.DataFrame):
+    p = palette()
+    sev = sev_hex()
+
     def _status(s):
         out = []
         for v in s:
             t = str(v).upper()
             if "PASS" in t or "SUCCESS" in t or "COMPLETE" in t:
-                out.append("color:#3FB950;font-weight:700")
+                out.append(f"color:{p['c-green']};font-weight:700")
             elif "FAIL" in t or "ERROR" in t:
-                out.append("color:#F85149;font-weight:700")
+                out.append(f"color:{p['c-red']};font-weight:700")
             elif "PARTIAL" in t:
-                out.append("color:#D29922;font-weight:700")
+                out.append(f"color:{p['c-amber']};font-weight:700")
             else:
                 out.append("")
         return out
 
     def _sev(s):
-        return [f"color:{_SEV_FG.get(str(v).upper(), '#8B949E')};font-weight:700" for v in s]
+        return [f"color:{sev.get(str(v).upper(), p['c-text-sub'])};font-weight:700" for v in s]
 
     sty = df.style
     for col in ("STATUS", "RESULT"):

@@ -15,9 +15,10 @@ st.set_page_config(
 )
 
 # ── Inject fonts + CSS ──
-from shared.style import inject_fonts, inject_css
+from shared.style import inject_fonts, inject_css, theme_type, watch_theme
 inject_fonts()
 inject_css()
+watch_theme()
 
 # ── Import pages ──
 from pages.home import page as home_page
@@ -54,9 +55,11 @@ NAV_GROUPS = [
 
 # ── Sidebar ──
 with st.sidebar:
-    # Brand logo (assets/tiger_analytics_logo.svg, copied from assest/logos/) above the app badge.
-    # Rendered via <img> so the SVG's own <style> block can't leak into the page; falls back to text.
-    _logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "tiger_analytics_logo.svg")
+    # Brand logo above the app badge: white-text SVG on dark, dark-text SVG on light
+    # (copies of assest/logos/). Rendered via <img> so the SVG's own <style> block can't
+    # leak into the page; falls back to text.
+    _logo_file = "tiger_analytics_logo_dark.svg" if theme_type() == "light" else "tiger_analytics_logo.svg"
+    _logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", _logo_file)
     _logo_html = '<div class="logo-sub">Tiger Analytics</div>'
     if os.path.exists(_logo_path):
         import base64
@@ -101,10 +104,10 @@ with st.sidebar:
             f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
         ).to_pandas()["C"][0])
         st.markdown(f"""
-        <div style="padding:.75rem 1rem;border-top:1px solid rgba(255,255,255,.07);margin-top:1rem">
-          <div class="stat-row"><span class="stat-dot" style="background:#F15A22"></span> {p} Projects</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#00E5A0"></span> {d} Datasets</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#7C6DF0"></span> {ra} Active Rules</div>
+        <div style="padding:.75rem 1rem;border-top:1px solid var(--c-divider);margin-top:1rem">
+          <div class="stat-row"><span class="stat-dot" style="background:var(--ta-orange)"></span> {p} Projects</div>
+          <div class="stat-row"><span class="stat-dot" style="background:var(--c-green)"></span> {d} Datasets</div>
+          <div class="stat-row"><span class="stat-dot" style="background:var(--c-purple)"></span> {ra} Active Rules</div>
         </div>""", unsafe_allow_html=True)
     except Exception:
         pass
@@ -143,7 +146,7 @@ st.markdown(
     '<div style="margin-top:3rem;padding-top:1rem;border-top:1px solid var(--c-border);'
     'text-align:center;font-size:0.75rem;color:var(--c-text-muted);letter-spacing:.03em;">'
     'Snowflake Native App &middot; Powered by '
-    '<span style="color:#F15A22;font-weight:700">Tiger Analytics</span>'
+    '<span style="color:var(--ta-orange);font-weight:700">Tiger Analytics</span>'
     '</div>',
     unsafe_allow_html=True,
 )

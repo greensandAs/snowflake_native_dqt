@@ -1,4 +1,1224 @@
 
+ôH
+app/pages/home.py◊G# Dashboard/Home page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import pandas as pd
+from shared.db import session, FQN
+from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header, SEV_CSS
+from shared.charts import chart_donut
+
+# Shared Snowflake dashboard: dashboard/dq-cost.dash
+COST_DASHBOARD_URL = "https://app.snowflake.com/hdfeymr/tigeranalytics_partner/#/artifact/8b008a6e-549d-46b6-9d8c-14d38db53202"
+
+
+def page():
+    sticky_header("Home", "Overview of data quality health",
+                  link=("Cost dashboard", COST_DASHBOARD_URL))
+
+    @st.cache_data(ttl=60)
+    def dash_stats():
+        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
+        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
+        rt = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG").to_pandas()["C"][0])
+        ra = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
+        ).to_pandas()["C"][0])
+        return p, d, rt, ra
+
+    @st.cache_data(ttl=60)
+    def dash_sev_dist():
+        return session.sql(
+            f"SELECT SEVERITY, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
+            f"WHERE IS_ACTIVE=TRUE GROUP BY SEVERITY ORDER BY CNT DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_dim_dist():
+        return session.sql(
+            f"SELECT DIMENSION, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
+            f"GROUP BY DIMENSION ORDER BY CNT DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_recent_runs():
+        return session.sql(f"""
+            SELECT d.DATASET_NAME, l.RUN_STATUS,
+                   l.SUCCESSFULL_EXPECTATIONS, l.UNSUCCESSFULL_EXPECTATIONS,
+                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP
+            FROM {FQN}.DQ_DATASET_RUN_LOG l
+            LEFT JOIN {FQN}.DQ_DATASET d ON l.DATASET_ID = d.DATASET_ID
+            ORDER BY l.CREATED_TIMESTAMP DESC LIMIT 8
+        """).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_recon_health():
+        try:
+            return session.sql(f"""
+                SELECT d.DATASET_NAME,
+                       SUM(CASE WHEN rr.RESULT='PASS' THEN 1 ELSE 0 END) AS PASSED,
+                       COUNT(*) AS TOTAL, MAX(rr.AUDIT_TIMESTAMP) AS LAST_RUN
+                FROM {FQN}.DQ_RECON_RESULTS rr
+                LEFT JOIN {FQN}.DQ_DATASET d ON rr.DATASET_ID = d.DATASET_ID
+                WHERE rr.DATASET_RUN_ID IN (
+                    SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS GROUP BY DATASET_ID
+                )
+                GROUP BY d.DATASET_NAME
+            """).to_pandas()
+        except Exception:
+            return pd.DataFrame()
+
+    @st.cache_data(ttl=60)
+    def dash_audit():
+        return session.sql(f"""
+            SELECT CREATED_BY AS "User", CREATED_TIMESTAMP AS "Timestamp",
+                   'Project Created' AS "Action", PROJECT_NAME AS "Detail"
+            FROM {FQN}.DQ_PROJECTS
+            UNION ALL
+            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Dataset Created', DATASET_NAME
+            FROM {FQN}.DQ_DATASET
+            UNION ALL
+            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Rule Created', EXPECTATION_NAME
+            FROM {FQN}.DQ_RULE_CONFIG
+            ORDER BY "Timestamp" DESC LIMIT 20
+        """).to_pandas()
+
+    p, d, rt, ra = dash_stats()
+    active_pct = round(100 * ra / rt) if rt else 0
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1: st.metric("Projects", p)
+    with k2: st.metric("Datasets", d)
+    with k3: st.metric("Total Rules", rt)
+    with k4: st.metric("Active Rules", ra, delta=f"{active_pct}% activated")
+
+    recon_health = dash_recon_health()
+    if not recon_health.empty:
+        failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]
+        if not failed_recon.empty:
+            names = ", ".join(failed_recon["DATASET_NAME"].dropna().tolist())
+            st.error(f"\u26a0\ufe0f  **Reconciliation failures detected** in: {names}")
+        else:
+            st.success(f"\u2705  All reconciliation checks passing across {len(recon_health)} dataset(s).")
+
+    div()
+    col_l, col_r = st.columns([5, 7])
+
+    with col_l:
+        st.markdown("## Severity Distribution")
+        sev_df = dash_sev_dist()
+        sev_colors = SEV_CSS
+        if not sev_df.empty:
+            for _, row in sev_df.iterrows():
+                s = str(row["SEVERITY"]).upper()
+                cnt = int(row["CNT"])
+                pct = round(100 * cnt / rt) if rt else 0
+                c = sev_colors.get(s, "var(--ta-orange)")
+                st.markdown(f"""
+                <div style="margin-bottom:.75rem">
+                  <div style="display:flex;justify-content:space-between;
+                              font-size:.8125rem;font-weight:600;margin-bottom:4px">
+                    <span>{sev_badge(s)}</span>
+                    <span style="color:var(--c-text-sub)">{cnt} rules</span>
+                  </div>
+                  {pct_bar(pct, c)}
+                </div>""", unsafe_allow_html=True)
+        else:
+            empty_state("\U0001f4ca", "No rules yet")
+
+        st.markdown("## By Dimension")
+        dim_df = dash_dim_dist()
+        if not dim_df.empty:
+            dim_pal = {"COMPLETENESS": "#3FB950", "UNIQUENESS": "#58A6FF", "VALIDITY": "#FFA657",
+                       "CONSISTENCY": "#BC8CFF", "ACCURACY": "#FF7B72", "TIMELINESS": "#79C0FF",
+                       "SCHEMA": "#D29922", "RECONCILIATION": "#F15A22", "VOLUME": "#39D353",
+                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72"}
+            st.altair_chart(chart_donut(dim_df, "DIMENSION", "CNT", dim_pal, height=240),
+                            use_container_width=True)
+        else:
+            st.caption("No rules configured yet.")
+
+        if not recon_health.empty:
+            st.markdown("## Reconciliation Health")
+            for _, r in recon_health.iterrows():
+                ok = int(r["PASSED"]) == int(r["TOTAL"])
+                pct = round(100 * int(r["PASSED"]) / int(r["TOTAL"])) if r["TOTAL"] else 0
+                c = "var(--c-green)" if ok else "var(--c-red)"
+                ts = (pd.to_datetime(r["LAST_RUN"]).strftime("%b %d %H:%M")
+                       if pd.notna(r.get("LAST_RUN")) else "")
+                st.markdown(f"""
+                <div class="info-item">
+                  <span class="info-label">{r['DATASET_NAME']}</span>
+                  <span style="display:flex;align-items:center;gap:.75rem">
+                    <span style="font-size:.75rem;color:var(--c-text-muted)">{ts}</span>
+                    <span style="font-weight:800;color:{c}">{pct}%</span>
+                  </span>
+                </div>""", unsafe_allow_html=True)
+
+    with col_r:
+        st.markdown("## Recent Executions")
+        try:
+            runs_df = dash_recent_runs()
+            if not runs_df.empty:
+                for _, r in runs_df.iterrows():
+                    sp = float(r.get("SUCCESS_PERCENT", 0) or 0)
+                    passed = int(r.get("SUCCESSFULL_EXPECTATIONS", 0) or 0)
+                    failed = int(r.get("UNSUCCESSFULL_EXPECTATIONS", 0) or 0)
+                    color = "var(--c-green)" if sp >= 100 else "var(--c-amber)" if sp >= 80 else "var(--c-red)"
+                    ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
+                          if pd.notna(r["CREATED_TIMESTAMP"]) else "")
+                    st.markdown(f"""
+                    <div style="background:var(--c-surface2);border:1px solid var(--c-border);
+                                border-radius:var(--r-md);padding:.875rem 1rem;margin-bottom:.5rem">
+                      <div style="display:flex;justify-content:space-between;align-items:center">
+                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}</span>
+                        <span style="font-size:.75rem;color:var(--c-text-sub)">{ts}</span>
+                      </div>
+                      <div style="display:flex;gap:.75rem;margin-top:.375rem;
+                                  font-size:.8rem;color:var(--c-text-sub)">
+                        <span>\u2713 {passed}</span><span>\u2717 {failed}</span>
+                        <span style="color:{color};font-weight:700">{sp:.1f}%</span>
+                      </div>
+                      {pct_bar(sp, color)}
+                    </div>""", unsafe_allow_html=True)
+            else:
+                empty_state("\u23f1\ufe0f", "No executions yet", "Run DQ rules to see results here")
+        except Exception:
+            st.info("Run history not available yet.")
+
+    div()
+    st.markdown("## Recent Activity")
+    try:
+        audit_df = dash_audit()
+        if not audit_df.empty:
+            st.dataframe(audit_df, use_container_width=True, hide_index=True,
+                column_config={"Timestamp": st.column_config.DatetimeColumn(
+                    format="MMM DD, YYYY HH:mm")})
+        else:
+            empty_state("\U0001f4cb", "No activity yet")
+    except Exception:
+        st.info("Audit log not available.")
+*
+”ïõŸ cb31da0f0231d28f89bdfc80be2956b3
+äw
+app/pages/jobs.py»v# Execution/Jobs page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import json as json_lib
+import pandas as pd
+from shared.db import session, FQN
+from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header, SEV_CSS
+
+
+def page():
+    sticky_header("Execution &rsaquo; Jobs", "Run DQ checks")
+    flush_toast()
+
+    @st.cache_data(ttl=60)
+    def load_exec_datasets():
+        return session.sql(
+            f"SELECT DATASET_ID,DATASET_NAME,DATABASE_NAME,SCHEMA_NAME,TABLE_NAME "
+            f"FROM {FQN}.DQ_DATASET ORDER BY DATASET_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=30)
+    def rule_counts(dsid):
+        total = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=?",
+            params=[dsid]).to_pandas()["C"][0])
+        active = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=? AND IS_ACTIVE=TRUE",
+            params=[dsid]).to_pandas()["C"][0])
+        sev_df = session.sql(
+            f"SELECT SEVERITY,COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG "
+            f"WHERE DATASET_ID=? AND IS_ACTIVE=TRUE GROUP BY SEVERITY",
+            params=[dsid]).to_pandas()
+        return total, active, sev_df
+
+    @st.cache_data(ttl=30)
+    def run_history(dsid):
+        return session.sql(
+            f"SELECT DATASET_RUN_ID,RUN_STATUS,EVALUATED_EXPECTATIONS,"
+            f"SUCCESSFULL_EXPECTATIONS,UNSUCCESSFULL_EXPECTATIONS,"
+            f"SUCCESS_PERCENT,RUN_TIME,CREATED_TIMESTAMP "
+            f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID=? "
+            f"ORDER BY CREATED_TIMESTAMP DESC LIMIT 10",
+            params=[int(dsid)],
+        ).to_pandas()
+
+    exec_ds = load_exec_datasets()
+
+    tab_proj, tab_ds = st.tabs(["\U0001f4e6  Project", "\U0001f4cb  Dataset"])
+
+    with tab_proj:
+        st.markdown("## Run all datasets in a project")
+        st.caption("Runs every dataset in the selected project; rules parallelize per dataset. "
+                   "All dataset runs share one BATCH_ID.")
+        _pj = session.sql(f"SELECT PROJECT_ID, PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME").to_pandas()
+        if _pj.empty:
+            empty_state("\U0001f4c1", "No projects", "Create a project first.")
+        else:
+            _popts = dict(zip(_pj["PROJECT_NAME"], _pj["PROJECT_ID"]))
+            _psel = st.selectbox("Project", list(_popts.keys()), key="jobs_proj_sel")
+            if _psel and st.button("\U0001f680  Run All Datasets", type="primary", key="jobs_proj_btn"):
+                _pid = int(_popts[_psel])
+                with st.status(f"Running all datasets in {_psel}\u2026", expanded=True) as _ps:
+                    try:
+                        _raw = session.call(f"{FQN}.EXECUTE_DQ_RULES_PROJECT", _pid)
+                        _su = json_lib.loads(_raw) if isinstance(_raw, str) else _raw
+                        st.write(f"\U0001f4e6  Batch ID: **{_su.get('batch_id')}**")
+                        st.write(f"\U0001f4ca  {_su.get('datasets_run',0)} run \u00b7 "
+                                 f"{_su.get('datasets_skipped',0)} skipped \u00b7 of {_su.get('datasets_total',0)} total")
+                        st.write(f"\u2705  {_su.get('passed',0)} passed \u00b7 \u26a0\ufe0f  {_su.get('failed',0)} failed \u00b7 \U0001f534  {_su.get('errored',0)} errored")
+                        _state = "error" if _su.get("status") == "ERROR" else "complete"
+                        _ps.update(label=f"Project run complete \u2014 {_su.get('status')}", state=_state, expanded=True)
+                        _det = _su.get("details", [])
+                        if _det:
+                            st.dataframe(pd.DataFrame(_det), use_container_width=True, hide_index=True)
+                        rule_counts.clear(); run_history.clear()
+                    except Exception as e:
+                        _ps.update(label="Project run failed", state="error", expanded=True)
+                        st.error(f"\u274c  Couldn't run the project: {e}")
+
+            div()
+            st.markdown("### Project Run History")
+            _hist = session.sql(
+                f"SELECT PROJECT_RUN_ID, BATCH_ID, DATASETS_RUN, DATASETS_SKIPPED, "
+                f"PASSED, FAILED, ERRORED, RUN_STATUS, SUCCESS_PERCENT, RUN_TIME, CREATED_TIMESTAMP "
+                f"FROM {FQN}.DQ_PROJECT_RUN_LOG WHERE PROJECT_ID = {int(_popts[_psel])} "
+                f"ORDER BY PROJECT_RUN_ID DESC LIMIT 10"
+            ).to_pandas()
+            if _hist.empty:
+                empty_state("\U0001f4dc", "No project runs yet", "Run the project to see history here.")
+            else:
+                _icons = {"SUCCESS": "\u2705", "FAILURE": "\u26a0\ufe0f", "ERROR": "\U0001f534", "NO_DATASETS": "\u2205"}
+                _default_icon = "\u2753"
+                _hist["STATUS"] = _hist["RUN_STATUS"].apply(lambda s: f"{_icons.get(str(s).upper(), _default_icon)}  {s}")
+                _hist["PASS %"] = _hist["SUCCESS_PERCENT"].apply(lambda x: f"{float(x):.1f}%" if pd.notna(x) else "\u2014")
+                _hist["RUN TIME"] = _hist["RUN_TIME"].apply(lambda x: f"{float(x):.1f}s" if pd.notna(x) else "\u2014")
+                st.dataframe(
+                    _hist[["PROJECT_RUN_ID", "BATCH_ID", "STATUS", "DATASETS_RUN", "DATASETS_SKIPPED",
+                           "PASSED", "FAILED", "ERRORED", "PASS %", "RUN TIME", "CREATED_TIMESTAMP"]],
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "PROJECT_RUN_ID":   st.column_config.NumberColumn("Run", width=55),
+                        "BATCH_ID":         st.column_config.NumberColumn("Batch", width=70),
+                        "STATUS":           st.column_config.TextColumn("Status", width=110),
+                        "DATASETS_RUN":     st.column_config.NumberColumn("Datasets", width=75),
+                        "DATASETS_SKIPPED": st.column_config.NumberColumn("Skipped", width=70),
+                        "PASSED":           st.column_config.NumberColumn("Pass", width=55),
+                        "FAILED":           st.column_config.NumberColumn("Fail", width=55),
+                        "ERRORED":          st.column_config.NumberColumn("Err", width=55),
+                        "PASS %":           st.column_config.TextColumn("Pass %", width=70),
+                        "RUN TIME":         st.column_config.TextColumn("Run Time", width=80),
+                        "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
+                            "Timestamp", format="MMM DD, YYYY HH:mm"),
+                    },
+                )
+
+    with tab_ds:
+        if exec_ds.empty:
+            empty_state("\U0001f4e6", "No datasets found", "Create a dataset first.")
+            return
+
+        exec_opts = dict(zip(exec_ds["DATASET_NAME"], exec_ds["DATASET_ID"]))
+        sel_ds = st.selectbox("Select Dataset", list(exec_opts.keys()))
+        sel_id = int(exec_opts[sel_ds])
+        total_r, active_r, sev_dist = rule_counts(sel_id)
+
+        st.markdown("## Pre-flight Check")
+        for ok, msg_ok, msg_fail in [
+            (active_r > 0, f"{active_r} active rules ready", "No active rules \u2014 configure rules first"),
+            (total_r > 0, f"{total_r} total rules configured", "Add at least one rule"),
+        ]:
+            cls = "preflight-ok" if ok else "preflight-fail"
+            icon = "\u2705" if ok else "\u274c"
+            st.markdown(
+                f'<div class="preflight-item {cls}">{icon}  {msg_ok if ok else msg_fail}</div>',
+                unsafe_allow_html=True)
+
+        if not sev_dist.empty:
+            sev_colors = SEV_CSS
+            parts = "  ".join(
+                f'<span style="color:{sev_colors.get(str(r["SEVERITY"]).upper(),"var(--c-text-sub)")};'
+                f'font-weight:700">{r["SEVERITY"]}: {int(r["C"])}</span>'
+                for _, r in sev_dist.iterrows()
+            )
+            st.markdown(f'<div class="preflight-item preflight-ok">\U0001f3f7\ufe0f  {parts}</div>',
+                        unsafe_allow_html=True)
+
+        div()
+        col_ctrl, col_hist = st.columns([4, 6])
+
+        with col_ctrl:
+            st.markdown("## Execution Settings")
+            parallel = st.slider("Parallel Jobs", 1, 10, 2, key="exec_parallel")
+            scope_choice = st.radio(
+                "Run Scope", ["All active rules", "Selected rules", "Retry last failed"],
+                horizontal=True, key="exec_scope")
+            rule_ids_param = None
+            if scope_choice == "Selected rules":
+                _ar = session.sql(
+                    f"SELECT RULE_CONFIG_ID, EXPECTATION_NAME, COALESCE(COLUMN_NAME,'') AS COLUMN_NAME "
+                    f"FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID = {sel_id} AND IS_ACTIVE = TRUE "
+                    f"ORDER BY RULE_CONFIG_ID"
+                ).to_pandas()
+                _opts = {f"#{int(r.RULE_CONFIG_ID)} \u00b7 {r.EXPECTATION_NAME}"
+                         + (f" ({r.COLUMN_NAME})" if r.COLUMN_NAME else ""): int(r.RULE_CONFIG_ID)
+                         for r in _ar.itertuples()}
+                _picked = st.multiselect("Rules to run", list(_opts.keys()), key="exec_rule_pick")
+                rule_ids_param = ",".join(str(_opts[p]) for p in _picked) if _picked else None
+                if not _picked:
+                    st.warning("Pick at least one rule, or switch scope to 'All active rules'.")
+            elif scope_choice == "Retry last failed":
+                _ff = session.sql(
+                    f"SELECT DISTINCT RULE_CONFIG_ID FROM {FQN}.DQ_RULE_RESULTS "
+                    f"WHERE DATASET_ID = {sel_id} AND IS_SUCCESS = FALSE "
+                    f"AND DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RULE_RESULTS WHERE DATASET_ID = {sel_id})"
+                ).to_pandas()
+                _failed_ids = [int(x) for x in _ff["RULE_CONFIG_ID"].tolist()]
+                if _failed_ids:
+                    rule_ids_param = ",".join(str(i) for i in _failed_ids)
+                    st.info(f"Will re-run {len(_failed_ids)} failed rule(s): {rule_ids_param}")
+                else:
+                    st.success("No failed rules in the last run \u2014 nothing to retry.")
+
+            if active_r == 0:
+                st.button("\U0001f680  Execute", disabled=True, use_container_width=True)
+                st.warning("\u26a0\ufe0f  Configure active rules before executing.")
+            else:
+                if st.button("\U0001f680  Run DQ Rules", use_container_width=True,
+                             type="primary", key="exec_run_btn"):
+                    with st.status(f"Running {active_r} rules for {sel_ds}\u2026",
+                                   expanded=True) as status:
+                        try:
+                            st.write("\U0001f4e5  Fetching active rules\u2026")
+                            st.write(f"\U0001f9f5  Distributing across {parallel} parallel job(s)\u2026")
+                            if rule_ids_param:
+                                st.write(f"\U0001f3af  Scope: selective ({rule_ids_param})")
+                                result = int(session.call(
+                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel, rule_ids_param))
+                            else:
+                                result = int(session.call(
+                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel))
+                            run_history.clear(); rule_counts.clear()
+                            if result == 200:
+                                st.write("\u2705  All rules passed.")
+                                status.update(label="Complete \u2014 all rules passed",
+                                              state="complete", expanded=False)
+                                st.session_state["_toast_msg"] = "DQ run complete \u2014 all rules passed"
+                            elif result == 300:
+                                st.write("\u26a0\ufe0f  Some rules failed \u2014 open **Rule Results** for details.")
+                                status.update(label="Complete \u2014 some failures",
+                                              state="complete", expanded=False)
+                                st.session_state["_toast_msg"] = "DQ run complete \u2014 some rules failed"
+                            else:
+                                st.write(f"\U0001f534  One or more rules **errored** (code {result}).")
+                                status.update(label=f"Execution error (code {result})",
+                                              state="error", expanded=True)
+                            if result in (200, 300):
+                                st.rerun()
+                        except Exception as e:
+                            status.update(label="Execution failed", state="error", expanded=True)
+                            st.error(f"\u274c  Couldn't run the DQ procedure: {e}")
+
+        with col_hist:
+            st.markdown("## Run History")
+            hist_df = run_history(sel_id)
+            if hist_df.empty:
+                empty_state("\u23f1\ufe0f", "No runs yet", "Execute to see history here.")
+            else:
+                status_icons = {"SUCCESS": "\u2705", "FAILURE": "\u274c", "ERROR": "\U0001f534", "PARTIAL_SUCCESS": "\u26a0\ufe0f"}
+                _fallback_icon = "\u2753"
+                hist_df["STATUS"] = hist_df["RUN_STATUS"].apply(
+                    lambda s: f"{status_icons.get(str(s).upper(), _fallback_icon)}  {s}")
+                hist_df["PASS %"] = hist_df["SUCCESS_PERCENT"].apply(
+                    lambda x: f"{float(x):.1f}%" if pd.notna(x) else "\u2014")
+                hist_df["RUN TIME"] = hist_df["RUN_TIME"].apply(
+                    lambda x: f"{float(x):.1f}s" if pd.notna(x) else "\u2014")
+                st.dataframe(
+                    style_table(hist_df[["DATASET_RUN_ID", "STATUS", "EVALUATED_EXPECTATIONS",
+                              "SUCCESSFULL_EXPECTATIONS", "UNSUCCESSFULL_EXPECTATIONS",
+                              "PASS %", "RUN TIME", "CREATED_TIMESTAMP"]]),
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "DATASET_RUN_ID":              st.column_config.NumberColumn("Run ID", width=70),
+                        "STATUS":                      st.column_config.TextColumn("Status", width=120),
+                        "EVALUATED_EXPECTATIONS":      st.column_config.NumberColumn("Total", width=60),
+                        "SUCCESSFULL_EXPECTATIONS":    st.column_config.NumberColumn("Passed", width=65),
+                        "UNSUCCESSFULL_EXPECTATIONS":  st.column_config.NumberColumn("Failed", width=65),
+                        "PASS %":                      st.column_config.TextColumn("Pass %", width=70),
+                        "RUN TIME":                    st.column_config.TextColumn("Run Time", width=80),
+                        "CREATED_TIMESTAMP":           st.column_config.DatetimeColumn(
+                            "Timestamp", format="MMM DD, YYYY HH:mm"),
+                    },
+                )
+*
+”ïõŸ 3d4ff6ef970c4d9e24dccf5426be46a6
+ó
+app/shared/charts.py“# Altair chart helpers for DQ Framework dashboard (colours follow the active light/dark theme)
+# Co-authored with CoCo
+
+import altair as alt
+import pandas as pd
+
+from shared.style import palette
+
+
+def _alt_base(chart):
+    p = palette()
+    return (chart.properties(background="transparent")
+                 .configure_view(strokeWidth=0)
+                 .configure_axis(labelColor=p["c-text-sub"], titleColor=p["c-text-sub"],
+                                 gridColor=p["c-border-sub"], domainColor=p["c-border"])
+                 .configure_legend(labelColor=p["c-text-sub"], titleColor=p["c-text-sub"]))
+
+
+def chart_passfail(df: pd.DataFrame, cat_col: str, height: int = 260):
+    melted = df.melt(id_vars=[cat_col], value_vars=["Passed", "Failed"],
+                     var_name="Result", value_name="Count")
+    chart = (
+        alt.Chart(melted)
+        .mark_bar(cornerRadiusEnd=3, height=14)
+        .encode(
+            x=alt.X("Count:Q", title=None, stack=None),
+            y=alt.Y(f"{cat_col}:N", sort="-x", title=None,
+                    axis=alt.Axis(labelColor=palette()["c-text"], labelFontSize=12, labelLimit=180)),
+            yOffset="Result:N",
+            color=alt.Color("Result:N",
+                            scale=alt.Scale(domain=["Passed", "Failed"],
+                                            range=[palette()["c-green"], palette()["c-red"]]),
+                            legend=alt.Legend(orient="top", title=None)),
+            tooltip=[alt.Tooltip(f"{cat_col}:N"), "Result:N", "Count:Q"],
+        )
+        .properties(height=height)
+    )
+    return _alt_base(chart)
+
+
+def chart_donut(df: pd.DataFrame, cat_col: str, val_col: str,
+                palette: dict | None = None, height: int = 260):
+    enc_color = alt.Color(f"{cat_col}:N", legend=alt.Legend(orient="right", title=None))
+    if palette:
+        cats = list(df[cat_col].astype(str))
+        _cycle = ["#F15A22", "#58A6FF", "#3FB950", "#BC8CFF", "#FFA657",
+                  "#FF7B72", "#79C0FF", "#D29922", "#39D353", "#FF4D6A"]
+        rng, used = [], set(palette.values())
+        ci = 0
+        for c in cats:
+            col = palette.get(c)
+            if not col:
+                while ci < len(_cycle) and _cycle[ci] in used:
+                    ci += 1
+                col = _cycle[ci] if ci < len(_cycle) else palette()["c-text-sub"]
+                used.add(col)
+                ci += 1
+            rng.append(col)
+        enc_color = alt.Color(
+            f"{cat_col}:N",
+            scale=alt.Scale(domain=cats, range=rng),
+            legend=alt.Legend(orient="right", title=None))
+    chart = (
+        alt.Chart(df)
+        .mark_arc(innerRadius=58, outerRadius=98, cornerRadius=2)
+        .encode(
+            theta=alt.Theta(f"{val_col}:Q", stack=True),
+            color=enc_color,
+            tooltip=[alt.Tooltip(f"{cat_col}:N"), alt.Tooltip(f"{val_col}:Q")],
+        )
+        .properties(height=height)
+    )
+    return _alt_base(chart)
+
+
+def chart_grouped(df: pd.DataFrame, cat_col: str, series_cols: list,
+                  colors: list, x_title: str = "", height: int = 280):
+    melted = df.melt(id_vars=[cat_col], value_vars=series_cols,
+                     var_name="Series", value_name="Value")
+    chart = (
+        alt.Chart(melted)
+        .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+        .encode(
+            x=alt.X(f"{cat_col}:N", title=x_title,
+                    axis=alt.Axis(labelColor=palette()["c-text"], labelAngle=0, labelFontSize=12)),
+            xOffset="Series:N",
+            y=alt.Y("Value:Q", title=None),
+            color=alt.Color("Series:N",
+                            scale=alt.Scale(domain=series_cols, range=colors),
+                            legend=alt.Legend(orient="top", title=None)),
+            tooltip=[alt.Tooltip(f"{cat_col}:N"), "Series:N", "Value:Q"],
+        )
+        .properties(height=height)
+    )
+    return _alt_base(chart)
+*
+”ïõŸ 1e6a9bea7f07c6f45eee4e924a214e82
+¥7
+app/shared/helpers.pyÓ6# Shared UI helper functions for the DQ Framework Streamlit app
+# Co-authored with CoCo
+
+import html
+
+import streamlit as st
+import pandas as pd
+
+from shared.style import palette
+
+
+def sev_badge(s: str) -> str:
+    icons = {"CRITICAL": "\U0001f534", "HIGH": "\U0001f7e0", "MEDIUM": "\U0001f7e1", "LOW": "\U0001f7e2"}
+    cls = {"CRITICAL": "sev-critical", "HIGH": "sev-high",
+           "MEDIUM": "sev-medium", "LOW": "sev-low"}
+    s = (s or "").upper()
+    icon = icons.get(s, "\u26aa")
+    badge_cls = cls.get(s, "sev-low")
+    return f'<span class="sev-badge {badge_cls}">{icon} {s}</span>'
+
+
+def empty_state(icon: str, title: str, desc: str = "", action: str = "") -> None:
+    action_html = (f'<div style="margin-top:.75rem;font-size:.8rem;color:var(--ta-orange);'
+                   f'font-weight:600">{action}</div>') if action else ""
+    st.markdown(
+        f'<div class="empty-state"><div class="empty-state-icon">{icon}</div>'
+        f'<div class="empty-state-title">{title}</div>'
+        f'<div class="empty-state-desc">{desc}</div>{action_html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def page_header(title: str, sub: str = "") -> None:
+    sub_html = f'<div class="page-sub">{sub}</div>' if sub else ""
+    st.markdown(
+        f'<div class="page-header"><div>'
+        f'<div class="page-title"><h1>{title}</h1></div>{sub_html}'
+        f'</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def sticky_header(breadcrumb: str, sub: str = "", link: tuple[str, str] | None = None) -> None:
+    """link: optional (label, url) shown as a subtle external link at the right of the header."""
+    sub_html = f'<div class="sh-sub">{sub}</div>' if sub else ""
+    link_html = ""
+    if link:
+        label, url = (html.escape(x, quote=True) for x in link)
+        link_html = (f'<a class="sh-link" href="{url}" target="_blank" rel="noopener noreferrer">'
+                     f'{label}<span class="sh-link-icon">&#8599;</span></a>')
+    if "&rsaquo;" in breadcrumb:
+        parent, _, leaf = breadcrumb.rpartition("&rsaquo;")
+        crumb_html = f'{parent}&rsaquo; <span class="sh-page">{leaf.strip()}</span>'
+    else:
+        crumb_html = f'<span class="sh-page">{breadcrumb}</span>'
+    st.markdown(
+        f'<div class="sticky-header">'
+        f'  <div class="sh-top">'
+        f'    <span class="sh-breadcrumb">{crumb_html}</span>'
+        f'    <span class="sh-right">{link_html}<span class="sh-brand">Tiger Analytics</span></span>'
+        f'  </div>'
+        f'  {sub_html}'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_stepper(project_name: str, dataset_name: str, rule_count) -> None:
+    st.markdown(
+        f'''<div class="stepper">
+          <div class="step done"><div class="step-num">\u2713</div>
+            <div class="step-info"><div class="step-name">Project</div>
+              <div class="step-sub">{project_name}</div></div></div>
+          <div class="step-connector"></div>
+          <div class="step done"><div class="step-num">\u2713</div>
+            <div class="step-info"><div class="step-name">Dataset</div>
+              <div class="step-sub">{dataset_name}</div></div></div>
+          <div class="step-connector"></div>
+          <div class="step active"><div class="step-num">3</div>
+            <div class="step-info"><div class="step-name">Rule Config</div>
+              <div class="step-sub">{rule_count} rules</div></div></div>
+        </div>''', unsafe_allow_html=True)
+
+
+def pct_bar(pct: float, color: str = "var(--ta-orange)", show_label: bool = False) -> str:
+    label = (f'<span style="font-size:.7rem;color:{color};font-weight:700;'
+             f'margin-top:2px">{pct:.0f}%</span>') if show_label else ""
+    return (f'<div class="progress-wrap">'
+            f'<div class="progress-fill" '
+            f'style="width:{min(pct, 100):.1f}%;background:{color}"></div>'
+            f'</div>{label}')
+
+
+def div() -> None:
+    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
+
+
+def flush_toast() -> None:
+    msg = st.session_state.pop("_toast_msg", None)
+    if msg:
+        st.toast(msg, icon="\u2705")
+
+
+def dialog(title: str):
+    deco = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
+    return deco(title) if deco else (lambda fn: fn)
+
+
+def search_df(df: pd.DataFrame, term: str) -> pd.DataFrame:
+    if not term:
+        return df
+    mask = df.apply(
+        lambda r: r.astype(str).str.contains(term, case=False, na=False)
+    ).any(axis=1)
+    return df[mask]
+
+
+def paginate(df: pd.DataFrame, key: str, page_size: int = 12) -> pd.DataFrame:
+    total = len(df)
+    if total <= page_size:
+        return df
+    pages = (total + page_size - 1) // page_size
+    pg_key = f"_pg_{key}"
+    cur = min(st.session_state.get(pg_key, 1), pages)
+    c_prev, c_mid, c_next = st.columns([1, 3, 1])
+    with c_prev:
+        if st.button("\u2039 Prev", key=f"prev_{key}", use_container_width=True, disabled=cur <= 1):
+            st.session_state[pg_key] = cur - 1
+            st.rerun()
+    with c_next:
+        if st.button("Next \u203a", key=f"next_{key}", use_container_width=True, disabled=cur >= pages):
+            st.session_state[pg_key] = cur + 1
+            st.rerun()
+    st.session_state[pg_key] = cur
+    start, end = (cur - 1) * page_size, (cur - 1) * page_size + page_size
+    with c_mid:
+        st.markdown(
+            f"<div style='text-align:center;color:var(--c-text-sub);font-size:.8rem;"
+            f"padding-top:.45rem'>Page {cur} of {pages} \u00b7 rows {start+1}\u2013{min(end, total)} of {total}</div>",
+            unsafe_allow_html=True)
+    return df.iloc[start:end]
+
+
+# Severity / status colours. CSS variables for HTML snippets (follow the active theme via
+# shared/style.py); hex from palette() where CSS variables can't be used (pandas Styler, Altair).
+SEV_CSS = {"CRITICAL": "var(--c-red)", "HIGH": "var(--ta-orange)", "MEDIUM": "var(--c-amber)", "LOW": "var(--c-green)"}
+
+
+def sev_hex() -> dict:
+    p = palette()
+    return {"CRITICAL": p["c-red"], "HIGH": p["ta-orange"], "MEDIUM": p["c-amber"], "LOW": p["c-green"]}
+
+
+def style_table(df: pd.DataFrame):
+    p = palette()
+    sev = sev_hex()
+
+    def _status(s):
+        out = []
+        for v in s:
+            t = str(v).upper()
+            if "PASS" in t or "SUCCESS" in t or "COMPLETE" in t:
+                out.append(f"color:{p['c-green']};font-weight:700")
+            elif "FAIL" in t or "ERROR" in t:
+                out.append(f"color:{p['c-red']};font-weight:700")
+            elif "PARTIAL" in t:
+                out.append(f"color:{p['c-amber']};font-weight:700")
+            else:
+                out.append("")
+        return out
+
+    def _sev(s):
+        return [f"color:{sev.get(str(v).upper(), p['c-text-sub'])};font-weight:700" for v in s]
+
+    sty = df.style
+    for col in ("STATUS", "RESULT"):
+        if col in df.columns:
+            sty = sty.apply(_status, subset=[col])
+    if "SEVERITY" in df.columns:
+        sty = sty.apply(_sev, subset=["SEVERITY"])
+    return sty
+*
+”ïõŸ 20d27d9354f04cfcb54a383636b13ee8
+¡√
+app/shared/style.py¸¬# CSS injection and font loading for the DQ Framework Streamlit app
+# Co-authored with CoCo
+
+import streamlit as st
+import os
+
+# Colour palettes for the custom CSS. Keys are CSS variables used throughout inject_css();
+# the set matching the viewer's active Streamlit theme (Light / Dark / system) is emitted.
+DARK = {
+    '--ta-orange': '#F15A22',
+    '--ta-orange-dark': '#D94E1C',
+    '--ta-orange-light': '#7C6DF0',
+    '--ta-navy': '#13161E',
+    '--c-bg': '#0D0F14',
+    '--c-surface': '#13161E',
+    '--c-surface2': '#1A1E29',
+    '--c-surface3': '#222736',
+    '--c-border': '#2A2F3F',
+    '--c-border-sub': '#222736',
+    '--c-text': '#E8ECF4',
+    '--c-text-sub': '#8892A8',
+    '--c-text-muted': '#555F77',
+    '--c-accent2': '#7C6DF0',
+    '--c-green': '#00E5A0',
+    '--c-amber': '#F5C842',
+    '--c-red': '#FF4D6A',
+    '--c-blue': '#58A6FF',
+    '--c-purple': '#7C6DF0',
+    '--c-sev-critical': '#FF4D6A',
+    '--c-sev-high': '#F5C842',
+    '--c-sev-medium': '#7C6DF0',
+    '--c-sev-low': '#58A6FF',
+    '--r-sm': '6px',
+    '--r-md': '10px',
+    '--r-lg': '14px',
+    '--r-full': '9999px',
+    '--sh-sm': '0 1px 3px rgba(0,0,0,.5), 0 1px 2px rgba(0,0,0,.4)',
+    '--sh-md': '0 4px 12px rgba(0,0,0,.6)',
+    '--font': "'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif",
+    '--mono': 'var(--font)',
+    '--c-header-bg': 'rgba(13, 15, 20, 0.97)',
+    '--c-nav-text': 'rgba(230,237,243,.65)',
+    '--c-nav-text-hover': '#FFFFFF',
+    '--c-code-text': '#A5D6FF',
+    '--c-code-keyword': '#FF7B72',
+    '--c-divider': 'rgba(255,255,255,.08)',
+}
+
+LIGHT = {
+    '--ta-orange': '#E0521C',
+    '--ta-orange-dark': '#C2440F',
+    '--ta-orange-light': '#5B4BD6',
+    '--ta-navy': '#FFFFFF',
+    '--c-bg': '#F7F8FA',
+    '--c-surface': '#FFFFFF',
+    '--c-surface2': '#F1F3F6',
+    '--c-surface3': '#E8EBF0',
+    '--c-border': '#DDE1E8',
+    '--c-border-sub': '#E8EBF0',
+    '--c-text': '#1B2230',
+    '--c-text-sub': '#5A6478',
+    '--c-text-muted': '#8A93A6',
+    '--c-accent2': '#5B4BD6',
+    '--c-green': '#0E9F6E',
+    '--c-amber': '#B7791F',
+    '--c-red': '#D6334F',
+    '--c-blue': '#1F6FEB',
+    '--c-purple': '#5B4BD6',
+    '--c-sev-critical': '#D6334F',
+    '--c-sev-high': '#B7791F',
+    '--c-sev-medium': '#5B4BD6',
+    '--c-sev-low': '#1F6FEB',
+    '--r-sm': '6px',
+    '--r-md': '10px',
+    '--r-lg': '14px',
+    '--r-full': '9999px',
+    '--sh-sm': '0 1px 3px rgba(16,24,40,.08), 0 1px 2px rgba(16,24,40,.06)',
+    '--sh-md': '0 4px 12px rgba(16,24,40,.10)',
+    '--font': "'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif",
+    '--mono': 'var(--font)',
+    '--c-header-bg': 'rgba(247, 248, 250, 0.97)',
+    '--c-nav-text': '#4A5468',
+    '--c-nav-text-hover': '#1B2230',
+    '--c-code-text': '#0B4F9C',
+    '--c-code-keyword': '#C4321A',
+    '--c-divider': '#E3E7ED',
+}
+
+
+def theme_type() -> str:
+    """'light' or 'dark' for the active theme (dark if Streamlit can't tell yet)."""
+    try:
+        return "light" if st.context.theme.type == "light" else "dark"
+    except Exception:
+        return "dark"
+
+
+def palette() -> dict:
+    """Active palette as plain names (e.g. palette()['c-green']) for charts that need hex values."""
+    return {k.lstrip("-"): v for k, v in (LIGHT if theme_type() == "light" else DARK).items()}
+
+
+def inject_fonts():
+    candidates = ["_font_face.css"]
+    try:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_font_face.css"))
+    except Exception:
+        pass
+    for _p in candidates:
+        try:
+            with open(_p, "r") as _fh:
+                st.markdown(f"<style>{_fh.read()}</style>", unsafe_allow_html=True)
+            return
+        except Exception:
+            continue
+
+
+def inject_css():
+    pal = LIGHT if theme_type() == "light" else DARK
+    root = ":root {\n" + "\n".join(f"  {k}: {v};" for k, v in pal.items()) + "\n}"
+    st.markdown(f"<style>{root}</style>", unsafe_allow_html=True)
+    st.markdown("""
+<style>
+/* DQ Framework Admin ‚Äî "Neon Console" design */
+
+
+html, body, [class*="css"] { font-family: var(--font) !important; color: var(--c-text) !important; }
+.stApp, .main, .main > div, [data-testid="stAppViewContainer"] > section { background: var(--c-bg) !important; }
+[data-testid="stAppViewBlockContainer"] { padding-top: 4rem !important; padding-bottom: 4rem !important; max-width: 1300px; }
+
+:root { --sidebar-w: 244px; }
+.sticky-header {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 100;
+  background: var(--c-header-bg); border-bottom: 1px solid var(--c-border);
+  padding: 0.6rem 1.5rem 0.6rem calc(var(--sidebar-w) + 2.5rem);
+  display: flex; flex-direction: column; gap: 2px;
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+}
+[data-testid="stSidebar"] { z-index: 101 !important; }
+[data-testid="stSidebarCollapseButton"], [data-testid="collapsedControl"] { display: none !important; }
+[data-testid="stSidebarNav"], [data-testid="stSidebarNavItems"], nav[data-testid="stSidebarNav"] { display: none !important; }
+[data-testid="stSidebar"] ul { display: none !important; }
+.sticky-header .sh-top { display: flex; align-items: baseline; justify-content: space-between; }
+  .sticky-header .sh-right { display: flex; align-items: baseline; gap: 1.25rem; }
+  .sticky-header .sh-link { font-size: 0.78rem; color: var(--c-text-sub) !important; text-decoration: none !important;
+    border: 1px solid var(--c-border); border-radius: 6px; padding: 3px 10px; transition: all .15s ease; }
+  .sticky-header .sh-link:hover { color: var(--c-text) !important; border-color: var(--c-blue); background: rgba(88,166,255,.08); }
+  .sticky-header .sh-link-icon { margin-left: 6px; color: var(--c-blue); }
+  .sticky-header .sh-brand { font-size: 0.7rem; color: var(--c-text-muted); letter-spacing: .04em; text-transform: uppercase; }
+.sticky-header .sh-breadcrumb { font-size: 0.78rem; color: var(--c-text-sub); font-family: var(--mono); letter-spacing: .03em; }
+.sticky-header .sh-page { color: var(--ta-orange); font-weight: 600; }
+.sticky-header .sh-sub { font-size: 0.68rem; color: var(--c-text-muted); margin-top: 1px; }
+
+[data-testid="stSidebar"] { background: var(--ta-navy) !important; border-right: 1px solid var(--c-border) !important; }
+[data-testid="stSidebar"] > div:first-child { border-top: 4px solid var(--ta-orange) !important; padding-top: 0 !important; }
+[data-testid="stSidebarNav"] { display: none !important; }
+[data-testid="stSidebarHeader"] { display: none !important; }
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 0 !important; }
+[data-testid="stSidebar"] .stMarkdown, [data-testid="stSidebar"] .stRadio label,
+[data-testid="stSidebar"] .stRadio div[role="radiogroup"] label,
+[data-testid="stSidebar"] .stRadio div[role="radiogroup"] label p,
+[data-testid="stSidebar"] .stCaption, [data-testid="stSidebar"] .stText { color: var(--c-text) !important; }
+
+h1 { font-size: 1.75rem !important; font-weight: 700 !important; letter-spacing: -.02em !important; color: var(--c-text) !important; margin-bottom: .25rem !important; line-height: 1.2 !important; }
+h2 { font-size: 1.15rem !important; font-weight: 600 !important; color: var(--c-text) !important; margin: 1.75rem 0 .75rem !important; letter-spacing: -.01em !important; }
+h3 { font-size: .9rem !important; font-weight: 600 !important; color: var(--c-text-sub) !important; text-transform: uppercase !important; letter-spacing: .08em !important; margin: 1.5rem 0 .5rem !important; }
+
+.stButton > button { background: var(--c-surface2) !important; color: var(--c-text) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; font-family: var(--font) !important; font-weight: 600 !important; font-size: .875rem !important; padding: .55rem 1.25rem !important; transition: background .15s, border-color .15s, box-shadow .15s !important; box-shadow: var(--sh-sm) !important; }
+.stButton > button:hover { background: var(--c-surface) !important; border-color: var(--ta-orange) !important; box-shadow: 0 0 0 3px rgba(241,90,34,.15) !important; }
+.stButton > button[kind="primary"] { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; color: #001018 !important; font-weight: 700 !important; }
+.stButton > button[kind="primary"]:hover { background: var(--ta-orange-dark) !important; border-color: var(--ta-orange-dark) !important; color: #001018 !important; box-shadow: 0 0 0 3px rgba(241,90,34,.25) !important; }
+.stDownloadButton > button { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; color: #001018 !important; border-radius: var(--r-md) !important; font-weight: 700 !important; }
+.stDownloadButton > button:hover { background: var(--ta-orange-dark) !important; border-color: var(--ta-orange-dark) !important; }
+
+.stTextInput div[data-baseweb="base-input"], .stTextInput div[data-baseweb="input"],
+.stNumberInput div[data-baseweb="base-input"], .stNumberInput div[data-baseweb="input"],
+.stTextArea div[data-baseweb="base-input"], .stTextArea div[data-baseweb="textarea"],
+.stSelectbox div[data-baseweb="select"] > div:first-child,
+.stMultiSelect div[data-baseweb="select"] > div:first-child { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; overflow: hidden !important; }
+.stTextInput input, .stNumberInput input, .stTextArea textarea { background: transparent !important; border: none !important; color: var(--c-text) !important; font-family: var(--font) !important; font-size: .875rem !important; }
+.stSelectbox div[data-baseweb="select"], .stMultiSelect div[data-baseweb="select"] { background: transparent !important; }
+.stTextInput div[data-baseweb="base-input"]:focus-within, .stTextInput div[data-baseweb="input"]:focus-within,
+.stNumberInput div[data-baseweb="base-input"]:focus-within, .stTextArea div[data-baseweb="base-input"]:focus-within,
+.stSelectbox div[data-baseweb="select"] > div:first-child:focus-within,
+.stMultiSelect div[data-baseweb="select"] > div:first-child:focus-within { border-color: var(--ta-orange) !important; box-shadow: 0 0 0 3px rgba(241,90,34,.15) !important; }
+.stSelectbox [data-baseweb="popover"], .stMultiSelect [data-baseweb="popover"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
+label, .stSelectbox label, .stTextInput label, .stTextArea label, .stMultiSelect label, .stNumberInput label { font-size: .8125rem !important; font-weight: 600 !important; color: var(--c-text-sub) !important; letter-spacing: .02em !important; margin-bottom: 4px !important; }
+
+[data-testid="stMetric"] { background: var(--c-surface) !important; border: 1px solid var(--c-border) !important; border-top: 2px solid var(--ta-orange) !important; border-radius: var(--r-lg) !important; padding: 1.25rem 1.5rem !important; box-shadow: var(--sh-sm) !important; }
+[data-testid="stMetricLabel"] { font-size: .7rem !important; font-weight: 600 !important; color: var(--c-text-muted) !important; font-family: var(--mono) !important; text-transform: uppercase !important; letter-spacing: .1em !important; }
+[data-testid="stMetricValue"] { font-size: 1.9rem !important; font-weight: 600 !important; font-family: var(--mono) !important; color: var(--c-text) !important; line-height: 1.1 !important; }
+[data-testid="stMetricDelta"] svg { display: none !important; }
+[data-testid="stMetricDelta"] > div { font-size: .8rem !important; font-weight: 600 !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+1) [data-testid="stMetric"] { border-top-color: var(--ta-orange) !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+2) [data-testid="stMetric"] { border-top-color: var(--c-purple) !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+3) [data-testid="stMetric"] { border-top-color: var(--c-green) !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+4) [data-testid="stMetric"] { border-top-color: var(--c-amber) !important; }
+[data-testid="stDataFrame"] > div { background: var(--c-surface) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-lg) !important; overflow: hidden !important; box-shadow: var(--sh-sm) !important; }
+[data-testid="stDataFrame"] table { background: transparent !important; }
+[data-testid="stDataFrame"] th { background: var(--c-surface2) !important; color: var(--c-text-sub) !important; font-size: .75rem !important; font-weight: 600 !important; text-transform: uppercase !important; letter-spacing: .06em !important; border-bottom: 1px solid var(--c-border) !important; padding: .625rem .875rem !important; }
+[data-testid="stDataFrame"] td { background: transparent !important; color: var(--c-text) !important; font-size: .875rem !important; border-bottom: 1px solid var(--c-border-sub) !important; padding: .6rem .875rem !important; }
+[data-testid="stDataFrame"] tr:hover td { background: rgba(241,90,34,.04) !important; }
+
+[data-testid="stAlert"] { border-radius: var(--r-md) !important; border: 1px solid !important; font-size: .875rem !important; }
+.stInfo { background: rgba(88,166,255,.07) !important; border-color: rgba(88,166,255,.3) !important; color: var(--c-blue) !important; }
+.stSuccess { background: rgba(63,185,80,.07) !important; border-color: rgba(63,185,80,.3) !important; color: var(--c-green) !important; }
+.stWarning { background: rgba(210,153,34,.10) !important; border-color: rgba(210,153,34,.4) !important; color: var(--c-amber) !important; }
+.stError { background: rgba(248,81,73,.07) !important; border-color: rgba(248,81,73,.3) !important; color: var(--c-red) !important; }
+
+.stTabs [data-baseweb="tab-list"] { background: transparent !important; border-bottom: 1px solid var(--c-border) !important; gap: .25rem !important; }
+.stTabs [data-baseweb="tab"] { background: transparent !important; border-radius: var(--r-sm) var(--r-sm) 0 0 !important; color: var(--c-text-sub) !important; font-weight: 600 !important; font-size: .875rem !important; padding: .625rem 1rem !important; border: none !important; transition: color .15s !important; }
+.stTabs [aria-selected="true"] { color: var(--ta-orange) !important; background: var(--c-surface) !important; border-bottom: 2px solid var(--ta-orange) !important; }
+.stTabs [data-baseweb="tab-highlight"] { background-color: var(--ta-orange) !important; }
+.stTabs [data-baseweb="tab-border"] { background-color: transparent !important; }
+
+[data-testid="stExpander"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
+[data-testid="stExpander"] summary { font-weight: 600 !important; color: var(--c-text-sub) !important; font-size: .875rem !important; }
+.stCode, .stCodeBlock, [data-testid="stCode"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; font-family: var(--mono) !important; font-size: .8125rem !important; }
+
+.stCheckbox label { color: var(--c-text) !important; font-size: .875rem !important; font-weight: 500 !important; }
+hr { border-color: var(--c-border) !important; margin: 1.5rem 0 !important; }
+.stSpinner > div { border-top-color: var(--ta-orange) !important; }
+.stCaption, small, .caption { color: var(--c-text-sub) !important; font-size: .8125rem !important; }
+.stSlider [data-baseweb="slider"] [role="slider"] { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; }
+a { color: var(--ta-orange) !important; }
+
+.stRadio > div { gap: .125rem !important; }
+.stRadio label { display: flex !important; align-items: center !important; gap: .625rem !important; padding: .55rem .875rem !important; border-radius: var(--r-md) !important; cursor: pointer !important; color: var(--c-nav-text) !important; font-weight: 500 !important; font-size: .9rem !important; transition: background .12s, color .12s !important; }
+.stRadio label:hover { background: rgba(241,90,34,.12) !important; color: var(--c-nav-text-hover) !important; }
+.stRadio label:has(input:checked) { background: rgba(241,90,34,.18) !important; color: var(--ta-orange-light) !important; }
+.stRadio [data-testid="stMarkdownContainer"] input[type="radio"] { display: none !important; }
+
+.nav-section-label { font-size: 9px; letter-spacing: 2px; text-transform: uppercase; color: var(--c-text-muted); font-family: var(--mono); font-weight: 600; padding: 0 6px; margin: 14px 0 4px; }
+section[data-testid="stSidebar"] .stButton > button { background: transparent !important; border: 1px solid transparent !important; color: var(--c-nav-text) !important; justify-content: flex-start !important; text-align: left !important; font-weight: 500 !important; font-size: .9rem !important; padding: .5rem .75rem !important; box-shadow: none !important; }
+section[data-testid="stSidebar"] .stButton > button:hover { background: var(--c-surface2) !important; border-color: transparent !important; color: var(--c-nav-text-hover) !important; box-shadow: none !important; }
+section[data-testid="stSidebar"] .stButton > button[kind="primary"] { background: rgba(241,90,34,.12) !important; border: 1px solid rgba(241,90,34,.25) !important; color: var(--ta-orange) !important; font-weight: 600 !important; }
+section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover { background: rgba(241,90,34,.18) !important; color: var(--ta-orange) !important; }
+
+[data-testid="stPopover"] > div { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
+
+.page-header { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 1.5rem; padding-bottom: 1rem; border-bottom: 1px solid var(--c-border); }
+.page-title { line-height: 1 !important; margin: 0 !important; }
+.page-sub { font-size: .875rem; color: var(--c-text-sub); margin-top: .25rem; }
+.breadcrumb { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11px; color: var(--c-text-sub); margin-bottom: .35rem; letter-spacing: .04em; }
+.breadcrumb .crumb-sep { color: var(--c-text-muted); }
+.breadcrumb .crumb-active { color: var(--ta-orange); }
+
+.stepper { display: flex; align-items: center; gap: 0; background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 14px 20px; margin-bottom: 1.5rem; }
+.step { display: flex; align-items: center; flex-shrink: 0; }
+.step-num { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--c-border); color: var(--c-text-muted); display: flex; align-items: center; justify-content: center; font-family: var(--mono); font-size: 11px; font-weight: 600; flex-shrink: 0; }
+.step.done .step-num { background: var(--c-green); border-color: var(--c-green); color: #001018; }
+.step.active .step-num { background: var(--ta-orange); border-color: var(--ta-orange); color: #001018; }
+.step-info { margin-left: 10px; }
+.step-name { font-size: 12px; font-weight: 600; color: var(--c-text-sub); font-family: var(--mono); }
+.step.done .step-name, .step.active .step-name { color: var(--c-text); }
+.step-sub { font-size: 10px; color: var(--c-text-muted); margin-top: 1px; }
+.step-connector { flex: 1; height: 1px; background: var(--c-border); margin: 0 14px; min-width: 24px; }
+
+.card { background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 1.5rem; box-shadow: var(--sh-sm); margin-bottom: 1rem; }
+.card-title { font-size: .75rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--c-text-sub); margin-bottom: 1rem; display: flex; align-items: center; gap: .5rem; }
+
+.sev-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: var(--r-full); font-size: .75rem; font-weight: 700; letter-spacing: .04em; }
+.sev-critical { background: rgba(248,81,73,.15); color: var(--c-sev-critical); }
+.sev-high { background: rgba(255,166,87,.15); color: var(--c-sev-high); }
+.sev-medium { background: rgba(210,153,34,.15); color: var(--c-sev-medium); }
+.sev-low { background: rgba(63,185,80,.15); color: var(--c-sev-low); }
+
+.status-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: var(--r-full); font-size: .75rem; font-weight: 700; }
+.status-active { background: rgba(63,185,80,.12); color: var(--c-green); }
+.status-inactive { background: rgba(139,148,158,.12); color: var(--c-text-sub); }
+
+.empty-state { text-align: center; padding: 3rem 1.5rem; color: var(--c-text-sub); }
+.empty-state-icon { font-size: 2.5rem; margin-bottom: .75rem; }
+.empty-state-title { font-weight: 700; color: var(--c-text); margin-bottom: .5rem; font-size: 1rem; }
+.empty-state-desc { font-size: .875rem; color: var(--c-text-sub); }
+
+.info-item { display: flex; justify-content: space-between; align-items: center; padding: .625rem 0; border-bottom: 1px solid var(--c-border-sub); font-size: .875rem; }
+.info-label { color: var(--c-text-sub); font-weight: 500; }
+.info-value { color: var(--c-text); font-weight: 600; font-family: var(--mono); font-size: .8125rem; }
+
+.preflight-item { display: flex; align-items: center; gap: .75rem; padding: .75rem 1rem; border-radius: var(--r-md); background: var(--c-surface2); border: 1px solid var(--c-border-sub); font-size: .875rem; margin-bottom: .5rem; }
+.preflight-ok { border-left: 3px solid var(--c-green) !important; }
+.preflight-warn { border-left: 3px solid var(--c-amber) !important; }
+.preflight-fail { border-left: 3px solid var(--c-red) !important; }
+
+.progress-wrap { background: var(--c-border); border-radius: var(--r-full); height: 8px; overflow: hidden; margin-top: .5rem; }
+.progress-fill { height: 100%; border-radius: var(--r-full); transition: width .6s ease; }
+
+.recon-check-card { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 1.25rem 1.5rem; margin-bottom: .75rem; transition: border-color .2s; }
+.recon-pass { border-left: 4px solid var(--c-green) !important; }
+.recon-fail { border-left: 4px solid var(--c-red) !important; }
+.recon-counts { display: flex; gap: 2rem; align-items: center; margin-top: .5rem; flex-wrap: wrap; }
+.recon-count-item { display: flex; flex-direction: column; gap: .125rem; }
+.recon-count-value { font-size: 1.5rem; font-weight: 800; font-family: var(--mono); color: var(--c-text); }
+.recon-count-label { font-size: .7rem; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--c-text-sub); }
+.recon-delta-pos { color: var(--c-red); font-weight: 700; }
+.recon-delta-zero { color: var(--c-green); font-weight: 700; }
+
+.sql-block { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-md); padding: 1rem 1.25rem; font-family: var(--mono); font-size: .78rem; color: var(--c-code-text); line-height: 1.65; white-space: pre-wrap; overflow-x: auto; max-height: 380px; overflow-y: auto; }
+.sql-keyword { color: var(--c-code-keyword); }
+
+.brand-logo { padding: 1rem 1rem 0; }
+.brand-logo img { width: 140px; max-width: 100%; height: auto; display: block; }
+.sidebar-logo { padding: 1.25rem 1rem .875rem; border-bottom: 1px solid var(--c-divider); margin-bottom: .5rem; }
+.logo-badge { display: flex; align-items: center; gap: 10px; }
+.logo-icon { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; background: linear-gradient(135deg, var(--ta-orange), var(--c-purple)); display: flex; align-items: center; justify-content: center; font-size: 16px; }
+.logo-text { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--c-text); letter-spacing: .5px; }
+.logo-sub { font-size: 10px; color: var(--c-text-muted); font-family: var(--mono); letter-spacing: 1px; margin-top: 2px; }
+.ta-brand-label { font-size: .6rem; font-weight: 700; color: var(--ta-orange); text-transform: uppercase; letter-spacing: .14em; margin-bottom: 1px; }
+.sidebar-logo-title { font-size: 1rem; font-weight: 800; color: var(--c-text); letter-spacing: -.02em; }
+.sidebar-logo-sub { font-size: .7rem; color: var(--c-text-sub); text-transform: uppercase; letter-spacing: .1em; margin-top: 2px; }
+
+.connection-pill { display: flex; align-items: center; gap: 8px; background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: 6px; padding: 8px 10px; margin: 1rem .5rem .5rem; }
+.conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--c-green); box-shadow: 0 0 6px var(--c-green); flex-shrink: 0; }
+
+.stat-row { display: flex; gap: .5rem; align-items: center; font-size: .8125rem; color: var(--c-text-sub); margin-top: .25rem; }
+.stat-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+
+.section-divider { height: 1px; background: var(--c-border); margin: 1.75rem 0; }
+
+.ta-sidebar-footer { padding: .875rem 1rem; border-top: 1px solid var(--c-divider); }
+</style>
+""", unsafe_allow_html=True)
+*
+”ïõŸ 702ed84d1bca9ed9cfaa396a01de6ba7
+€/
+app/streamlit_app.pyñ/# DQ Framework multi-page Streamlit app entry point
+
+import streamlit as st
+import sys
+import os
+
+# Ensure app directory is on the import path for shared/ and pages/
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+st.set_page_config(
+    page_title="DQ Framework",
+    page_icon="\U0001f3af",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ‚îÄ‚îÄ Inject fonts + CSS ‚îÄ‚îÄ
+from shared.style import inject_fonts, inject_css, theme_type
+inject_fonts()
+inject_css()
+
+# ‚îÄ‚îÄ Import pages ‚îÄ‚îÄ
+from pages.home import page as home_page
+from pages.projects import page as projects_page
+from pages.datasets import page as datasets_page
+from pages.rules import page as rules_page
+from pages.library import page as library_page
+from pages.jobs import page as jobs_page
+from pages.results import page as results_page
+from pages.reconciliation import page as recon_page
+from pages.schedules import page as schedules_page
+
+# ‚îÄ‚îÄ Page registry ‚îÄ‚îÄ
+PAGE_MAP = {
+    "\U0001f3e0 Home": home_page,
+    "\U0001f4c1 Projects": projects_page,
+    "\U0001f4e6 Datasets": datasets_page,
+    "\u2699\ufe0f Rules": rules_page,
+    "\U0001f4da Rule Library": library_page,
+    "\U0001f680 Jobs": jobs_page,
+    "\U0001f4ca Results": results_page,
+    "\U0001f504 Reconciliation": recon_page,
+    "\u23f0 Schedules": schedules_page,
+}
+
+# Grouped navigation definition
+NAV_GROUPS = [
+    ("", ["\U0001f3e0 Home"]),
+    ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules",
+                       "\U0001f4da Rule Library"]),
+    ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
+    ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
+]
+
+# ‚îÄ‚îÄ Sidebar ‚îÄ‚îÄ
+with st.sidebar:
+    # Brand logo above the app badge: white-text SVG on dark, dark-text SVG on light
+    # (copies of assest/logos/). Rendered via <img> so the SVG's own <style> block can't
+    # leak into the page; falls back to text.
+    _logo_file = "tiger_analytics_logo_dark.svg" if theme_type() == "light" else "tiger_analytics_logo.svg"
+    _logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", _logo_file)
+    _logo_html = '<div class="logo-sub">Tiger Analytics</div>'
+    if os.path.exists(_logo_path):
+        import base64
+        with open(_logo_path, "rb") as _fh:
+            _logo_b64 = base64.b64encode(_fh.read()).decode()
+        _logo_html = ""
+        st.markdown(f'<div class="brand-logo"><img src="data:image/svg+xml;base64,{_logo_b64}" '
+                    f'alt="Tiger Analytics"></div>', unsafe_allow_html=True)
+    # Single-line HTML: indented multi-line HTML with an empty slot renders as a markdown code block
+    st.markdown(f'<div class="sidebar-logo"><div class="logo-badge"><div>'
+                f'<div class="logo-text">DATA QUALITY APP</div>{_logo_html}'
+                f'</div></div></div>', unsafe_allow_html=True)
+
+    # Initialize page state
+    if "page" not in st.session_state:
+        st.session_state.page = "\U0001f3e0 Home"
+
+    # Grouped button navigation
+    for _grp_label, _items in NAV_GROUPS:
+        if _grp_label:
+            st.markdown(
+                f'<div class="nav-section-label">{_grp_label}</div>',
+                unsafe_allow_html=True,
+            )
+        for _item in _items:
+            _active = st.session_state.page == _item
+            if st.button(
+                _item,
+                key=f"nav_{_item}",
+                use_container_width=True,
+                type="primary" if _active else "secondary",
+            ):
+                st.session_state.page = _item
+                st.rerun()
+
+    # Quick-stats strip
+    from shared.db import session, FQN
+    try:
+        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
+        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
+        ra = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
+        ).to_pandas()["C"][0])
+        st.markdown(f"""
+        <div style="padding:.75rem 1rem;border-top:1px solid var(--c-divider);margin-top:1rem">
+          <div class="stat-row"><span class="stat-dot" style="background:var(--ta-orange)"></span> {p} Projects</div>
+          <div class="stat-row"><span class="stat-dot" style="background:var(--c-green)"></span> {d} Datasets</div>
+          <div class="stat-row"><span class="stat-dot" style="background:var(--c-purple)"></span> {ra} Active Rules</div>
+        </div>""", unsafe_allow_html=True)
+    except Exception:
+        pass
+
+    # Connection pill
+    try:
+        user = session.sql("SELECT CURRENT_USER()").collect()[0][0]
+        role = session.sql("SELECT CURRENT_ROLE()").collect()[0][0]
+        wh = session.sql("SELECT CURRENT_WAREHOUSE()").collect()[0][0]
+        st.markdown(f"""
+        <div class="connection-pill">
+          <span class="conn-dot"></span>
+          <div>
+            <div style="color:var(--c-text-sub);font-size:11px;font-family:var(--mono)">SNOWFLAKE</div>
+            <div style="font-size:10px;color:var(--c-text-muted);font-family:var(--mono)">
+              {user} &middot; {role} &middot; {wh}
+            </div>
+          </div>
+        </div>""", unsafe_allow_html=True)
+    except Exception:
+        pass
+
+    st.markdown("""
+    <div class="ta-sidebar-footer">
+      <span style="font-size:.65rem;color:var(--c-text-muted);font-family:var(--mono)">
+        v2.0 &middot; Neon Console
+      </span>
+    </div>""", unsafe_allow_html=True)
+
+# ‚îÄ‚îÄ Run the selected page ‚îÄ‚îÄ
+page_fn = PAGE_MAP.get(st.session_state.page, home_page)
+page_fn()
+
+# ‚îÄ‚îÄ Footer ‚îÄ‚îÄ
+st.markdown(
+    '<div style="margin-top:3rem;padding-top:1rem;border-top:1px solid var(--c-border);'
+    'text-align:center;font-size:0.75rem;color:var(--c-text-muted);letter-spacing:.03em;">'
+    'Snowflake Native App &middot; Powered by '
+    '<span style="color:var(--ta-orange);font-weight:700">Tiger Analytics</span>'
+    '</div>',
+    unsafe_allow_html=True,
+)
+*
+”ïõŸ b27180c1b9143ffca86fbcb84da253cf
 ’_
 utility/deploy.pyì_# DQ Framework deployment utility: platform setup, framework DDL/procedures, Streamlit app, grants
 # Co-authored with CoCo
@@ -713,465 +1933,6 @@ def page():
                         st.error(f"\u274c  {e}")
 *
 ¡äõŸ 883913739029438427daa6f3f1748026
-»H
-app/pages/home.pyÜH# Dashboard/Home page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header
-from shared.charts import chart_donut
-
-# Shared Snowflake dashboard: dashboard/dq-cost.dash
-COST_DASHBOARD_URL = "https://app.snowflake.com/hdfeymr/tigeranalytics_partner/#/artifact/8b008a6e-549d-46b6-9d8c-14d38db53202"
-
-
-def page():
-    sticky_header("Home", "Overview of data quality health",
-                  link=("Cost dashboard", COST_DASHBOARD_URL))
-
-    @st.cache_data(ttl=60)
-    def dash_stats():
-        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
-        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
-        rt = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG").to_pandas()["C"][0])
-        ra = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
-        ).to_pandas()["C"][0])
-        return p, d, rt, ra
-
-    @st.cache_data(ttl=60)
-    def dash_sev_dist():
-        return session.sql(
-            f"SELECT SEVERITY, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
-            f"WHERE IS_ACTIVE=TRUE GROUP BY SEVERITY ORDER BY CNT DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_dim_dist():
-        return session.sql(
-            f"SELECT DIMENSION, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
-            f"GROUP BY DIMENSION ORDER BY CNT DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_recent_runs():
-        return session.sql(f"""
-            SELECT d.DATASET_NAME, l.RUN_STATUS,
-                   l.SUCCESSFULL_EXPECTATIONS, l.UNSUCCESSFULL_EXPECTATIONS,
-                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP
-            FROM {FQN}.DQ_DATASET_RUN_LOG l
-            LEFT JOIN {FQN}.DQ_DATASET d ON l.DATASET_ID = d.DATASET_ID
-            ORDER BY l.CREATED_TIMESTAMP DESC LIMIT 8
-        """).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_recon_health():
-        try:
-            return session.sql(f"""
-                SELECT d.DATASET_NAME,
-                       SUM(CASE WHEN rr.RESULT='PASS' THEN 1 ELSE 0 END) AS PASSED,
-                       COUNT(*) AS TOTAL, MAX(rr.AUDIT_TIMESTAMP) AS LAST_RUN
-                FROM {FQN}.DQ_RECON_RESULTS rr
-                LEFT JOIN {FQN}.DQ_DATASET d ON rr.DATASET_ID = d.DATASET_ID
-                WHERE rr.DATASET_RUN_ID IN (
-                    SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS GROUP BY DATASET_ID
-                )
-                GROUP BY d.DATASET_NAME
-            """).to_pandas()
-        except Exception:
-            return pd.DataFrame()
-
-    @st.cache_data(ttl=60)
-    def dash_audit():
-        return session.sql(f"""
-            SELECT CREATED_BY AS "User", CREATED_TIMESTAMP AS "Timestamp",
-                   'Project Created' AS "Action", PROJECT_NAME AS "Detail"
-            FROM {FQN}.DQ_PROJECTS
-            UNION ALL
-            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Dataset Created', DATASET_NAME
-            FROM {FQN}.DQ_DATASET
-            UNION ALL
-            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Rule Created', EXPECTATION_NAME
-            FROM {FQN}.DQ_RULE_CONFIG
-            ORDER BY "Timestamp" DESC LIMIT 20
-        """).to_pandas()
-
-    p, d, rt, ra = dash_stats()
-    active_pct = round(100 * ra / rt) if rt else 0
-
-    k1, k2, k3, k4 = st.columns(4)
-    with k1: st.metric("Projects", p)
-    with k2: st.metric("Datasets", d)
-    with k3: st.metric("Total Rules", rt)
-    with k4: st.metric("Active Rules", ra, delta=f"{active_pct}% activated")
-
-    recon_health = dash_recon_health()
-    if not recon_health.empty:
-        failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]
-        if not failed_recon.empty:
-            names = ", ".join(failed_recon["DATASET_NAME"].dropna().tolist())
-            st.error(f"\u26a0\ufe0f  **Reconciliation failures detected** in: {names}")
-        else:
-            st.success(f"\u2705  All reconciliation checks passing across {len(recon_health)} dataset(s).")
-
-    div()
-    col_l, col_r = st.columns([5, 7])
-
-    with col_l:
-        st.markdown("## Severity Distribution")
-        sev_df = dash_sev_dist()
-        sev_colors = {"CRITICAL": "#F85149", "HIGH": "#FFA657",
-                      "MEDIUM": "#D29922", "LOW": "#3FB950"}
-        if not sev_df.empty:
-            for _, row in sev_df.iterrows():
-                s = str(row["SEVERITY"]).upper()
-                cnt = int(row["CNT"])
-                pct = round(100 * cnt / rt) if rt else 0
-                c = sev_colors.get(s, "#F15A22")
-                st.markdown(f"""
-                <div style="margin-bottom:.75rem">
-                  <div style="display:flex;justify-content:space-between;
-                              font-size:.8125rem;font-weight:600;margin-bottom:4px">
-                    <span>{sev_badge(s)}</span>
-                    <span style="color:var(--c-text-sub)">{cnt} rules</span>
-                  </div>
-                  {pct_bar(pct, c)}
-                </div>""", unsafe_allow_html=True)
-        else:
-            empty_state("\U0001f4ca", "No rules yet")
-
-        st.markdown("## By Dimension")
-        dim_df = dash_dim_dist()
-        if not dim_df.empty:
-            dim_pal = {"COMPLETENESS": "#3FB950", "UNIQUENESS": "#58A6FF", "VALIDITY": "#FFA657",
-                       "CONSISTENCY": "#BC8CFF", "ACCURACY": "#FF7B72", "TIMELINESS": "#79C0FF",
-                       "SCHEMA": "#D29922", "RECONCILIATION": "#F15A22", "VOLUME": "#39D353",
-                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72"}
-            st.altair_chart(chart_donut(dim_df, "DIMENSION", "CNT", dim_pal, height=240),
-                            use_container_width=True)
-        else:
-            st.caption("No rules configured yet.")
-
-        if not recon_health.empty:
-            st.markdown("## Reconciliation Health")
-            for _, r in recon_health.iterrows():
-                ok = int(r["PASSED"]) == int(r["TOTAL"])
-                pct = round(100 * int(r["PASSED"]) / int(r["TOTAL"])) if r["TOTAL"] else 0
-                c = "#3FB950" if ok else "#F85149"
-                ts = (pd.to_datetime(r["LAST_RUN"]).strftime("%b %d %H:%M")
-                       if pd.notna(r.get("LAST_RUN")) else "")
-                st.markdown(f"""
-                <div class="info-item">
-                  <span class="info-label">{r['DATASET_NAME']}</span>
-                  <span style="display:flex;align-items:center;gap:.75rem">
-                    <span style="font-size:.75rem;color:var(--c-text-muted)">{ts}</span>
-                    <span style="font-weight:800;color:{c}">{pct}%</span>
-                  </span>
-                </div>""", unsafe_allow_html=True)
-
-    with col_r:
-        st.markdown("## Recent Executions")
-        try:
-            runs_df = dash_recent_runs()
-            if not runs_df.empty:
-                for _, r in runs_df.iterrows():
-                    sp = float(r.get("SUCCESS_PERCENT", 0) or 0)
-                    passed = int(r.get("SUCCESSFULL_EXPECTATIONS", 0) or 0)
-                    failed = int(r.get("UNSUCCESSFULL_EXPECTATIONS", 0) or 0)
-                    color = "#3FB950" if sp >= 100 else "#D29922" if sp >= 80 else "#F85149"
-                    ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
-                          if pd.notna(r["CREATED_TIMESTAMP"]) else "")
-                    st.markdown(f"""
-                    <div style="background:var(--c-surface2);border:1px solid var(--c-border);
-                                border-radius:var(--r-md);padding:.875rem 1rem;margin-bottom:.5rem">
-                      <div style="display:flex;justify-content:space-between;align-items:center">
-                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}</span>
-                        <span style="font-size:.75rem;color:var(--c-text-sub)">{ts}</span>
-                      </div>
-                      <div style="display:flex;gap:.75rem;margin-top:.375rem;
-                                  font-size:.8rem;color:var(--c-text-sub)">
-                        <span>\u2713 {passed}</span><span>\u2717 {failed}</span>
-                        <span style="color:{color};font-weight:700">{sp:.1f}%</span>
-                      </div>
-                      {pct_bar(sp, color)}
-                    </div>""", unsafe_allow_html=True)
-            else:
-                empty_state("\u23f1\ufe0f", "No executions yet", "Run DQ rules to see results here")
-        except Exception:
-            st.info("Run history not available yet.")
-
-    div()
-    st.markdown("## Recent Activity")
-    try:
-        audit_df = dash_audit()
-        if not audit_df.empty:
-            st.dataframe(audit_df, use_container_width=True, hide_index=True,
-                column_config={"Timestamp": st.column_config.DatetimeColumn(
-                    format="MMM DD, YYYY HH:mm")})
-        else:
-            empty_state("\U0001f4cb", "No activity yet")
-    except Exception:
-        st.info("Audit log not available.")
-*
-¡äõŸ e3640fef1028dd4c52382b5c884be45c
-¡w
-app/pages/jobs.pyˇv# Execution/Jobs page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import json as json_lib
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header
-
-
-def page():
-    sticky_header("Execution &rsaquo; Jobs", "Run DQ checks")
-    flush_toast()
-
-    @st.cache_data(ttl=60)
-    def load_exec_datasets():
-        return session.sql(
-            f"SELECT DATASET_ID,DATASET_NAME,DATABASE_NAME,SCHEMA_NAME,TABLE_NAME "
-            f"FROM {FQN}.DQ_DATASET ORDER BY DATASET_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=30)
-    def rule_counts(dsid):
-        total = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=?",
-            params=[dsid]).to_pandas()["C"][0])
-        active = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=? AND IS_ACTIVE=TRUE",
-            params=[dsid]).to_pandas()["C"][0])
-        sev_df = session.sql(
-            f"SELECT SEVERITY,COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG "
-            f"WHERE DATASET_ID=? AND IS_ACTIVE=TRUE GROUP BY SEVERITY",
-            params=[dsid]).to_pandas()
-        return total, active, sev_df
-
-    @st.cache_data(ttl=30)
-    def run_history(dsid):
-        return session.sql(
-            f"SELECT DATASET_RUN_ID,RUN_STATUS,EVALUATED_EXPECTATIONS,"
-            f"SUCCESSFULL_EXPECTATIONS,UNSUCCESSFULL_EXPECTATIONS,"
-            f"SUCCESS_PERCENT,RUN_TIME,CREATED_TIMESTAMP "
-            f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID=? "
-            f"ORDER BY CREATED_TIMESTAMP DESC LIMIT 10",
-            params=[int(dsid)],
-        ).to_pandas()
-
-    exec_ds = load_exec_datasets()
-
-    tab_proj, tab_ds = st.tabs(["\U0001f4e6  Project", "\U0001f4cb  Dataset"])
-
-    with tab_proj:
-        st.markdown("## Run all datasets in a project")
-        st.caption("Runs every dataset in the selected project; rules parallelize per dataset. "
-                   "All dataset runs share one BATCH_ID.")
-        _pj = session.sql(f"SELECT PROJECT_ID, PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME").to_pandas()
-        if _pj.empty:
-            empty_state("\U0001f4c1", "No projects", "Create a project first.")
-        else:
-            _popts = dict(zip(_pj["PROJECT_NAME"], _pj["PROJECT_ID"]))
-            _psel = st.selectbox("Project", list(_popts.keys()), key="jobs_proj_sel")
-            if _psel and st.button("\U0001f680  Run All Datasets", type="primary", key="jobs_proj_btn"):
-                _pid = int(_popts[_psel])
-                with st.status(f"Running all datasets in {_psel}\u2026", expanded=True) as _ps:
-                    try:
-                        _raw = session.call(f"{FQN}.EXECUTE_DQ_RULES_PROJECT", _pid)
-                        _su = json_lib.loads(_raw) if isinstance(_raw, str) else _raw
-                        st.write(f"\U0001f4e6  Batch ID: **{_su.get('batch_id')}**")
-                        st.write(f"\U0001f4ca  {_su.get('datasets_run',0)} run \u00b7 "
-                                 f"{_su.get('datasets_skipped',0)} skipped \u00b7 of {_su.get('datasets_total',0)} total")
-                        st.write(f"\u2705  {_su.get('passed',0)} passed \u00b7 \u26a0\ufe0f  {_su.get('failed',0)} failed \u00b7 \U0001f534  {_su.get('errored',0)} errored")
-                        _state = "error" if _su.get("status") == "ERROR" else "complete"
-                        _ps.update(label=f"Project run complete \u2014 {_su.get('status')}", state=_state, expanded=True)
-                        _det = _su.get("details", [])
-                        if _det:
-                            st.dataframe(pd.DataFrame(_det), use_container_width=True, hide_index=True)
-                        rule_counts.clear(); run_history.clear()
-                    except Exception as e:
-                        _ps.update(label="Project run failed", state="error", expanded=True)
-                        st.error(f"\u274c  Couldn't run the project: {e}")
-
-            div()
-            st.markdown("### Project Run History")
-            _hist = session.sql(
-                f"SELECT PROJECT_RUN_ID, BATCH_ID, DATASETS_RUN, DATASETS_SKIPPED, "
-                f"PASSED, FAILED, ERRORED, RUN_STATUS, SUCCESS_PERCENT, RUN_TIME, CREATED_TIMESTAMP "
-                f"FROM {FQN}.DQ_PROJECT_RUN_LOG WHERE PROJECT_ID = {int(_popts[_psel])} "
-                f"ORDER BY PROJECT_RUN_ID DESC LIMIT 10"
-            ).to_pandas()
-            if _hist.empty:
-                empty_state("\U0001f4dc", "No project runs yet", "Run the project to see history here.")
-            else:
-                _icons = {"SUCCESS": "\u2705", "FAILURE": "\u26a0\ufe0f", "ERROR": "\U0001f534", "NO_DATASETS": "\u2205"}
-                _default_icon = "\u2753"
-                _hist["STATUS"] = _hist["RUN_STATUS"].apply(lambda s: f"{_icons.get(str(s).upper(), _default_icon)}  {s}")
-                _hist["PASS %"] = _hist["SUCCESS_PERCENT"].apply(lambda x: f"{float(x):.1f}%" if pd.notna(x) else "\u2014")
-                _hist["RUN TIME"] = _hist["RUN_TIME"].apply(lambda x: f"{float(x):.1f}s" if pd.notna(x) else "\u2014")
-                st.dataframe(
-                    _hist[["PROJECT_RUN_ID", "BATCH_ID", "STATUS", "DATASETS_RUN", "DATASETS_SKIPPED",
-                           "PASSED", "FAILED", "ERRORED", "PASS %", "RUN TIME", "CREATED_TIMESTAMP"]],
-                    use_container_width=True, hide_index=True,
-                    column_config={
-                        "PROJECT_RUN_ID":   st.column_config.NumberColumn("Run", width=55),
-                        "BATCH_ID":         st.column_config.NumberColumn("Batch", width=70),
-                        "STATUS":           st.column_config.TextColumn("Status", width=110),
-                        "DATASETS_RUN":     st.column_config.NumberColumn("Datasets", width=75),
-                        "DATASETS_SKIPPED": st.column_config.NumberColumn("Skipped", width=70),
-                        "PASSED":           st.column_config.NumberColumn("Pass", width=55),
-                        "FAILED":           st.column_config.NumberColumn("Fail", width=55),
-                        "ERRORED":          st.column_config.NumberColumn("Err", width=55),
-                        "PASS %":           st.column_config.TextColumn("Pass %", width=70),
-                        "RUN TIME":         st.column_config.TextColumn("Run Time", width=80),
-                        "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
-                            "Timestamp", format="MMM DD, YYYY HH:mm"),
-                    },
-                )
-
-    with tab_ds:
-        if exec_ds.empty:
-            empty_state("\U0001f4e6", "No datasets found", "Create a dataset first.")
-            return
-
-        exec_opts = dict(zip(exec_ds["DATASET_NAME"], exec_ds["DATASET_ID"]))
-        sel_ds = st.selectbox("Select Dataset", list(exec_opts.keys()))
-        sel_id = int(exec_opts[sel_ds])
-        total_r, active_r, sev_dist = rule_counts(sel_id)
-
-        st.markdown("## Pre-flight Check")
-        for ok, msg_ok, msg_fail in [
-            (active_r > 0, f"{active_r} active rules ready", "No active rules \u2014 configure rules first"),
-            (total_r > 0, f"{total_r} total rules configured", "Add at least one rule"),
-        ]:
-            cls = "preflight-ok" if ok else "preflight-fail"
-            icon = "\u2705" if ok else "\u274c"
-            st.markdown(
-                f'<div class="preflight-item {cls}">{icon}  {msg_ok if ok else msg_fail}</div>',
-                unsafe_allow_html=True)
-
-        if not sev_dist.empty:
-            sev_colors = {"CRITICAL": "#F85149", "HIGH": "#FFA657", "MEDIUM": "#D29922", "LOW": "#3FB950"}
-            parts = "  ".join(
-                f'<span style="color:{sev_colors.get(str(r["SEVERITY"]).upper(),"#8B949E")};'
-                f'font-weight:700">{r["SEVERITY"]}: {int(r["C"])}</span>'
-                for _, r in sev_dist.iterrows()
-            )
-            st.markdown(f'<div class="preflight-item preflight-ok">\U0001f3f7\ufe0f  {parts}</div>',
-                        unsafe_allow_html=True)
-
-        div()
-        col_ctrl, col_hist = st.columns([4, 6])
-
-        with col_ctrl:
-            st.markdown("## Execution Settings")
-            parallel = st.slider("Parallel Jobs", 1, 10, 2, key="exec_parallel")
-            scope_choice = st.radio(
-                "Run Scope", ["All active rules", "Selected rules", "Retry last failed"],
-                horizontal=True, key="exec_scope")
-            rule_ids_param = None
-            if scope_choice == "Selected rules":
-                _ar = session.sql(
-                    f"SELECT RULE_CONFIG_ID, EXPECTATION_NAME, COALESCE(COLUMN_NAME,'') AS COLUMN_NAME "
-                    f"FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID = {sel_id} AND IS_ACTIVE = TRUE "
-                    f"ORDER BY RULE_CONFIG_ID"
-                ).to_pandas()
-                _opts = {f"#{int(r.RULE_CONFIG_ID)} \u00b7 {r.EXPECTATION_NAME}"
-                         + (f" ({r.COLUMN_NAME})" if r.COLUMN_NAME else ""): int(r.RULE_CONFIG_ID)
-                         for r in _ar.itertuples()}
-                _picked = st.multiselect("Rules to run", list(_opts.keys()), key="exec_rule_pick")
-                rule_ids_param = ",".join(str(_opts[p]) for p in _picked) if _picked else None
-                if not _picked:
-                    st.warning("Pick at least one rule, or switch scope to 'All active rules'.")
-            elif scope_choice == "Retry last failed":
-                _ff = session.sql(
-                    f"SELECT DISTINCT RULE_CONFIG_ID FROM {FQN}.DQ_RULE_RESULTS "
-                    f"WHERE DATASET_ID = {sel_id} AND IS_SUCCESS = FALSE "
-                    f"AND DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RULE_RESULTS WHERE DATASET_ID = {sel_id})"
-                ).to_pandas()
-                _failed_ids = [int(x) for x in _ff["RULE_CONFIG_ID"].tolist()]
-                if _failed_ids:
-                    rule_ids_param = ",".join(str(i) for i in _failed_ids)
-                    st.info(f"Will re-run {len(_failed_ids)} failed rule(s): {rule_ids_param}")
-                else:
-                    st.success("No failed rules in the last run \u2014 nothing to retry.")
-
-            if active_r == 0:
-                st.button("\U0001f680  Execute", disabled=True, use_container_width=True)
-                st.warning("\u26a0\ufe0f  Configure active rules before executing.")
-            else:
-                if st.button("\U0001f680  Run DQ Rules", use_container_width=True,
-                             type="primary", key="exec_run_btn"):
-                    with st.status(f"Running {active_r} rules for {sel_ds}\u2026",
-                                   expanded=True) as status:
-                        try:
-                            st.write("\U0001f4e5  Fetching active rules\u2026")
-                            st.write(f"\U0001f9f5  Distributing across {parallel} parallel job(s)\u2026")
-                            if rule_ids_param:
-                                st.write(f"\U0001f3af  Scope: selective ({rule_ids_param})")
-                                result = int(session.call(
-                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel, rule_ids_param))
-                            else:
-                                result = int(session.call(
-                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel))
-                            run_history.clear(); rule_counts.clear()
-                            if result == 200:
-                                st.write("\u2705  All rules passed.")
-                                status.update(label="Complete \u2014 all rules passed",
-                                              state="complete", expanded=False)
-                                st.session_state["_toast_msg"] = "DQ run complete \u2014 all rules passed"
-                            elif result == 300:
-                                st.write("\u26a0\ufe0f  Some rules failed \u2014 open **Rule Results** for details.")
-                                status.update(label="Complete \u2014 some failures",
-                                              state="complete", expanded=False)
-                                st.session_state["_toast_msg"] = "DQ run complete \u2014 some rules failed"
-                            else:
-                                st.write(f"\U0001f534  One or more rules **errored** (code {result}).")
-                                status.update(label=f"Execution error (code {result})",
-                                              state="error", expanded=True)
-                            if result in (200, 300):
-                                st.rerun()
-                        except Exception as e:
-                            status.update(label="Execution failed", state="error", expanded=True)
-                            st.error(f"\u274c  Couldn't run the DQ procedure: {e}")
-
-        with col_hist:
-            st.markdown("## Run History")
-            hist_df = run_history(sel_id)
-            if hist_df.empty:
-                empty_state("\u23f1\ufe0f", "No runs yet", "Execute to see history here.")
-            else:
-                status_icons = {"SUCCESS": "\u2705", "FAILURE": "\u274c", "ERROR": "\U0001f534", "PARTIAL_SUCCESS": "\u26a0\ufe0f"}
-                _fallback_icon = "\u2753"
-                hist_df["STATUS"] = hist_df["RUN_STATUS"].apply(
-                    lambda s: f"{status_icons.get(str(s).upper(), _fallback_icon)}  {s}")
-                hist_df["PASS %"] = hist_df["SUCCESS_PERCENT"].apply(
-                    lambda x: f"{float(x):.1f}%" if pd.notna(x) else "\u2014")
-                hist_df["RUN TIME"] = hist_df["RUN_TIME"].apply(
-                    lambda x: f"{float(x):.1f}s" if pd.notna(x) else "\u2014")
-                st.dataframe(
-                    style_table(hist_df[["DATASET_RUN_ID", "STATUS", "EVALUATED_EXPECTATIONS",
-                              "SUCCESSFULL_EXPECTATIONS", "UNSUCCESSFULL_EXPECTATIONS",
-                              "PASS %", "RUN TIME", "CREATED_TIMESTAMP"]]),
-                    use_container_width=True, hide_index=True,
-                    column_config={
-                        "DATASET_RUN_ID":              st.column_config.NumberColumn("Run ID", width=70),
-                        "STATUS":                      st.column_config.TextColumn("Status", width=120),
-                        "EVALUATED_EXPECTATIONS":      st.column_config.NumberColumn("Total", width=60),
-                        "SUCCESSFULL_EXPECTATIONS":    st.column_config.NumberColumn("Passed", width=65),
-                        "UNSUCCESSFULL_EXPECTATIONS":  st.column_config.NumberColumn("Failed", width=65),
-                        "PASS %":                      st.column_config.TextColumn("Pass %", width=70),
-                        "RUN TIME":                    st.column_config.TextColumn("Run Time", width=80),
-                        "CREATED_TIMESTAMP":           st.column_config.DatetimeColumn(
-                            "Timestamp", format="MMM DD, YYYY HH:mm"),
-                    },
-                )
-*
-¡äõŸ 41e40367d2cbd2c20cf07f76feed772a
 ¬<
 app/pages/library.py˝;# Rule Library page: reusable rule templates, rule sets, usage and template sync
 # Co-authored with CoCo
@@ -2812,103 +3573,6 @@ n
 app/shared/__init__.py(# DQ Framework shared utilities package
 *
 ¡äõŸ e1fb6f8e54f1483ff3888ccdee1a45eb
-Ï
-app/shared/charts.pyß# Altair chart helpers for DQ Framework dashboard (dark theme)
-# Co-authored with CoCo
-
-import altair as alt
-import pandas as pd
-
-_AXIS = dict(labelColor="#8B949E", titleColor="#8B949E",
-             gridColor="#21262D", domainColor="#30363D")
-
-
-def _alt_base(chart):
-    return (chart.properties(background="transparent")
-                 .configure_view(strokeWidth=0)
-                 .configure_axis(**_AXIS)
-                 .configure_legend(labelColor="#8B949E", titleColor="#8B949E"))
-
-
-def chart_passfail(df: pd.DataFrame, cat_col: str, height: int = 260):
-    melted = df.melt(id_vars=[cat_col], value_vars=["Passed", "Failed"],
-                     var_name="Result", value_name="Count")
-    chart = (
-        alt.Chart(melted)
-        .mark_bar(cornerRadiusEnd=3, height=14)
-        .encode(
-            x=alt.X("Count:Q", title=None, stack=None),
-            y=alt.Y(f"{cat_col}:N", sort="-x", title=None,
-                    axis=alt.Axis(labelColor="#E6EDF3", labelFontSize=12, labelLimit=180)),
-            yOffset="Result:N",
-            color=alt.Color("Result:N",
-                            scale=alt.Scale(domain=["Passed", "Failed"],
-                                            range=["#3FB950", "#F85149"]),
-                            legend=alt.Legend(orient="top", title=None)),
-            tooltip=[alt.Tooltip(f"{cat_col}:N"), "Result:N", "Count:Q"],
-        )
-        .properties(height=height)
-    )
-    return _alt_base(chart)
-
-
-def chart_donut(df: pd.DataFrame, cat_col: str, val_col: str,
-                palette: dict | None = None, height: int = 260):
-    enc_color = alt.Color(f"{cat_col}:N", legend=alt.Legend(orient="right", title=None))
-    if palette:
-        cats = list(df[cat_col].astype(str))
-        _cycle = ["#F15A22", "#58A6FF", "#3FB950", "#BC8CFF", "#FFA657",
-                  "#FF7B72", "#79C0FF", "#D29922", "#39D353", "#FF4D6A"]
-        rng, used = [], set(palette.values())
-        ci = 0
-        for c in cats:
-            col = palette.get(c)
-            if not col:
-                while ci < len(_cycle) and _cycle[ci] in used:
-                    ci += 1
-                col = _cycle[ci] if ci < len(_cycle) else "#8B949E"
-                used.add(col)
-                ci += 1
-            rng.append(col)
-        enc_color = alt.Color(
-            f"{cat_col}:N",
-            scale=alt.Scale(domain=cats, range=rng),
-            legend=alt.Legend(orient="right", title=None))
-    chart = (
-        alt.Chart(df)
-        .mark_arc(innerRadius=58, outerRadius=98, cornerRadius=2)
-        .encode(
-            theta=alt.Theta(f"{val_col}:Q", stack=True),
-            color=enc_color,
-            tooltip=[alt.Tooltip(f"{cat_col}:N"), alt.Tooltip(f"{val_col}:Q")],
-        )
-        .properties(height=height)
-    )
-    return _alt_base(chart)
-
-
-def chart_grouped(df: pd.DataFrame, cat_col: str, series_cols: list,
-                  colors: list, x_title: str = "", height: int = 280):
-    melted = df.melt(id_vars=[cat_col], value_vars=series_cols,
-                     var_name="Series", value_name="Value")
-    chart = (
-        alt.Chart(melted)
-        .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
-        .encode(
-            x=alt.X(f"{cat_col}:N", title=x_title,
-                    axis=alt.Axis(labelColor="#E6EDF3", labelAngle=0, labelFontSize=12)),
-            xOffset="Series:N",
-            y=alt.Y("Value:Q", title=None),
-            color=alt.Color("Series:N",
-                            scale=alt.Scale(domain=series_cols, range=colors),
-                            legend=alt.Legend(orient="top", title=None)),
-            tooltip=[alt.Tooltip(f"{cat_col}:N"), "Series:N", "Value:Q"],
-        )
-        .properties(height=height)
-    )
-    return _alt_base(chart)
-*
-¡äõŸ bbbc7e78dc95793900406b58b63046b3
 ˚
 app/shared/db.py∫# Shared database connection and Snowflake helper functions for DQ Framework
 # Co-authored with CoCo
@@ -2999,178 +3663,6 @@ def get_tables(db, schema):
     return sorted(df[df.columns[1]].tolist())
 *
 ¡äõŸ c945855471ae47dffc933ffa1354d424
-ﬁ3
-app/shared/helpers.pyò3# Shared UI helper functions for the DQ Framework Streamlit app
-# Co-authored with CoCo
-
-import html
-
-import streamlit as st
-import pandas as pd
-
-
-def sev_badge(s: str) -> str:
-    icons = {"CRITICAL": "\U0001f534", "HIGH": "\U0001f7e0", "MEDIUM": "\U0001f7e1", "LOW": "\U0001f7e2"}
-    cls = {"CRITICAL": "sev-critical", "HIGH": "sev-high",
-           "MEDIUM": "sev-medium", "LOW": "sev-low"}
-    s = (s or "").upper()
-    icon = icons.get(s, "\u26aa")
-    badge_cls = cls.get(s, "sev-low")
-    return f'<span class="sev-badge {badge_cls}">{icon} {s}</span>'
-
-
-def empty_state(icon: str, title: str, desc: str = "", action: str = "") -> None:
-    action_html = (f'<div style="margin-top:.75rem;font-size:.8rem;color:var(--ta-orange);'
-                   f'font-weight:600">{action}</div>') if action else ""
-    st.markdown(
-        f'<div class="empty-state"><div class="empty-state-icon">{icon}</div>'
-        f'<div class="empty-state-title">{title}</div>'
-        f'<div class="empty-state-desc">{desc}</div>{action_html}</div>',
-        unsafe_allow_html=True,
-    )
-
-
-def page_header(title: str, sub: str = "") -> None:
-    sub_html = f'<div class="page-sub">{sub}</div>' if sub else ""
-    st.markdown(
-        f'<div class="page-header"><div>'
-        f'<div class="page-title"><h1>{title}</h1></div>{sub_html}'
-        f'</div></div>',
-        unsafe_allow_html=True,
-    )
-
-
-def sticky_header(breadcrumb: str, sub: str = "", link: tuple[str, str] | None = None) -> None:
-    """link: optional (label, url) shown as a subtle external link at the right of the header."""
-    sub_html = f'<div class="sh-sub">{sub}</div>' if sub else ""
-    link_html = ""
-    if link:
-        label, url = (html.escape(x, quote=True) for x in link)
-        link_html = (f'<a class="sh-link" href="{url}" target="_blank" rel="noopener noreferrer">'
-                     f'{label}<span class="sh-link-icon">&#8599;</span></a>')
-    if "&rsaquo;" in breadcrumb:
-        parent, _, leaf = breadcrumb.rpartition("&rsaquo;")
-        crumb_html = f'{parent}&rsaquo; <span class="sh-page">{leaf.strip()}</span>'
-    else:
-        crumb_html = f'<span class="sh-page">{breadcrumb}</span>'
-    st.markdown(
-        f'<div class="sticky-header">'
-        f'  <div class="sh-top">'
-        f'    <span class="sh-breadcrumb">{crumb_html}</span>'
-        f'    <span class="sh-right">{link_html}<span class="sh-brand">Tiger Analytics</span></span>'
-        f'  </div>'
-        f'  {sub_html}'
-        f'</div>',
-        unsafe_allow_html=True,
-    )
-
-
-def render_stepper(project_name: str, dataset_name: str, rule_count) -> None:
-    st.markdown(
-        f'''<div class="stepper">
-          <div class="step done"><div class="step-num">\u2713</div>
-            <div class="step-info"><div class="step-name">Project</div>
-              <div class="step-sub">{project_name}</div></div></div>
-          <div class="step-connector"></div>
-          <div class="step done"><div class="step-num">\u2713</div>
-            <div class="step-info"><div class="step-name">Dataset</div>
-              <div class="step-sub">{dataset_name}</div></div></div>
-          <div class="step-connector"></div>
-          <div class="step active"><div class="step-num">3</div>
-            <div class="step-info"><div class="step-name">Rule Config</div>
-              <div class="step-sub">{rule_count} rules</div></div></div>
-        </div>''', unsafe_allow_html=True)
-
-
-def pct_bar(pct: float, color: str = "#F15A22", show_label: bool = False) -> str:
-    label = (f'<span style="font-size:.7rem;color:{color};font-weight:700;'
-             f'margin-top:2px">{pct:.0f}%</span>') if show_label else ""
-    return (f'<div class="progress-wrap">'
-            f'<div class="progress-fill" '
-            f'style="width:{min(pct, 100):.1f}%;background:{color}"></div>'
-            f'</div>{label}')
-
-
-def div() -> None:
-    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
-
-
-def flush_toast() -> None:
-    msg = st.session_state.pop("_toast_msg", None)
-    if msg:
-        st.toast(msg, icon="\u2705")
-
-
-def dialog(title: str):
-    deco = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
-    return deco(title) if deco else (lambda fn: fn)
-
-
-def search_df(df: pd.DataFrame, term: str) -> pd.DataFrame:
-    if not term:
-        return df
-    mask = df.apply(
-        lambda r: r.astype(str).str.contains(term, case=False, na=False)
-    ).any(axis=1)
-    return df[mask]
-
-
-def paginate(df: pd.DataFrame, key: str, page_size: int = 12) -> pd.DataFrame:
-    total = len(df)
-    if total <= page_size:
-        return df
-    pages = (total + page_size - 1) // page_size
-    pg_key = f"_pg_{key}"
-    cur = min(st.session_state.get(pg_key, 1), pages)
-    c_prev, c_mid, c_next = st.columns([1, 3, 1])
-    with c_prev:
-        if st.button("\u2039 Prev", key=f"prev_{key}", use_container_width=True, disabled=cur <= 1):
-            st.session_state[pg_key] = cur - 1
-            st.rerun()
-    with c_next:
-        if st.button("Next \u203a", key=f"next_{key}", use_container_width=True, disabled=cur >= pages):
-            st.session_state[pg_key] = cur + 1
-            st.rerun()
-    st.session_state[pg_key] = cur
-    start, end = (cur - 1) * page_size, (cur - 1) * page_size + page_size
-    with c_mid:
-        st.markdown(
-            f"<div style='text-align:center;color:var(--c-text-sub);font-size:.8rem;"
-            f"padding-top:.45rem'>Page {cur} of {pages} \u00b7 rows {start+1}\u2013{min(end, total)} of {total}</div>",
-            unsafe_allow_html=True)
-    return df.iloc[start:end]
-
-
-_SEV_FG = {"CRITICAL": "#F85149", "HIGH": "#FFA657", "MEDIUM": "#D29922", "LOW": "#3FB950"}
-
-
-def style_table(df: pd.DataFrame):
-    def _status(s):
-        out = []
-        for v in s:
-            t = str(v).upper()
-            if "PASS" in t or "SUCCESS" in t or "COMPLETE" in t:
-                out.append("color:#3FB950;font-weight:700")
-            elif "FAIL" in t or "ERROR" in t:
-                out.append("color:#F85149;font-weight:700")
-            elif "PARTIAL" in t:
-                out.append("color:#D29922;font-weight:700")
-            else:
-                out.append("")
-        return out
-
-    def _sev(s):
-        return [f"color:{_SEV_FG.get(str(v).upper(), '#8B949E')};font-weight:700" for v in s]
-
-    sty = df.style
-    for col in ("STATUS", "RESULT"):
-        if col in df.columns:
-            sty = sty.apply(_status, subset=[col])
-    if "SEVERITY" in df.columns:
-        sty = sty.apply(_sev, subset=["SEVERITY"])
-    return sty
-*
-¡äõŸ 9070191d420f4c85b4816b57e71e089a
 Å
 -dq_native_app/app/streamlit/pages/__init__.py$# DQ Framework page modules package
 *
@@ -7021,423 +7513,8 @@ def page():
         st.altair_chart(_alt_base(line), use_container_width=True)
 *
 ¡äõŸ 4dc31b2717c783d1176a24a4b3752b7b
-ÍØ
-app/shared/style.py•Ø# CSS injection and font loading for the DQ Framework Streamlit app
-# Co-authored with CoCo
-
-import streamlit as st
-import os
-
-
-def inject_fonts():
-    candidates = ["_font_face.css"]
-    try:
-        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_font_face.css"))
-    except Exception:
-        pass
-    for _p in candidates:
-        try:
-            with open(_p, "r") as _fh:
-                st.markdown(f"<style>{_fh.read()}</style>", unsafe_allow_html=True)
-            return
-        except Exception:
-            continue
-
-
-def inject_css():
-    st.markdown("""
-<style>
-/* DQ Framework Admin ‚Äî "Neon Console" design */
-
-:root {
-  --ta-orange:       #F15A22;
-  --ta-orange-dark:  #D94E1C;
-  --ta-orange-light: #7C6DF0;
-  --ta-navy:         #13161E;
-  --c-bg:          #0D0F14;
-  --c-surface:     #13161E;
-  --c-surface2:    #1A1E29;
-  --c-surface3:    #222736;
-  --c-border:      #2A2F3F;
-  --c-border-sub:  #222736;
-  --c-text:        #E8ECF4;
-  --c-text-sub:    #8892A8;
-  --c-text-muted:  #555F77;
-  --c-accent2:     #7C6DF0;
-  --c-green:   #00E5A0;
-  --c-amber:   #F5C842;
-  --c-red:     #FF4D6A;
-  --c-blue:    #58A6FF;
-  --c-purple:  #7C6DF0;
-  --c-sev-critical: #FF4D6A;
-  --c-sev-high:     #F5C842;
-  --c-sev-medium:   #7C6DF0;
-  --c-sev-low:      #58A6FF;
-  --r-sm: 6px;  --r-md: 10px;  --r-lg: 14px;  --r-full: 9999px;
-  --sh-sm: 0 1px 3px rgba(0,0,0,.5), 0 1px 2px rgba(0,0,0,.4);
-  --sh-md: 0 4px 12px rgba(0,0,0,.6);
-  --font: 'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif;
-  --mono: var(--font);
-}
-
-html, body, [class*="css"] { font-family: var(--font) !important; color: var(--c-text) !important; }
-.stApp, .main, .main > div, [data-testid="stAppViewContainer"] > section { background: var(--c-bg) !important; }
-[data-testid="stAppViewBlockContainer"] { padding-top: 4rem !important; padding-bottom: 4rem !important; max-width: 1300px; }
-
-:root { --sidebar-w: 244px; }
-.sticky-header {
-  position: fixed; top: 0; left: 0; right: 0; z-index: 100;
-  background: rgba(13, 15, 20, 0.97); border-bottom: 1px solid var(--c-border);
-  padding: 0.6rem 1.5rem 0.6rem calc(var(--sidebar-w) + 2.5rem);
-  display: flex; flex-direction: column; gap: 2px;
-  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-}
-[data-testid="stSidebar"] { z-index: 101 !important; }
-[data-testid="stSidebarCollapseButton"], [data-testid="collapsedControl"] { display: none !important; }
-[data-testid="stSidebarNav"], [data-testid="stSidebarNavItems"], nav[data-testid="stSidebarNav"] { display: none !important; }
-[data-testid="stSidebar"] ul { display: none !important; }
-.sticky-header .sh-top { display: flex; align-items: baseline; justify-content: space-between; }
-  .sticky-header .sh-right { display: flex; align-items: baseline; gap: 1.25rem; }
-  .sticky-header .sh-link { font-size: 0.78rem; color: var(--c-text-sub) !important; text-decoration: none !important;
-    border: 1px solid var(--c-border); border-radius: 6px; padding: 3px 10px; transition: all .15s ease; }
-  .sticky-header .sh-link:hover { color: var(--c-text) !important; border-color: var(--c-blue); background: rgba(88,166,255,.08); }
-  .sticky-header .sh-link-icon { margin-left: 6px; color: var(--c-blue); }
-  .sticky-header .sh-brand { font-size: 0.7rem; color: var(--c-text-muted); letter-spacing: .04em; text-transform: uppercase; }
-.sticky-header .sh-breadcrumb { font-size: 0.78rem; color: var(--c-text-sub); font-family: var(--mono); letter-spacing: .03em; }
-.sticky-header .sh-page { color: var(--ta-orange); font-weight: 600; }
-.sticky-header .sh-sub { font-size: 0.68rem; color: var(--c-text-muted); margin-top: 1px; }
-
-[data-testid="stSidebar"] { background: var(--ta-navy) !important; border-right: 1px solid #2D333B !important; }
-[data-testid="stSidebar"] > div:first-child { border-top: 4px solid var(--ta-orange) !important; padding-top: 0 !important; }
-[data-testid="stSidebarNav"] { display: none !important; }
-[data-testid="stSidebarHeader"] { display: none !important; }
-[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 0 !important; }
-[data-testid="stSidebar"] .stMarkdown, [data-testid="stSidebar"] .stRadio label,
-[data-testid="stSidebar"] .stRadio div[role="radiogroup"] label,
-[data-testid="stSidebar"] .stRadio div[role="radiogroup"] label p,
-[data-testid="stSidebar"] .stCaption, [data-testid="stSidebar"] .stText { color: #E6EDF3 !important; }
-
-h1 { font-size: 1.75rem !important; font-weight: 700 !important; letter-spacing: -.02em !important; color: var(--c-text) !important; margin-bottom: .25rem !important; line-height: 1.2 !important; }
-h2 { font-size: 1.15rem !important; font-weight: 600 !important; color: var(--c-text) !important; margin: 1.75rem 0 .75rem !important; letter-spacing: -.01em !important; }
-h3 { font-size: .9rem !important; font-weight: 600 !important; color: var(--c-text-sub) !important; text-transform: uppercase !important; letter-spacing: .08em !important; margin: 1.5rem 0 .5rem !important; }
-
-.stButton > button { background: var(--c-surface2) !important; color: var(--c-text) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; font-family: var(--font) !important; font-weight: 600 !important; font-size: .875rem !important; padding: .55rem 1.25rem !important; transition: background .15s, border-color .15s, box-shadow .15s !important; box-shadow: var(--sh-sm) !important; }
-.stButton > button:hover { background: var(--c-surface) !important; border-color: var(--ta-orange) !important; box-shadow: 0 0 0 3px rgba(241,90,34,.15) !important; }
-.stButton > button[kind="primary"] { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; color: #001018 !important; font-weight: 700 !important; }
-.stButton > button[kind="primary"]:hover { background: var(--ta-orange-dark) !important; border-color: var(--ta-orange-dark) !important; color: #001018 !important; box-shadow: 0 0 0 3px rgba(241,90,34,.25) !important; }
-.stDownloadButton > button { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; color: #001018 !important; border-radius: var(--r-md) !important; font-weight: 700 !important; }
-.stDownloadButton > button:hover { background: var(--ta-orange-dark) !important; border-color: var(--ta-orange-dark) !important; }
-
-.stTextInput div[data-baseweb="base-input"], .stTextInput div[data-baseweb="input"],
-.stNumberInput div[data-baseweb="base-input"], .stNumberInput div[data-baseweb="input"],
-.stTextArea div[data-baseweb="base-input"], .stTextArea div[data-baseweb="textarea"],
-.stSelectbox div[data-baseweb="select"] > div:first-child,
-.stMultiSelect div[data-baseweb="select"] > div:first-child { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; overflow: hidden !important; }
-.stTextInput input, .stNumberInput input, .stTextArea textarea { background: transparent !important; border: none !important; color: var(--c-text) !important; font-family: var(--font) !important; font-size: .875rem !important; }
-.stSelectbox div[data-baseweb="select"], .stMultiSelect div[data-baseweb="select"] { background: transparent !important; }
-.stTextInput div[data-baseweb="base-input"]:focus-within, .stTextInput div[data-baseweb="input"]:focus-within,
-.stNumberInput div[data-baseweb="base-input"]:focus-within, .stTextArea div[data-baseweb="base-input"]:focus-within,
-.stSelectbox div[data-baseweb="select"] > div:first-child:focus-within,
-.stMultiSelect div[data-baseweb="select"] > div:first-child:focus-within { border-color: var(--ta-orange) !important; box-shadow: 0 0 0 3px rgba(241,90,34,.15) !important; }
-.stSelectbox [data-baseweb="popover"], .stMultiSelect [data-baseweb="popover"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
-label, .stSelectbox label, .stTextInput label, .stTextArea label, .stMultiSelect label, .stNumberInput label { font-size: .8125rem !important; font-weight: 600 !important; color: var(--c-text-sub) !important; letter-spacing: .02em !important; margin-bottom: 4px !important; }
-
-[data-testid="stMetric"] { background: var(--c-surface) !important; border: 1px solid var(--c-border) !important; border-top: 2px solid var(--ta-orange) !important; border-radius: var(--r-lg) !important; padding: 1.25rem 1.5rem !important; box-shadow: var(--sh-sm) !important; }
-[data-testid="stMetricLabel"] { font-size: .7rem !important; font-weight: 600 !important; color: var(--c-text-muted) !important; font-family: var(--mono) !important; text-transform: uppercase !important; letter-spacing: .1em !important; }
-[data-testid="stMetricValue"] { font-size: 1.9rem !important; font-weight: 600 !important; font-family: var(--mono) !important; color: var(--c-text) !important; line-height: 1.1 !important; }
-[data-testid="stMetricDelta"] svg { display: none !important; }
-[data-testid="stMetricDelta"] > div { font-size: .8rem !important; font-weight: 600 !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+1) [data-testid="stMetric"] { border-top-color: #F15A22 !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+2) [data-testid="stMetric"] { border-top-color: #7C6DF0 !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+3) [data-testid="stMetric"] { border-top-color: #00E5A0 !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+4) [data-testid="stMetric"] { border-top-color: #F5C842 !important; }
-[data-testid="stDataFrame"] > div { background: var(--c-surface) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-lg) !important; overflow: hidden !important; box-shadow: var(--sh-sm) !important; }
-[data-testid="stDataFrame"] table { background: transparent !important; }
-[data-testid="stDataFrame"] th { background: var(--c-surface2) !important; color: var(--c-text-sub) !important; font-size: .75rem !important; font-weight: 600 !important; text-transform: uppercase !important; letter-spacing: .06em !important; border-bottom: 1px solid var(--c-border) !important; padding: .625rem .875rem !important; }
-[data-testid="stDataFrame"] td { background: transparent !important; color: var(--c-text) !important; font-size: .875rem !important; border-bottom: 1px solid var(--c-border-sub) !important; padding: .6rem .875rem !important; }
-[data-testid="stDataFrame"] tr:hover td { background: rgba(241,90,34,.04) !important; }
-
-[data-testid="stAlert"] { border-radius: var(--r-md) !important; border: 1px solid !important; font-size: .875rem !important; }
-.stInfo { background: rgba(88,166,255,.07) !important; border-color: rgba(88,166,255,.3) !important; color: var(--c-blue) !important; }
-.stSuccess { background: rgba(63,185,80,.07) !important; border-color: rgba(63,185,80,.3) !important; color: var(--c-green) !important; }
-.stWarning { background: rgba(210,153,34,.10) !important; border-color: rgba(210,153,34,.4) !important; color: var(--c-amber) !important; }
-.stError { background: rgba(248,81,73,.07) !important; border-color: rgba(248,81,73,.3) !important; color: var(--c-red) !important; }
-
-.stTabs [data-baseweb="tab-list"] { background: transparent !important; border-bottom: 1px solid var(--c-border) !important; gap: .25rem !important; }
-.stTabs [data-baseweb="tab"] { background: transparent !important; border-radius: var(--r-sm) var(--r-sm) 0 0 !important; color: var(--c-text-sub) !important; font-weight: 600 !important; font-size: .875rem !important; padding: .625rem 1rem !important; border: none !important; transition: color .15s !important; }
-.stTabs [aria-selected="true"] { color: var(--ta-orange) !important; background: var(--c-surface) !important; border-bottom: 2px solid var(--ta-orange) !important; }
-.stTabs [data-baseweb="tab-highlight"] { background-color: var(--ta-orange) !important; }
-.stTabs [data-baseweb="tab-border"] { background-color: transparent !important; }
-
-[data-testid="stExpander"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
-[data-testid="stExpander"] summary { font-weight: 600 !important; color: var(--c-text-sub) !important; font-size: .875rem !important; }
-.stCode, .stCodeBlock, [data-testid="stCode"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; font-family: var(--mono) !important; font-size: .8125rem !important; }
-
-.stCheckbox label { color: var(--c-text) !important; font-size: .875rem !important; font-weight: 500 !important; }
-hr { border-color: var(--c-border) !important; margin: 1.5rem 0 !important; }
-.stSpinner > div { border-top-color: var(--ta-orange) !important; }
-.stCaption, small, .caption { color: var(--c-text-sub) !important; font-size: .8125rem !important; }
-.stSlider [data-baseweb="slider"] [role="slider"] { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; }
-a { color: var(--ta-orange) !important; }
-
-.stRadio > div { gap: .125rem !important; }
-.stRadio label { display: flex !important; align-items: center !important; gap: .625rem !important; padding: .55rem .875rem !important; border-radius: var(--r-md) !important; cursor: pointer !important; color: rgba(230,237,243,.65) !important; font-weight: 500 !important; font-size: .9rem !important; transition: background .12s, color .12s !important; }
-.stRadio label:hover { background: rgba(241,90,34,.12) !important; color: #FFFFFF !important; }
-.stRadio label:has(input:checked) { background: rgba(241,90,34,.18) !important; color: var(--ta-orange-light) !important; }
-.stRadio [data-testid="stMarkdownContainer"] input[type="radio"] { display: none !important; }
-
-.nav-section-label { font-size: 9px; letter-spacing: 2px; text-transform: uppercase; color: var(--c-text-muted); font-family: var(--mono); font-weight: 600; padding: 0 6px; margin: 14px 0 4px; }
-section[data-testid="stSidebar"] .stButton > button { background: transparent !important; border: 1px solid transparent !important; color: rgba(230,237,243,.65) !important; justify-content: flex-start !important; text-align: left !important; font-weight: 500 !important; font-size: .9rem !important; padding: .5rem .75rem !important; box-shadow: none !important; }
-section[data-testid="stSidebar"] .stButton > button:hover { background: var(--c-surface2) !important; border-color: transparent !important; color: #FFFFFF !important; box-shadow: none !important; }
-section[data-testid="stSidebar"] .stButton > button[kind="primary"] { background: rgba(241,90,34,.12) !important; border: 1px solid rgba(241,90,34,.25) !important; color: var(--ta-orange) !important; font-weight: 600 !important; }
-section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover { background: rgba(241,90,34,.18) !important; color: var(--ta-orange) !important; }
-
-[data-testid="stPopover"] > div { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
-
-.page-header { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 1.5rem; padding-bottom: 1rem; border-bottom: 1px solid var(--c-border); }
-.page-title { line-height: 1 !important; margin: 0 !important; }
-.page-sub { font-size: .875rem; color: var(--c-text-sub); margin-top: .25rem; }
-.breadcrumb { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11px; color: var(--c-text-sub); margin-bottom: .35rem; letter-spacing: .04em; }
-.breadcrumb .crumb-sep { color: var(--c-text-muted); }
-.breadcrumb .crumb-active { color: var(--ta-orange); }
-
-.stepper { display: flex; align-items: center; gap: 0; background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 14px 20px; margin-bottom: 1.5rem; }
-.step { display: flex; align-items: center; flex-shrink: 0; }
-.step-num { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--c-border); color: var(--c-text-muted); display: flex; align-items: center; justify-content: center; font-family: var(--mono); font-size: 11px; font-weight: 600; flex-shrink: 0; }
-.step.done .step-num { background: var(--c-green); border-color: var(--c-green); color: #001018; }
-.step.active .step-num { background: var(--ta-orange); border-color: var(--ta-orange); color: #001018; }
-.step-info { margin-left: 10px; }
-.step-name { font-size: 12px; font-weight: 600; color: var(--c-text-sub); font-family: var(--mono); }
-.step.done .step-name, .step.active .step-name { color: var(--c-text); }
-.step-sub { font-size: 10px; color: var(--c-text-muted); margin-top: 1px; }
-.step-connector { flex: 1; height: 1px; background: var(--c-border); margin: 0 14px; min-width: 24px; }
-
-.card { background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 1.5rem; box-shadow: var(--sh-sm); margin-bottom: 1rem; }
-.card-title { font-size: .75rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--c-text-sub); margin-bottom: 1rem; display: flex; align-items: center; gap: .5rem; }
-
-.sev-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: var(--r-full); font-size: .75rem; font-weight: 700; letter-spacing: .04em; }
-.sev-critical { background: rgba(248,81,73,.15); color: var(--c-sev-critical); }
-.sev-high { background: rgba(255,166,87,.15); color: var(--c-sev-high); }
-.sev-medium { background: rgba(210,153,34,.15); color: var(--c-sev-medium); }
-.sev-low { background: rgba(63,185,80,.15); color: var(--c-sev-low); }
-
-.status-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: var(--r-full); font-size: .75rem; font-weight: 700; }
-.status-active { background: rgba(63,185,80,.12); color: var(--c-green); }
-.status-inactive { background: rgba(139,148,158,.12); color: var(--c-text-sub); }
-
-.empty-state { text-align: center; padding: 3rem 1.5rem; color: var(--c-text-sub); }
-.empty-state-icon { font-size: 2.5rem; margin-bottom: .75rem; }
-.empty-state-title { font-weight: 700; color: var(--c-text); margin-bottom: .5rem; font-size: 1rem; }
-.empty-state-desc { font-size: .875rem; color: var(--c-text-sub); }
-
-.info-item { display: flex; justify-content: space-between; align-items: center; padding: .625rem 0; border-bottom: 1px solid var(--c-border-sub); font-size: .875rem; }
-.info-label { color: var(--c-text-sub); font-weight: 500; }
-.info-value { color: var(--c-text); font-weight: 600; font-family: var(--mono); font-size: .8125rem; }
-
-.preflight-item { display: flex; align-items: center; gap: .75rem; padding: .75rem 1rem; border-radius: var(--r-md); background: var(--c-surface2); border: 1px solid var(--c-border-sub); font-size: .875rem; margin-bottom: .5rem; }
-.preflight-ok { border-left: 3px solid var(--c-green) !important; }
-.preflight-warn { border-left: 3px solid var(--c-amber) !important; }
-.preflight-fail { border-left: 3px solid var(--c-red) !important; }
-
-.progress-wrap { background: var(--c-border); border-radius: var(--r-full); height: 8px; overflow: hidden; margin-top: .5rem; }
-.progress-fill { height: 100%; border-radius: var(--r-full); transition: width .6s ease; }
-
-.recon-check-card { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 1.25rem 1.5rem; margin-bottom: .75rem; transition: border-color .2s; }
-.recon-pass { border-left: 4px solid var(--c-green) !important; }
-.recon-fail { border-left: 4px solid var(--c-red) !important; }
-.recon-counts { display: flex; gap: 2rem; align-items: center; margin-top: .5rem; flex-wrap: wrap; }
-.recon-count-item { display: flex; flex-direction: column; gap: .125rem; }
-.recon-count-value { font-size: 1.5rem; font-weight: 800; font-family: var(--mono); color: var(--c-text); }
-.recon-count-label { font-size: .7rem; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--c-text-sub); }
-.recon-delta-pos { color: var(--c-red); font-weight: 700; }
-.recon-delta-zero { color: var(--c-green); font-weight: 700; }
-
-.sql-block { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-md); padding: 1rem 1.25rem; font-family: var(--mono); font-size: .78rem; color: #A5D6FF; line-height: 1.65; white-space: pre-wrap; overflow-x: auto; max-height: 380px; overflow-y: auto; }
-.sql-keyword { color: #FF7B72; }
-
-.brand-logo { padding: 1rem 1rem 0; }
-.brand-logo img { width: 140px; max-width: 100%; height: auto; display: block; }
-.sidebar-logo { padding: 1.25rem 1rem .875rem; border-bottom: 1px solid rgba(255,255,255,.08); margin-bottom: .5rem; }
-.logo-badge { display: flex; align-items: center; gap: 10px; }
-.logo-icon { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; background: linear-gradient(135deg, var(--ta-orange), var(--c-purple)); display: flex; align-items: center; justify-content: center; font-size: 16px; }
-.logo-text { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--c-text); letter-spacing: .5px; }
-.logo-sub { font-size: 10px; color: var(--c-text-muted); font-family: var(--mono); letter-spacing: 1px; margin-top: 2px; }
-.ta-brand-label { font-size: .6rem; font-weight: 700; color: var(--ta-orange); text-transform: uppercase; letter-spacing: .14em; margin-bottom: 1px; }
-.sidebar-logo-title { font-size: 1rem; font-weight: 800; color: #E6EDF3; letter-spacing: -.02em; }
-.sidebar-logo-sub { font-size: .7rem; color: rgba(139,148,158,.75); text-transform: uppercase; letter-spacing: .1em; margin-top: 2px; }
-
-.connection-pill { display: flex; align-items: center; gap: 8px; background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: 6px; padding: 8px 10px; margin: 1rem .5rem .5rem; }
-.conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--c-green); box-shadow: 0 0 6px var(--c-green); flex-shrink: 0; }
-
-.stat-row { display: flex; gap: .5rem; align-items: center; font-size: .8125rem; color: rgba(139,148,158,.85); margin-top: .25rem; }
-.stat-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
-
-.section-divider { height: 1px; background: var(--c-border); margin: 1.75rem 0; }
-
-.ta-sidebar-footer { padding: .875rem 1rem; border-top: 1px solid rgba(255,255,255,.06); }
-</style>
-""", unsafe_allow_html=True)
-*
-ªáõŸ 803c18af3632bc166b55af0ca2343b9f
-π-
-app/streamlit_app.pyÙ,# DQ Framework multi-page Streamlit app entry point
-
-import streamlit as st
-import sys
-import os
-
-# Ensure app directory is on the import path for shared/ and pages/
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-st.set_page_config(
-    page_title="DQ Framework",
-    page_icon="\U0001f3af",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-# ‚îÄ‚îÄ Inject fonts + CSS ‚îÄ‚îÄ
-from shared.style import inject_fonts, inject_css
-inject_fonts()
-inject_css()
-
-# ‚îÄ‚îÄ Import pages ‚îÄ‚îÄ
-from pages.home import page as home_page
-from pages.projects import page as projects_page
-from pages.datasets import page as datasets_page
-from pages.rules import page as rules_page
-from pages.library import page as library_page
-from pages.jobs import page as jobs_page
-from pages.results import page as results_page
-from pages.reconciliation import page as recon_page
-from pages.schedules import page as schedules_page
-
-# ‚îÄ‚îÄ Page registry ‚îÄ‚îÄ
-PAGE_MAP = {
-    "\U0001f3e0 Home": home_page,
-    "\U0001f4c1 Projects": projects_page,
-    "\U0001f4e6 Datasets": datasets_page,
-    "\u2699\ufe0f Rules": rules_page,
-    "\U0001f4da Rule Library": library_page,
-    "\U0001f680 Jobs": jobs_page,
-    "\U0001f4ca Results": results_page,
-    "\U0001f504 Reconciliation": recon_page,
-    "\u23f0 Schedules": schedules_page,
-}
-
-# Grouped navigation definition
-NAV_GROUPS = [
-    ("", ["\U0001f3e0 Home"]),
-    ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules",
-                       "\U0001f4da Rule Library"]),
-    ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
-    ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
-]
-
-# ‚îÄ‚îÄ Sidebar ‚îÄ‚îÄ
-with st.sidebar:
-    # Brand logo (assets/tiger_analytics_logo.png) above the app badge; falls back to text
-    _logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "tiger_analytics_logo.png")
-    _logo_html = '<div class="logo-sub">Tiger Analytics</div>'
-    if os.path.exists(_logo_path):
-        import base64
-        with open(_logo_path, "rb") as _fh:
-            _logo_b64 = base64.b64encode(_fh.read()).decode()
-        _logo_html = ""
-        st.markdown(f'<div class="brand-logo"><img src="data:image/png;base64,{_logo_b64}" '
-                    f'alt="Tiger Analytics"></div>', unsafe_allow_html=True)
-    st.markdown(f"""
-    <div class="sidebar-logo">
-      <div class="logo-badge">
-        <div class="logo-icon">\U0001f6e1</div>
-        <div>
-          <div class="logo-text">DATA QUALITY APP</div>
-          {_logo_html}
-        </div>
-      </div>
-    </div>""", unsafe_allow_html=True)
-
-    # Initialize page state
-    if "page" not in st.session_state:
-        st.session_state.page = "\U0001f3e0 Home"
-
-    # Grouped button navigation
-    for _grp_label, _items in NAV_GROUPS:
-        if _grp_label:
-            st.markdown(
-                f'<div class="nav-section-label">{_grp_label}</div>',
-                unsafe_allow_html=True,
-            )
-        for _item in _items:
-            _active = st.session_state.page == _item
-            if st.button(
-                _item,
-                key=f"nav_{_item}",
-                use_container_width=True,
-                type="primary" if _active else "secondary",
-            ):
-                st.session_state.page = _item
-                st.rerun()
-
-    # Quick-stats strip
-    from shared.db import session, FQN
-    try:
-        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
-        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
-        ra = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
-        ).to_pandas()["C"][0])
-        st.markdown(f"""
-        <div style="padding:.75rem 1rem;border-top:1px solid rgba(255,255,255,.07);margin-top:1rem">
-          <div class="stat-row"><span class="stat-dot" style="background:#F15A22"></span> {p} Projects</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#00E5A0"></span> {d} Datasets</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#7C6DF0"></span> {ra} Active Rules</div>
-        </div>""", unsafe_allow_html=True)
-    except Exception:
-        pass
-
-    # Connection pill
-    try:
-        user = session.sql("SELECT CURRENT_USER()").collect()[0][0]
-        role = session.sql("SELECT CURRENT_ROLE()").collect()[0][0]
-        wh = session.sql("SELECT CURRENT_WAREHOUSE()").collect()[0][0]
-        st.markdown(f"""
-        <div class="connection-pill">
-          <span class="conn-dot"></span>
-          <div>
-            <div style="color:var(--c-text-sub);font-size:11px;font-family:var(--mono)">SNOWFLAKE</div>
-            <div style="font-size:10px;color:var(--c-text-muted);font-family:var(--mono)">
-              {user} &middot; {role} &middot; {wh}
-            </div>
-          </div>
-        </div>""", unsafe_allow_html=True)
-    except Exception:
-        pass
-
-    st.markdown("""
-    <div class="ta-sidebar-footer">
-      <span style="font-size:.65rem;color:var(--c-text-muted);font-family:var(--mono)">
-        v2.0 &middot; Neon Console
-      </span>
-    </div>""", unsafe_allow_html=True)
-
-# ‚îÄ‚îÄ Run the selected page ‚îÄ‚îÄ
-page_fn = PAGE_MAP.get(st.session_state.page, home_page)
-page_fn()
-
-# ‚îÄ‚îÄ Footer ‚îÄ‚îÄ
-st.markdown(
-    '<div style="margin-top:3rem;padding-top:1rem;border-top:1px solid var(--c-border);'
-    'text-align:center;font-size:0.75rem;color:var(--c-text-muted);letter-spacing:.03em;">'
-    'Snowflake Native App &middot; Powered by '
-    '<span style="color:#F15A22;font-weight:700">Tiger Analytics</span>'
-    '</div>',
-    unsafe_allow_html=True,
-)
-*
-ªáõŸ 28f7168c289d0276b01c84f9046fbe04
-∆£
-CHANGELOG.mdà£# Changelog
+¥Ø
+CHANGELOG.mdˆÆ# Changelog
 
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
@@ -7522,6 +7599,25 @@ After `--phase streamlit` alone, also run `--phase grants` (`CREATE OR REPLACE S
   (right side, subtle outlined "Cost dashboard ‚Üó" link).
 - `shared/helpers.py`: `sticky_header(..., link=(label, url))` optional header link (HTML-escaped).
 - `shared/style.py`: `.sh-right`, `.sh-link` styles.
+
+### Light / dark theme support
+
+Viewers can pick **Light**, **Dark** or **Use system setting** in the app's ‚ãÆ ‚Üí Settings menu
+(system follows the OS/browser preference). Dark stays the default look.
+
+| File | Change |
+|---|---|
+| `app/.streamlit/config.toml` | `[theme.dark]` (previous colours) + `[theme.light]`, each with a sidebar section; shared `primaryColor`/`linkColor` on `[theme]`. Replaces the dark-only lock |
+| `app/shared/style.py` | `DARK` / `LIGHT` palettes; `inject_css()` emits the `:root` variables for the active mode (`st.context.theme.type`). Dark-only literals (header, sidebar text/nav, dividers, code colours, KPI borders) now use variables. New `theme_type()` / `palette()` helpers |
+| `app/shared/helpers.py` | `SEV_CSS` (CSS vars) and `sev_hex()`; table status/severity colours come from the active palette |
+| `app/shared/charts.py` | Axis, legend, label and pass/fail colours from `palette()` |
+| `app/pages/home.py`, `app/pages/jobs.py` | Severity/status/progress colours use CSS variables |
+| `app/streamlit_app.py` | Logo switches per mode; sidebar stat dots/dividers use variables |
+| `app/assets/tiger_analytics_logo_dark.svg` | **New.** Dark-text logo for light mode (added to `snowflake.yml` artifacts) |
+
+Notes: dimension donut colours are shared mid-tones (unchanged). Streamlit reports the theme on the
+next rerun, so right after switching, custom colours can lag until the next click. Whether the app
+follows Snowsight's own Light/Dark/Auto appearance is not yet verified.
 
 ### Duplicate code removed
 
@@ -7728,7 +7824,7 @@ snow streamlit deploy --replace --role DWHBI_DEVELOPER --warehouse DWHBI_DEVELOP
 - [ ] Open `dashboard/dq-cost.dash`, save/share it in that account, and set `COST_DASHBOARD_URL` in `pages/home.py` to its artifact link
 - [ ] Optionally fix V1.2 in the repo (`$$` wrapping, task warehouse) so both accounts deploy from identical scripts
 *
-¡äõŸ 44f3f7a3390929c653d1d7877fc396b2
+ÎïõŸ 9164c31d5cba6d400fc960af42b72634
 ∂K
 Misc/issue_and_fix.mdJ# DQM Framework ‚Äî Full Analysis & Resolution Tracker
 
@@ -32745,6 +32841,58 @@ OTHER DEALINGS IN THE FONT SOFTWARE.*
   ]
 }*
 ¬äõŸ 4810643cbc3c9db593cb6a44f826c789
+ë
+
+app/snowflake.ymlœ	# created-by: streamlit-in-workspaces; skill-version=1.0.0
+definition_version: 2
+entities:
+  DQM:
+    type: streamlit
+    meta:
+      use_mixins:
+        - streamlit_shared
+    identifier:
+      database: DQ_FRAMEWORK
+      schema: APP
+      name: DQAPP_EA
+mixins:
+  streamlit_shared:
+    artifacts:
+      - pyproject.toml
+      - streamlit_app.py
+      - .streamlit/config.toml
+      - _font_face.css
+      - assets/tiger_analytics_logo.svg
+      - assets/tiger_analytics_logo_dark.svg
+      - shared/__init__.py
+      - shared/db.py
+      - shared/style.py
+      - shared/helpers.py
+      - shared/charts.py
+      - pages/__init__.py
+      - pages/home.py
+      - pages/projects.py
+      - pages/datasets.py
+      - pages/rules.py
+      - pages/jobs.py
+      - pages/results.py
+      - pages/reconciliation.py
+      - pages/schedules.py
+      - pages/recommend.py
+      - pages/reuse.py
+      - pages/library.py
+    title: DATA QUALITY APP (EA)
+    query_warehouse: DWHBI_DEVELOPER_WH
+    compute_pool: DQM_COMPUTE_POOL_XS
+    runtime_name: SYSTEM$ST_CONTAINER_RUNTIME_PY3_11
+    execute_as: OWNER
+    grants:
+      - privilege: USAGE
+        role: DWHBI_DEVELOPER
+        with_grant_option: true
+    main_file: streamlit_app.py
+*
+‘ïõŸ 91bbd2fca1ce6e2cb0c768450b92ad51
 è
 schemachange-config.yml«# schemachange configuration for DQ Framework migrations
 # See: https://github.com/Snowflake-Labs/schemachange
@@ -32819,55 +32967,6 @@ dependencies:
   - altair
 *
 ¡äõŸ abbbc61fa6891deb57fb153db90723e7
-º	
-app/snowflake.yml˙# created-by: streamlit-in-workspaces; skill-version=1.0.0
-definition_version: 2
-entities:
-  DQM:
-    type: streamlit
-    meta:
-      use_mixins:
-        - streamlit_shared
-    identifier:
-      database: DQ_FRAMEWORK
-      schema: APP
-      name: DQAPP_EA
-mixins:
-  streamlit_shared:
-    artifacts:
-      - pyproject.toml
-      - streamlit_app.py
-      - .streamlit/config.toml
-      - _font_face.css
-      - shared/__init__.py
-      - shared/db.py
-      - shared/style.py
-      - shared/helpers.py
-      - shared/charts.py
-      - pages/__init__.py
-      - pages/home.py
-      - pages/projects.py
-      - pages/datasets.py
-      - pages/rules.py
-      - pages/jobs.py
-      - pages/results.py
-      - pages/reconciliation.py
-      - pages/schedules.py
-      - pages/recommend.py
-      - pages/reuse.py
-      - pages/library.py
-    title: DATA QUALITY APP (EA)
-    query_warehouse: DWHBI_DEVELOPER_WH
-    compute_pool: DQM_COMPUTE_POOL_XS
-    runtime_name: SYSTEM$ST_CONTAINER_RUNTIME_PY3_11
-    execute_as: OWNER
-    grants:
-      - privilege: USAGE
-        role: DWHBI_DEVELOPER
-        with_grant_option: true
-    main_file: streamlit_app.py
-*
-¡äõŸ a6b4b41ead87eef2441b442a3bd45454
 ´
 dq_native_app/app/manifest.yml‹manifest_version: 1
 

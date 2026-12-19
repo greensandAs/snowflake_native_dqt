@@ -4,7 +4,7 @@
 import streamlit as st
 import pandas as pd
 from shared.db import session, FQN
-from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header
+from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header, SEV_CSS
 from shared.charts import chart_donut
 
 # Shared Snowflake dashboard: dashboard/dq-cost.dash
@@ -106,14 +106,13 @@ def page():
     with col_l:
         st.markdown("## Severity Distribution")
         sev_df = dash_sev_dist()
-        sev_colors = {"CRITICAL": "#F85149", "HIGH": "#FFA657",
-                      "MEDIUM": "#D29922", "LOW": "#3FB950"}
+        sev_colors = SEV_CSS
         if not sev_df.empty:
             for _, row in sev_df.iterrows():
                 s = str(row["SEVERITY"]).upper()
                 cnt = int(row["CNT"])
                 pct = round(100 * cnt / rt) if rt else 0
-                c = sev_colors.get(s, "#F15A22")
+                c = sev_colors.get(s, "var(--ta-orange)")
                 st.markdown(f"""
                 <div style="margin-bottom:.75rem">
                   <div style="display:flex;justify-content:space-between;
@@ -143,7 +142,7 @@ def page():
             for _, r in recon_health.iterrows():
                 ok = int(r["PASSED"]) == int(r["TOTAL"])
                 pct = round(100 * int(r["PASSED"]) / int(r["TOTAL"])) if r["TOTAL"] else 0
-                c = "#3FB950" if ok else "#F85149"
+                c = "var(--c-green)" if ok else "var(--c-red)"
                 ts = (pd.to_datetime(r["LAST_RUN"]).strftime("%b %d %H:%M")
                        if pd.notna(r.get("LAST_RUN")) else "")
                 st.markdown(f"""
@@ -164,7 +163,7 @@ def page():
                     sp = float(r.get("SUCCESS_PERCENT", 0) or 0)
                     passed = int(r.get("SUCCESSFULL_EXPECTATIONS", 0) or 0)
                     failed = int(r.get("UNSUCCESSFULL_EXPECTATIONS", 0) or 0)
-                    color = "#3FB950" if sp >= 100 else "#D29922" if sp >= 80 else "#F85149"
+                    color = "var(--c-green)" if sp >= 100 else "var(--c-amber)" if sp >= 80 else "var(--c-red)"
                     ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
                           if pd.notna(r["CREATED_TIMESTAMP"]) else "")
                     st.markdown(f"""

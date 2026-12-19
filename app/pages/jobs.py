@@ -5,7 +5,7 @@ import streamlit as st
 import json as json_lib
 import pandas as pd
 from shared.db import session, FQN
-from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header
+from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header, SEV_CSS
 
 
 def page():
@@ -136,9 +136,9 @@ def page():
                 unsafe_allow_html=True)
 
         if not sev_dist.empty:
-            sev_colors = {"CRITICAL": "#F85149", "HIGH": "#FFA657", "MEDIUM": "#D29922", "LOW": "#3FB950"}
+            sev_colors = SEV_CSS
             parts = "  ".join(
-                f'<span style="color:{sev_colors.get(str(r["SEVERITY"]).upper(),"#8B949E")};'
+                f'<span style="color:{sev_colors.get(str(r["SEVERITY"]).upper(),"var(--c-text-sub)")};'
                 f'font-weight:700">{r["SEVERITY"]}: {int(r["C"])}</span>'
                 for _, r in sev_dist.iterrows()
             )

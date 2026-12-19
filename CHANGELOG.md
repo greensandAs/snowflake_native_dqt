@@ -84,6 +84,31 @@ After `--phase streamlit` alone, also run `--phase grants` (`CREATE OR REPLACE S
 - `shared/helpers.py`: `sticky_header(..., link=(label, url))` optional header link (HTML-escaped).
 - `shared/style.py`: `.sh-right`, `.sh-link` styles.
 
+### Light / dark theme support
+
+Viewers can pick **Light**, **Dark** or **Use system setting** in the app's ⋮ → Settings menu
+(system follows the OS/browser preference). Dark stays the default look.
+
+| File | Change |
+|---|---|
+| `app/.streamlit/config.toml` | `[theme.dark]` (previous colours) + `[theme.light]`, each with a sidebar section; shared `primaryColor`/`linkColor` on `[theme]`. Replaces the dark-only lock |
+| `app/shared/style.py` | `DARK` / `LIGHT` palettes; `inject_css()` emits the `:root` variables for the active mode (`st.context.theme.type`). Dark-only literals (header, sidebar text/nav, dividers, code colours, KPI borders) now use variables. New `theme_type()` / `palette()` helpers |
+| `app/shared/helpers.py` | `SEV_CSS` (CSS vars) and `sev_hex()`; table status/severity colours come from the active palette |
+| `app/shared/charts.py` | Axis, legend, label and pass/fail colours from `palette()` |
+| `app/pages/home.py`, `app/pages/jobs.py` | Severity/status/progress colours use CSS variables |
+| `app/streamlit_app.py` | Logo switches per mode; sidebar stat dots/dividers use variables |
+| `app/assets/tiger_analytics_logo_dark.svg` | **New.** Dark-text logo for light mode (added to `snowflake.yml` artifacts) |
+
+Notes: dimension donut colours are shared mid-tones (unchanged). Whether the app follows
+Snowsight's own Light/Dark/Auto appearance: confirmed — the native theme follows it.
+
+**Live switching (no reboot):** `st.context.theme` only refreshes on a rerun, so changing the
+Snowsight appearance left the custom colours on the old mode until the app was rebooted.
+`shared/style.py` now mounts an invisible CCv2 component (`watch_theme()`, key `theme_watcher`)
+whose JS re-runs on every theme change, reads the live `--st-background-color`, and reports
+`light`/`dark` only when it differs from what Python rendered — one automatic rerun repaints CSS,
+logo and charts. `theme_type()` prefers that value, then `st.context.theme`, then dark.
+
 ### Duplicate code removed
 
 - `DATA QUALITY APP (EA)/` folder deleted — it was an older copy of `app/` (no Reuse/Library pages).

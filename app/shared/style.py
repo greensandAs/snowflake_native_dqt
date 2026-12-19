@@ -4,6 +4,146 @@
 import streamlit as st
 import os
 
+# Colour palettes for the custom CSS. Keys are CSS variables used throughout inject_css();
+# the set matching the viewer's active Streamlit theme (Light / Dark / system) is emitted.
+DARK = {
+    '--ta-orange': '#F15A22',
+    '--ta-orange-dark': '#D94E1C',
+    '--ta-orange-light': '#7C6DF0',
+    '--ta-navy': '#13161E',
+    '--c-bg': '#0D0F14',
+    '--c-surface': '#13161E',
+    '--c-surface2': '#1A1E29',
+    '--c-surface3': '#222736',
+    '--c-border': '#2A2F3F',
+    '--c-border-sub': '#222736',
+    '--c-text': '#E8ECF4',
+    '--c-text-sub': '#8892A8',
+    '--c-text-muted': '#555F77',
+    '--c-accent2': '#7C6DF0',
+    '--c-green': '#00E5A0',
+    '--c-amber': '#F5C842',
+    '--c-red': '#FF4D6A',
+    '--c-blue': '#58A6FF',
+    '--c-purple': '#7C6DF0',
+    '--c-sev-critical': '#FF4D6A',
+    '--c-sev-high': '#F5C842',
+    '--c-sev-medium': '#7C6DF0',
+    '--c-sev-low': '#58A6FF',
+    '--r-sm': '6px',
+    '--r-md': '10px',
+    '--r-lg': '14px',
+    '--r-full': '9999px',
+    '--sh-sm': '0 1px 3px rgba(0,0,0,.5), 0 1px 2px rgba(0,0,0,.4)',
+    '--sh-md': '0 4px 12px rgba(0,0,0,.6)',
+    '--font': "'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif",
+    '--mono': 'var(--font)',
+    '--c-header-bg': 'rgba(13, 15, 20, 0.97)',
+    '--c-nav-text': 'rgba(230,237,243,.65)',
+    '--c-nav-text-hover': '#FFFFFF',
+    '--c-code-text': '#A5D6FF',
+    '--c-code-keyword': '#FF7B72',
+    '--c-divider': 'rgba(255,255,255,.08)',
+}
+
+LIGHT = {
+    '--ta-orange': '#E0521C',
+    '--ta-orange-dark': '#C2440F',
+    '--ta-orange-light': '#5B4BD6',
+    '--ta-navy': '#FFFFFF',
+    '--c-bg': '#F7F8FA',
+    '--c-surface': '#FFFFFF',
+    '--c-surface2': '#F1F3F6',
+    '--c-surface3': '#E8EBF0',
+    '--c-border': '#DDE1E8',
+    '--c-border-sub': '#E8EBF0',
+    '--c-text': '#1B2230',
+    '--c-text-sub': '#5A6478',
+    '--c-text-muted': '#8A93A6',
+    '--c-accent2': '#5B4BD6',
+    '--c-green': '#0E9F6E',
+    '--c-amber': '#B7791F',
+    '--c-red': '#D6334F',
+    '--c-blue': '#1F6FEB',
+    '--c-purple': '#5B4BD6',
+    '--c-sev-critical': '#D6334F',
+    '--c-sev-high': '#B7791F',
+    '--c-sev-medium': '#5B4BD6',
+    '--c-sev-low': '#1F6FEB',
+    '--r-sm': '6px',
+    '--r-md': '10px',
+    '--r-lg': '14px',
+    '--r-full': '9999px',
+    '--sh-sm': '0 1px 3px rgba(16,24,40,.08), 0 1px 2px rgba(16,24,40,.06)',
+    '--sh-md': '0 4px 12px rgba(16,24,40,.10)',
+    '--font': "'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif",
+    '--mono': 'var(--font)',
+    '--c-header-bg': 'rgba(247, 248, 250, 0.97)',
+    '--c-nav-text': '#4A5468',
+    '--c-nav-text-hover': '#1B2230',
+    '--c-code-text': '#0B4F9C',
+    '--c-code-keyword': '#C4321A',
+    '--c-divider': '#E3E7ED',
+}
+
+
+_WATCH_KEY = "theme_watcher"
+
+# Invisible CCv2 component: Streamlit re-runs its JS whenever the theme changes (e.g. Snowsight
+# appearance switch). It reads the live --st-background-color, decides light/dark, and reports it
+# only when it differs from what Python last rendered, so the app reruns once with the new palette.
+_THEME_WATCHER = st.components.v2.component(
+    "dq_theme_watcher",
+    html="<div class='probe'></div>",
+    js="""
+export default function (component) {
+  const { data, parentElement, setStateValue } = component
+  const probe = parentElement.querySelector(".probe")
+  if (!probe) return
+  const bg = getComputedStyle(probe).getPropertyValue("--st-background-color").trim()
+  let r, g, b
+  const hex = bg.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+  if (hex) {
+    let h = hex[1]
+    if (h.length === 3) h = h.split("").map((c) => c + c).join("")
+    r = parseInt(h.slice(0, 2), 16); g = parseInt(h.slice(2, 4), 16); b = parseInt(h.slice(4, 6), 16)
+  } else {
+    const m = bg.match(/rgba?\\(\\s*(\\d+)[,\\s]+(\\d+)[,\\s]+(\\d+)/i)
+    if (!m) return
+    r = +m[1]; g = +m[2]; b = +m[3]
+  }
+  const mode = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.5 ? "light" : "dark"
+  if (mode !== (data && data.current)) setStateValue("mode", mode)
+}
+""",
+)
+
+
+def theme_type() -> str:
+    """'light' or 'dark' for the active theme. Prefers the live value reported by the theme
+    watcher (updates as soon as the viewer switches appearance), then st.context, then dark."""
+    try:
+        _state = st.session_state[_WATCH_KEY]
+        mode = getattr(_state, "mode", None) or _state["mode"]
+        if mode in ("light", "dark"):
+            return mode
+    except Exception:
+        pass
+    try:
+        return "light" if st.context.theme.type == "light" else "dark"
+    except Exception:
+        return "dark"
+
+
+def watch_theme() -> None:
+    """Mount the invisible theme watcher (call once per run, after inject_css)."""
+    _THEME_WATCHER(key=_WATCH_KEY, data={"current": theme_type()}, on_mode_change=lambda: None)
+
+
+def palette() -> dict:
+    """Active palette as plain names (e.g. palette()['c-green']) for charts that need hex values."""
+    return {k.lstrip("-"): v for k, v in (LIGHT if theme_type() == "light" else DARK).items()}
+
 
 def inject_fonts():
     candidates = ["_font_face.css"]
@@ -21,49 +161,24 @@ def inject_fonts():
 
 
 def inject_css():
+    pal = LIGHT if theme_type() == "light" else DARK
+    root = ":root {\n" + "\n".join(f"  {k}: {v};" for k, v in pal.items()) + "\n}"
+    st.markdown(f"<style>{root}</style>", unsafe_allow_html=True)
     st.markdown("""
 <style>
 /* DQ Framework Admin — "Neon Console" design */
 
-:root {
-  --ta-orange:       #F15A22;
-  --ta-orange-dark:  #D94E1C;
-  --ta-orange-light: #7C6DF0;
-  --ta-navy:         #13161E;
-  --c-bg:          #0D0F14;
-  --c-surface:     #13161E;
-  --c-surface2:    #1A1E29;
-  --c-surface3:    #222736;
-  --c-border:      #2A2F3F;
-  --c-border-sub:  #222736;
-  --c-text:        #E8ECF4;
-  --c-text-sub:    #8892A8;
-  --c-text-muted:  #555F77;
-  --c-accent2:     #7C6DF0;
-  --c-green:   #00E5A0;
-  --c-amber:   #F5C842;
-  --c-red:     #FF4D6A;
-  --c-blue:    #58A6FF;
-  --c-purple:  #7C6DF0;
-  --c-sev-critical: #FF4D6A;
-  --c-sev-high:     #F5C842;
-  --c-sev-medium:   #7C6DF0;
-  --c-sev-low:      #58A6FF;
-  --r-sm: 6px;  --r-md: 10px;  --r-lg: 14px;  --r-full: 9999px;
-  --sh-sm: 0 1px 3px rgba(0,0,0,.5), 0 1px 2px rgba(0,0,0,.4);
-  --sh-md: 0 4px 12px rgba(0,0,0,.6);
-  --font: 'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif;
-  --mono: var(--font);
-}
 
 html, body, [class*="css"] { font-family: var(--font) !important; color: var(--c-text) !important; }
 .stApp, .main, .main > div, [data-testid="stAppViewContainer"] > section { background: var(--c-bg) !important; }
 [data-testid="stAppViewBlockContainer"] { padding-top: 4rem !important; padding-bottom: 4rem !important; max-width: 1300px; }
+/* Theme watcher component: keep it mounted but take no space */
+.st-key-theme_watcher { height: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; }
 
 :root { --sidebar-w: 244px; }
 .sticky-header {
   position: fixed; top: 0; left: 0; right: 0; z-index: 100;
-  background: rgba(13, 15, 20, 0.97); border-bottom: 1px solid var(--c-border);
+  background: var(--c-header-bg); border-bottom: 1px solid var(--c-border);
   padding: 0.6rem 1.5rem 0.6rem calc(var(--sidebar-w) + 2.5rem);
   display: flex; flex-direction: column; gap: 2px;
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
@@ -83,7 +198,7 @@ html, body, [class*="css"] { font-family: var(--font) !important; color: var(--c
 .sticky-header .sh-page { color: var(--ta-orange); font-weight: 600; }
 .sticky-header .sh-sub { font-size: 0.68rem; color: var(--c-text-muted); margin-top: 1px; }
 
-[data-testid="stSidebar"] { background: var(--ta-navy) !important; border-right: 1px solid #2D333B !important; }
+[data-testid="stSidebar"] { background: var(--ta-navy) !important; border-right: 1px solid var(--c-border) !important; }
 [data-testid="stSidebar"] > div:first-child { border-top: 4px solid var(--ta-orange) !important; padding-top: 0 !important; }
 [data-testid="stSidebarNav"] { display: none !important; }
 [data-testid="stSidebarHeader"] { display: none !important; }
@@ -91,7 +206,7 @@ html, body, [class*="css"] { font-family: var(--font) !important; color: var(--c
 [data-testid="stSidebar"] .stMarkdown, [data-testid="stSidebar"] .stRadio label,
 [data-testid="stSidebar"] .stRadio div[role="radiogroup"] label,
 [data-testid="stSidebar"] .stRadio div[role="radiogroup"] label p,
-[data-testid="stSidebar"] .stCaption, [data-testid="stSidebar"] .stText { color: #E6EDF3 !important; }
+[data-testid="stSidebar"] .stCaption, [data-testid="stSidebar"] .stText { color: var(--c-text) !important; }
 
 h1 { font-size: 1.75rem !important; font-weight: 700 !important; letter-spacing: -.02em !important; color: var(--c-text) !important; margin-bottom: .25rem !important; line-height: 1.2 !important; }
 h2 { font-size: 1.15rem !important; font-weight: 600 !important; color: var(--c-text) !important; margin: 1.75rem 0 .75rem !important; letter-spacing: -.01em !important; }
@@ -123,10 +238,10 @@ label, .stSelectbox label, .stTextInput label, .stTextArea label, .stMultiSelect
 [data-testid="stMetricValue"] { font-size: 1.9rem !important; font-weight: 600 !important; font-family: var(--mono) !important; color: var(--c-text) !important; line-height: 1.1 !important; }
 [data-testid="stMetricDelta"] svg { display: none !important; }
 [data-testid="stMetricDelta"] > div { font-size: .8rem !important; font-weight: 600 !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+1) [data-testid="stMetric"] { border-top-color: #F15A22 !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+2) [data-testid="stMetric"] { border-top-color: #7C6DF0 !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+3) [data-testid="stMetric"] { border-top-color: #00E5A0 !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+4) [data-testid="stMetric"] { border-top-color: #F5C842 !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+1) [data-testid="stMetric"] { border-top-color: var(--ta-orange) !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+2) [data-testid="stMetric"] { border-top-color: var(--c-purple) !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+3) [data-testid="stMetric"] { border-top-color: var(--c-green) !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+4) [data-testid="stMetric"] { border-top-color: var(--c-amber) !important; }
 [data-testid="stDataFrame"] > div { background: var(--c-surface) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-lg) !important; overflow: hidden !important; box-shadow: var(--sh-sm) !important; }
 [data-testid="stDataFrame"] table { background: transparent !important; }
 [data-testid="stDataFrame"] th { background: var(--c-surface2) !important; color: var(--c-text-sub) !important; font-size: .75rem !important; font-weight: 600 !important; text-transform: uppercase !important; letter-spacing: .06em !important; border-bottom: 1px solid var(--c-border) !important; padding: .625rem .875rem !important; }
@@ -157,14 +272,14 @@ hr { border-color: var(--c-border) !important; margin: 1.5rem 0 !important; }
 a { color: var(--ta-orange) !important; }
 
 .stRadio > div { gap: .125rem !important; }
-.stRadio label { display: flex !important; align-items: center !important; gap: .625rem !important; padding: .55rem .875rem !important; border-radius: var(--r-md) !important; cursor: pointer !important; color: rgba(230,237,243,.65) !important; font-weight: 500 !important; font-size: .9rem !important; transition: background .12s, color .12s !important; }
-.stRadio label:hover { background: rgba(241,90,34,.12) !important; color: #FFFFFF !important; }
+.stRadio label { display: flex !important; align-items: center !important; gap: .625rem !important; padding: .55rem .875rem !important; border-radius: var(--r-md) !important; cursor: pointer !important; color: var(--c-nav-text) !important; font-weight: 500 !important; font-size: .9rem !important; transition: background .12s, color .12s !important; }
+.stRadio label:hover { background: rgba(241,90,34,.12) !important; color: var(--c-nav-text-hover) !important; }
 .stRadio label:has(input:checked) { background: rgba(241,90,34,.18) !important; color: var(--ta-orange-light) !important; }
 .stRadio [data-testid="stMarkdownContainer"] input[type="radio"] { display: none !important; }
 
 .nav-section-label { font-size: 9px; letter-spacing: 2px; text-transform: uppercase; color: var(--c-text-muted); font-family: var(--mono); font-weight: 600; padding: 0 6px; margin: 14px 0 4px; }
-section[data-testid="stSidebar"] .stButton > button { background: transparent !important; border: 1px solid transparent !important; color: rgba(230,237,243,.65) !important; justify-content: flex-start !important; text-align: left !important; font-weight: 500 !important; font-size: .9rem !important; padding: .5rem .75rem !important; box-shadow: none !important; }
-section[data-testid="stSidebar"] .stButton > button:hover { background: var(--c-surface2) !important; border-color: transparent !important; color: #FFFFFF !important; box-shadow: none !important; }
+section[data-testid="stSidebar"] .stButton > button { background: transparent !important; border: 1px solid transparent !important; color: var(--c-nav-text) !important; justify-content: flex-start !important; text-align: left !important; font-weight: 500 !important; font-size: .9rem !important; padding: .5rem .75rem !important; box-shadow: none !important; }
+section[data-testid="stSidebar"] .stButton > button:hover { background: var(--c-surface2) !important; border-color: transparent !important; color: var(--c-nav-text-hover) !important; box-shadow: none !important; }
 section[data-testid="stSidebar"] .stButton > button[kind="primary"] { background: rgba(241,90,34,.12) !important; border: 1px solid rgba(241,90,34,.25) !important; color: var(--ta-orange) !important; font-weight: 600 !important; }
 section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover { background: rgba(241,90,34,.18) !important; color: var(--ta-orange) !important; }
 
@@ -228,28 +343,28 @@ section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover { back
 .recon-delta-pos { color: var(--c-red); font-weight: 700; }
 .recon-delta-zero { color: var(--c-green); font-weight: 700; }
 
-.sql-block { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-md); padding: 1rem 1.25rem; font-family: var(--mono); font-size: .78rem; color: #A5D6FF; line-height: 1.65; white-space: pre-wrap; overflow-x: auto; max-height: 380px; overflow-y: auto; }
-.sql-keyword { color: #FF7B72; }
+.sql-block { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-md); padding: 1rem 1.25rem; font-family: var(--mono); font-size: .78rem; color: var(--c-code-text); line-height: 1.65; white-space: pre-wrap; overflow-x: auto; max-height: 380px; overflow-y: auto; }
+.sql-keyword { color: var(--c-code-keyword); }
 
 .brand-logo { padding: 1rem 1rem 0; }
 .brand-logo img { width: 140px; max-width: 100%; height: auto; display: block; }
-.sidebar-logo { padding: 1.25rem 1rem .875rem; border-bottom: 1px solid rgba(255,255,255,.08); margin-bottom: .5rem; }
+.sidebar-logo { padding: 1.25rem 1rem .875rem; border-bottom: 1px solid var(--c-divider); margin-bottom: .5rem; }
 .logo-badge { display: flex; align-items: center; gap: 10px; }
 .logo-icon { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; background: linear-gradient(135deg, var(--ta-orange), var(--c-purple)); display: flex; align-items: center; justify-content: center; font-size: 16px; }
 .logo-text { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--c-text); letter-spacing: .5px; }
 .logo-sub { font-size: 10px; color: var(--c-text-muted); font-family: var(--mono); letter-spacing: 1px; margin-top: 2px; }
 .ta-brand-label { font-size: .6rem; font-weight: 700; color: var(--ta-orange); text-transform: uppercase; letter-spacing: .14em; margin-bottom: 1px; }
-.sidebar-logo-title { font-size: 1rem; font-weight: 800; color: #E6EDF3; letter-spacing: -.02em; }
-.sidebar-logo-sub { font-size: .7rem; color: rgba(139,148,158,.75); text-transform: uppercase; letter-spacing: .1em; margin-top: 2px; }
+.sidebar-logo-title { font-size: 1rem; font-weight: 800; color: var(--c-text); letter-spacing: -.02em; }
+.sidebar-logo-sub { font-size: .7rem; color: var(--c-text-sub); text-transform: uppercase; letter-spacing: .1em; margin-top: 2px; }
 
 .connection-pill { display: flex; align-items: center; gap: 8px; background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: 6px; padding: 8px 10px; margin: 1rem .5rem .5rem; }
 .conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--c-green); box-shadow: 0 0 6px var(--c-green); flex-shrink: 0; }
 
-.stat-row { display: flex; gap: .5rem; align-items: center; font-size: .8125rem; color: rgba(139,148,158,.85); margin-top: .25rem; }
+.stat-row { display: flex; gap: .5rem; align-items: center; font-size: .8125rem; color: var(--c-text-sub); margin-top: .25rem; }
 .stat-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
 
 .section-divider { height: 1px; background: var(--c-border); margin: 1.75rem 0; }
 
-.ta-sidebar-footer { padding: .875rem 1rem; border-top: 1px solid rgba(255,255,255,.06); }
+.ta-sidebar-footer { padding: .875rem 1rem; border-top: 1px solid var(--c-divider); }
 </style>
 """, unsafe_allow_html=True)
