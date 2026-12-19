@@ -63,6 +63,24 @@ def _cost_log(session, fw, anchor_type, component, dataset_id=None, run_id=None,
         print(f"cost log skipped: {e}")
 
 
+def _quota_note(session, err):
+    """Return a user-facing message if the AI call failed because the caller's AI quota is exhausted, else None."""
+    blocked = []
+    try:
+        # Runs as caller, so this returns the calling user's own quota rows
+        blocked = session.sql("SELECT CYCLE, TO_VARCHAR(CONVERT_TIMEZONE('UTC', END_TIME), 'YYYY-MM-DD HH24:MI') AS RESETS "
+                              "FROM TABLE(SNOWFLAKE.LOCAL.MY_BUDGET_SUMMARY()) WHERE STATUS = 'BLOCKED' "
+                              "ORDER BY END_TIME DESC").collect()
+    except Exception:
+        pass
+    if not blocked and "quota" not in err.lower():
+        return None
+    when = f" until {blocked[0]['RESETS']} UTC ({blocked[0]['CYCLE'].lower()} limit)" if blocked else ""
+    return (f"Your AI quota is exhausted{when}, so the AI review was skipped. "
+            "The rules below come from profiling heuristics only. Ask your Snowflake admin to raise your limit, "
+            "or run the recommender again after the quota resets.")
+
+
 def main(session, P_DATASET_ID, P_USE_AI=True, P_MODEL="claude-sonnet-4-5", P_REPROFILE=False):
     ds_id = int(P_DATASET_ID)
     batch_id = uuid.uuid4().hex
@@ -301,7 +319,7 @@ def main(session, P_DATASET_ID, P_USE_AI=True, P_MODEL="claude-sonnet-4-5", P_RE
                               "severity": a["severity"], "rationale": a["rationale"],
                               "confidence": max(0.0, min(1.0, float(a["confidence"]))), "source": "AI"})
         except Exception as e:
-            ai_note = f"AI step skipped: {str(e)[:300]}"
+            ai_note = _quota_note(session, str(e)) or f"AI step skipped: {str(e)[:300]}"
 
     # ── 5. Validate, de-duplicate and dry-run ──
     sample_src = f"(SELECT * FROM {src} SAMPLE ({DRY_RUN_SAMPLE} ROWS))"

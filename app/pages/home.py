@@ -8,7 +8,7 @@ from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header
 from shared.charts import chart_donut
 
 # Shared Snowflake dashboard: dashboard/dq-cost.dash
-COST_DASHBOARD_URL = "https://app.snowflake.com/ibptmkf/cs15635/#/artifact/37b38972-a514-4fe6-8c07-c2397223a174"
+COST_DASHBOARD_URL = "https://app.snowflake.com/hdfeymr/tigeranalytics_partner/#/artifact/8b008a6e-549d-46b6-9d8c-14d38db53202"
 
 
 def page():

@@ -41,5 +41,6 @@ mixins:
     execute_as: OWNER
     grants:
       - privilege: USAGE
-        role: DQ_APP_EARLY_ACCESS
+        role: DWHBI_DEVELOPER
+        with_grant_option: true
     main_file: streamlit_app.py

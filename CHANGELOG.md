@@ -3,6 +3,48 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-15 — Native App package `dq_native_app/` (account `hpa63785`)
+
+**New** `dq_native_app/`: packages the framework as a Snowflake Native App. The repo stays the
+development source; `python dq_native_app/build.py` regenerates `app/scripts/framework.sql` and
+`app/streamlit/` from `ddl_dml/`, `procedures/` and `app/`. See `dq_native_app/README.md`.
+
+| Item | Detail |
+|---|---|
+| Objects | Package `DQ_NATIVE_APP_PKG` (INTERNAL), test app `DQ_NATIVE_APP` (debug). `DATA_QUALITY_MANAGEMENT_PKG_V2` not touched |
+| Access model | Procedures run as **owner** in the app. Restricted caller's rights was ruled out: it can't write to the app's own tables (docs, *Use owner's rights and restricted caller's rights in an app*). Consumers grant source data via a database role: `GRANT DATABASE ROLE <db>.DQ_READER TO APPLICATION <app>` |
+| Manifest | v1; requests `EXECUTE TASK`, `SNOWFLAKE.CORTEX_USER`, `SNOWFLAKE.USAGE_VIEWER`; default Streamlit `core.dq_app` (warehouse runtime) |
+| Build rewrites | No `USE` (not allowed in setup scripts); objects qualified with `METADATA.`; `EXECUTE AS CALLER` → `OWNER`; V1.4 role grants and V1.2 retention task dropped; V1.6 cost views moved into `SP_ENABLE_COST_VIEWS()`; `db.py` uses `CURRENT_DATABASE()`; cost-dashboard link removed |
+| Verified in `DQ_NATIVE_APP` | Install and upgrade (data kept); 53 procedures, 24 tables, seeds 26/45; profiler (500 rows); DQ run (EMAIL not-null 50 failures, SCORE 0–100 78 failures, `DQ_ERRORS.CUSTOMERS_DQ_FAILURE` 128 rows); recommender with AI (8 rules); rule library `SAVE_TEMPLATES`; cost log rows; 5 cost views after `USAGE_VIEWER` |
+| Not verified | Streamlit UI inside the app; scheduled tasks (`EXECUTE TASK` needs ACCOUNTADMIN) |
+
+Test source `DQ_NA_TEST_SRC` (500-row `SALES.CUSTOMERS`) was created for this and granted to the app.
+
+Workspace note: `snow app run` fails on the Workspace stage mount ("Directory not empty" in `output/deploy`);
+run it from a local copy (`/tmp`) as described in `dq_native_app/README.md`.
+
+## 2026-12-15 — Sync missing changes (account `hpa63785`)
+
+Cost dashboard (`dashboard/dq-cost.dash`) was empty: `DQ_COST_QUERY_LOG` had 0 rows because the deployed
+procedures predated cost logging. Deployed as `DWHBI_DEVELOPER` (placeholders → `DQ_FRAMEWORK` / `METADATA` / `DQ_ERRORS`):
+
+| File | Result |
+|---|---|
+| `ddl_dml/V1.7.0__rule_library.sql` | Created `DQ_RULE_TEMPLATE`, `DQ_RULE_SET`, `DQ_RULE_SET_MEMBER`; added `TEMPLATE_ID`, `TEMPLATE_VERSION`, `COLUMN_MAP`, `IS_OVERRIDDEN` to `DQ_RULE_CONFIG` |
+| `ddl_dml/V1.4.0__scheduled_tasks.sql` | Redeployed `SP_DQ_SCHEDULED_RUN_WRAPPER`, `SP_MANAGE_DQ_SCHEDULES` (task `QUERY_TAG`). No rows in `DQ_SCHEDULE_CONFIG`, so no tasks to reconcile |
+| `procedures/R__execute_dq_rules_master.sql` | Redeployed (cost logging + pandas). **Fix:** `PACKAGES = ('snowflake-snowpark-python[pandas]')` is rejected here ("invalid value … for property 'PACKAGES'"); now `('snowflake-snowpark-python', 'pandas')` |
+| `procedures/R__sp_data_profiler.sql`, `R__sp_recommend_dq_rules.sql` | Redeployed (cost logging) |
+| `procedures/R__sp_rule_library.sql` | **New** here: `SP_RULE_LIBRARY` |
+| `procedures/R__sp_recommend_dq_rules.sql` | **Changed.** When AI_COMPLETE fails because the caller's per-user AI quota is exhausted (`MY_BUDGET_SUMMARY()` shows `BLOCKED`, or the error mentions "quota"), `note` now says "Your AI quota is exhausted until <reset> UTC …" instead of the raw error; the Recommend page shows it as a warning. Other AI errors keep "AI step skipped: …" |
+
+Already in place: V1.6.0 cost views, `SNOWFLAKE.USAGE_VIEWER` grant, regex handler fixes.
+App: `ALTER STREAMLIT DQ_FRAMEWORK.APP.DQAPP_EA SET ARTIFACT_REPOSITORIES = (snowflake.snowpark.pypi_shared_repository)`
+— without it, uv package install failed with 401 (`pyproject.toml` allows `streamlit>=1.54.0`). Re-apply after
+`CREATE OR REPLACE STREAMLIT` / `deploy.py --phase streamlit`.
+
+Cost tiles fill only for runs after this deploy (plus up to ~8 h `ACCOUNT_USAGE` delay). App query credits stay
+near zero: the app's queries (~70 ms) are below `QUERY_ATTRIBUTION_HISTORY`'s threshold.
+
 ## 2026-12-15 — Fresh-account bootstrap, single owner role, rule-library demo (account `xk88075`)
 
 ### One-command deploy on a fresh account

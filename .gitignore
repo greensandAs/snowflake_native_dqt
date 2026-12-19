@@ -1,3 +1,6 @@
 # Snowflake Workspaces (managed) - per-user Notebook settings
 .snowflake/settings.json
 .snowflake/.folder
+
+# Snowflake CLI build output for the Native App (snow app run / bundle)
+dq_native_app/output/

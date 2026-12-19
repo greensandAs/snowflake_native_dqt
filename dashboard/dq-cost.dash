@@ -1303,5 +1303,7 @@
   },
   "spec_version": 2,
   "spec_revision": 24,
-  "package_version": "2.24.2"
+  "package_version": "2.24.2",
+  "siArtifactId": "8b008a6e-549d-46b6-9d8c-14d38db53202",
+  "siArtifactIdempotencyKey": "50384487-856a-407d-a038-8965c7b587bb"
 }

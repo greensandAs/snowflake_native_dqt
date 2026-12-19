@@ -1,0 +1,19 @@
+# Snowflake CLI project for the DQ Framework Native App.
+# Build first (python build.py), then: snow app run --role DWHBI_DEVELOPER --warehouse DWHBI_DEVELOPER_WH
+definition_version: 2
+entities:
+  pkg:
+    type: application package
+    identifier: DQ_NATIVE_APP_PKG
+    distribution: internal
+    manifest: app/manifest.yml
+    artifacts:
+      - src: app/*
+        dest: ./
+    stage: stage_content.app_stage
+  app:
+    type: application
+    identifier: DQ_NATIVE_APP
+    from:
+      target: pkg
+    debug: true

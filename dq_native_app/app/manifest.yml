@@ -1,0 +1,22 @@
+manifest_version: 1
+
+version:
+  name: V1_0
+  label: "DQ Framework 1.0"
+  comment: "Rule-based data quality checks, profiling, AI rule recommendations and rule library"
+
+artifacts:
+  setup_script: setup_script.sql
+  readme: README.md
+  default_streamlit: core.dq_app
+
+privileges:
+  - EXECUTE TASK:
+      description: "Run scheduled DQ jobs and the daily retention cleanup."
+
+snowflake_database:
+  roles:
+    - CORTEX_USER:
+        description: "Call AI_COMPLETE for AI rule recommendations."
+    - USAGE_VIEWER:
+        description: "Read ACCOUNT_USAGE query attribution and AI usage for the cost views."

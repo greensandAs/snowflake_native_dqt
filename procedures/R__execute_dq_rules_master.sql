@@ -6,7 +6,7 @@ CREATE OR REPLACE PROCEDURE EXECUTE_DQ_RULES_MASTER("P_DATASET_ID" NUMBER(38, 0)
 RETURNS NUMBER(38, 0)
 LANGUAGE PYTHON
 RUNTIME_VERSION = '3.11'
-PACKAGES = ('snowflake-snowpark-python[pandas]')
+PACKAGES = ('snowflake-snowpark-python', 'pandas')
 HANDLER = 'main'
 EXECUTE AS CALLER
 AS '
