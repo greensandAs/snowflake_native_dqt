@@ -1,0 +1,158 @@
+is current framework handle the incremental changes, each time full load check is not entripise app ryt?
+
+Thinking complete
+Yes, the framework has incremental support; the audit log already shows a "construct incremental filter" step in every rule run. I'll check how it's configured and how well it works.
+
+Ran 2 commands
+
+
+
+Here's an important finding. Handlers read the watermark from RULE:LAST_VALIDATED_TIMESTAMP, but the orchestrator never mentions it. I'll check whether anything sets it.
+
+Ran 2 commands and ran 1 query
+
+
+
+You're right that checking the full table on every run isn't enterprise-ready, and today that's what happens on every run. The framework was designed for incremental checks, but the feature is only half-built and never actually switches on. I traced it through the code and data.
+
+What exists:
+
+Dataset settings: DQ_DATASET has IS_INCREMENTAL, INCR_DATE_COLUMN_1 and INCR_DATE_COLUMN_2, and DQ_DATASET_RUN_LOG has a MAX_VALIDATED_TIMESTAMP column for the watermark.
+Filter step in handlers: 21 of the 45 rule handlers have the step that adds AND <date_col> > <last watermark> to the check query (procedures/Handlers/R__sp_not_null_check.sql:185-197 is an example).
+Why it never applies:
+
+The orchestrator never passes the settings. Handlers read IS_INCREMENTAL, INCR_DATE_COLUMN_1/2 and LAST_VALIDATED_TIMESTAMP from the rule data they receive, but EXECUTE_DQ_RULES_MASTER never includes those fields. So every handler falls back to "Not an incremental run. Executing full load", the message in your audit logs.
+The watermark is never written. Nothing sets MAX_VALIDATED_TIMESTAMP; it's NULL for every run, and no other code reads or writes it. Even with point 1 fixed, there'd be no "last checked up to" point.
+The app can't turn it on. No page exposes the incremental flag or date column. Both sample datasets have IS_INCREMENTAL = NULL.
+Only half the handlers have the filter. 24 don't, including some that should support it, such as range_value, uniqueness and unexpected_rows. Others, like row count, mean/median/sum, freshness and the schema checks, are really whole-table checks and need a deliberate choice: check only the new rows, or the whole table.
+What an enterprise version needs beyond wiring it up:
+
+Watermark from the data, not the clock: use the maximum date value actually checked, saved only when the run completes, so a failed or errored run doesn't skip data.
+Late-arriving data: a configurable look-back (for example, re-check the last 2 days) so late rows aren't missed.
+Per-rule scope: row-level rules (nulls, ranges, regex, uniqueness of new rows) check only new rows; table-level rules keep checking the whole table or a time window, chosen per rule.
+Full re-check option: a manual "run full" override on the Jobs page, plus a periodic full run.
+Clear results: results and run logs record whether a run was incremental and its time window, so pass rates are comparable.
+Query cost on large tables: filtering on a clustered date column, which V1.3.0__add_clustering_keys.sql already supports.
+Fixing this touches the orchestrator, most handlers, a table change and the Datasets and Jobs pages. Want me to put together a plan for it?
+
+Yes please provide the plan
+
+Thinking complete
+Updating plan
+I'll check how the orchestrator builds each rule's data and how the Datasets and Jobs pages trigger runs, so the plan names the exact places to change.
+
+Ran 3 commands
+
+
+
+
+Plan
+
+6 steps
+
+Incremental DQ checks
+Make incremental data-quality checks actually work. Each run checks only rows newer than a safe watermark (with a look-back for late data), table-level rules keep their whole-table meaning, and users can still force a full run.
+
+Target behaviour
+Datasets page: a dataset is marked Incremental with a date/timestamp column (for example UPDATED_AT) and an optional look-back (for example 2 days).
+
+Each run:
+
+The orchestrator reads the dataset's watermark: the highest value of the date column checked by the last successful incremental run.
+Row-level rules check only rows where date_col > watermark − lookback and date_col <= run_upper_bound. The upper bound is captured once at run start (MAX(date_col)), so every rule in the run checks the same window, even while new data is loading.
+Table-level rules (row count, schema, freshness, aggregates) check the whole table by default. Each rule can be switched to "new rows only".
+When the run finishes without execution errors (status SUCCESS or FAILURE, not ERROR), the watermark moves to run_upper_bound. An errored run leaves it unchanged, so no data is skipped.
+Rule failures still count as "checked": the failing rows are recorded in DQ_ERRORS and the watermark advances, which is the standard DQ behaviour. Re-checking is done by a full run, not by holding the watermark.
+Full re-check:
+
+The Jobs page gets a "Full run (ignore watermark)" toggle.
+EXECUTE_DQ_RULES_MASTER(..., P_MODE => 'FULL').
+Optional per-dataset "force full every N days".
+First run of a dataset: no watermark yet, so it checks the full table and sets the watermark.
+Current gaps being fixed
+The orchestrator never passes IS_INCREMENTAL, INCR_DATE_COLUMN_1/2 or a watermark to the handlers, so all runs are full.
+DQ_DATASET_RUN_LOG.MAX_VALIDATED_TIMESTAMP is never written.
+The app has no incremental setting.
+24 of 45 handlers ignore the filter, including range_value, uniqueness and unexpected_rows.
+Changes
+1. Schema: new ddl_dml/V1.8.0__incremental_dq.sql (additive, idempotent)
+DQ_DATASET: add INCR_LOOKBACK_MINUTES NUMBER DEFAULT 0 and FULL_RUN_EVERY_DAYS NUMBER. Reuse the existing IS_INCREMENTAL and INCR_DATE_COLUMN_1.
+New table DQ_DATASET_WATERMARK: (DATASET_ID PK, WATERMARK_VALUE TIMESTAMP_NTZ, LAST_RUN_ID, LAST_FULL_RUN_AT, UPDATED_AT). A separate table avoids scanning run logs and makes resetting easy.
+DQ_RULE_CONFIG: add INCR_SCOPE VARCHAR ('DEFAULT' | 'INCREMENTAL' | 'FULL'). DEFAULT means row-level rules check new rows and table-level rules check the whole table.
+DQ_DATASET_RUN_LOG: add RUN_MODE (FULL / INCREMENTAL), WINDOW_START, WINDOW_END, and start writing MAX_VALIDATED_TIMESTAMP.
+DQ_RULE_RESULTS: add RUN_MODE so pass rates aren't mixed across run types.
+2. Orchestrator: procedures/R__execute_dq_rules_master.sql
+New optional parameter P_MODE ('AUTO' default | 'FULL' | 'INCREMENTAL'). Existing calls from the project orchestrator, the scheduled-run wrapper and the Jobs page keep working.
+Decide the mode: AUTO uses incremental when the dataset is incremental, a watermark exists, and no periodic full run is due.
+Compute the window once: WINDOW_END = MAX(date_col) from the source table or query, and WINDOW_START = watermark − lookback.
+Add to every rule's data: RUN_MODE, INCR_COL, WINDOW_START, WINDOW_END, INCR_SCOPE, and the existing IS_INCREMENTAL/LAST_VALIDATED_TIMESTAMP fields for backward compatibility.
+After the run: write RUN_MODE/window to the run log, and update DQ_DATASET_WATERMARK with a MERGE only when the run status isn't ERROR.
+EXECUTE_DQ_RULES_PROJECT passes P_MODE through; the scheduled-run wrapper stays AUTO.
+3. Handlers: shared filter for all 45
+One small SQL helper function, FN_DQ_WINDOW_FILTER(rule VARIANT) RETURNS STRING, builds the WHERE fragment from the rule data: empty for a full scope, otherwise "col" > 'start' AND "col" <= 'end', with identifiers quoted.
+The 21 handlers that already filter switch their CONSTRUCT_INCREMENTAL_FILTER step to the helper and get the upper bound and look-back.
+The 24 that don't filter get the step added:
+Row-level by default: range_value, uniqueness, unexpected_rows, data_type, column_pair_a_greater_than_b, multicolumn_sum_equal.
+Table-level by default (whole table unless the rule is set to INCREMENTAL): table_row_count*, table_column_, columns_match_, column_to_exist, freshness, mean/median/sum/stdev/min/max/proportion_non_null. Reconciliation (table_row_count_equal_other_table) and source-file count stay FULL; they compare whole tables.
+The failed-row capture step uses the same filter, so DQ_ERRORS only gets rows from the window.
+4. App
+pages/datasets.py: an "Incremental" section in the add/edit form with a toggle, a date column picker (date/timestamp columns of the table or query only), look-back and full-run cadence. A watermark display with a Reset watermark button (with confirmation).
+pages/rules.py: "Scope" selector per rule (Default / New rows only / Whole table), visible only when the dataset is incremental.
+pages/jobs.py: a Run mode radio (Auto / Full / Incremental) passed as P_MODE; the run summary shows the window checked.
+pages/results.py: a Run mode and window badge on each run; trend charts default to comparing like with like.
+5. Performance
+Recommend or optionally add a clustering key on the source table's date column. Snowflake prunes partitions on range filters, so incremental runs scan only new micro-partitions.
+The MAX(date_col) for the upper bound is one cheap query per run.
+6. Verify (on DQ_SAMPLE.TEST_DATA, which has a CREATED_AT column)
+Mark 8011 incremental on CREATED_AT. The first run is full and sets the watermark.
+Insert 5 new rows (2 bad), then run. Only 5 rows are checked (ELEMENT_COUNT = 5), 2 failures, watermark advances.
+Run again with no new rows: 0 rows checked, rules pass, watermark unchanged.
+Insert a late row inside the look-back: it gets picked up.
+Force an ERROR, for example by pointing a rule at a missing column: the watermark doesn't move.
+Full mode: the whole table is checked, and the watermark is updated.
+Table-level rule (row count) still checks the whole table in incremental mode.
+Redeploy procedures and the app, then run --phase grants.
+7. Docs
+README "Incremental checks" section, plus a CHANGELOG entry.
+
+Out of scope (say if wanted)
+Change-data-capture via Snowflake streams (an exactly-once alternative to timestamp watermarks), for tables without a reliable update timestamp.
+Two date columns combined (INCR_DATE_COLUMN_2): kept as a fallback only, as today.
+V1.8.0 schema: watermark table, dataset/rule/run-log columns
+
+Additive, idempotent DDL
+
+Orchestrator: P_MODE, window calc, rule payload, safe watermark update
+
+Shared FN_DQ_WINDOW_FILTER and apply to all 45 handlers
+
+Row-level default incremental; table-level default full; recon stays full
+
+App: dataset incremental settings, rule scope, run mode on Jobs/Results
+
+Test end-to-end on DQ_SAMPLE.TEST_DATA (new, late, error, full cases)
+
+Redeploy, README and CHANGELOG
+
+The plan is above.
+
+How runs would work once it's built:
+
+Watermark: each dataset remembers the latest date value it has checked.
+Window: a run checks only rows from that point (minus an optional look-back for late data) up to the newest row that exists when the run starts.
+Safe on failure: the watermark only moves forward when the run finishes without errors, so a crashed run never skips data.
+Whole-table rules: row counts, schema, freshness, averages and reconciliation still check the whole table unless a rule is set otherwise.
+Full re-check: available any time from the Jobs page, and optionally on a schedule.
+Where the changes land:
+
+one new SQL migration;
+the rule-run orchestrator;
+a shared filter used by all 45 rule handlers;
+the Datasets, Rules, Jobs and Results pages.
+I'll test every case on the sample table: new rows, no new rows, a late row, an errored run, and a forced full run.
+
+Decision for you: should failed rules still move the watermark forward? I've planned yes, so failing rows are recorded once and not re-flagged every run, and you'd use a full run to re-check them. The alternative holds the watermark until the rules pass.
+
+Proceed, modify, or cancel?
+
+Procedd, i have one doubt How dq result stored, currenlt we have rows evaluated, unexpecetd row.. like thatn how it works for incremntal
