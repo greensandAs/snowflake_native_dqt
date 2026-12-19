@@ -231,6 +231,8 @@ section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover { back
 .sql-block { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-md); padding: 1rem 1.25rem; font-family: var(--mono); font-size: .78rem; color: #A5D6FF; line-height: 1.65; white-space: pre-wrap; overflow-x: auto; max-height: 380px; overflow-y: auto; }
 .sql-keyword { color: #FF7B72; }
 
+.brand-logo { padding: 1rem 1rem 0; }
+.brand-logo img { width: 140px; max-width: 100%; height: auto; display: block; }
 .sidebar-logo { padding: 1.25rem 1rem .875rem; border-bottom: 1px solid rgba(255,255,255,.08); margin-bottom: .5rem; }
 .logo-badge { display: flex; align-items: center; gap: 10px; }
 .logo-icon { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; background: linear-gradient(135deg, var(--ta-orange), var(--c-purple)); display: flex; align-items: center; justify-content: center; font-size: 16px; }

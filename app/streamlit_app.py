@@ -54,17 +54,21 @@ NAV_GROUPS = [
 
 # ── Sidebar ──
 with st.sidebar:
-    # Gradient logo badge
-    st.markdown("""
-    <div class="sidebar-logo">
-      <div class="logo-badge">
-        <div class="logo-icon">\U0001f6e1</div>
-        <div>
-          <div class="logo-text">DATA QUALITY APP</div>
-          <div class="logo-sub">Tiger Analytics</div>
-        </div>
-      </div>
-    </div>""", unsafe_allow_html=True)
+    # Brand logo (assets/tiger_analytics_logo.svg, copied from assest/logos/) above the app badge.
+    # Rendered via <img> so the SVG's own <style> block can't leak into the page; falls back to text.
+    _logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "tiger_analytics_logo.svg")
+    _logo_html = '<div class="logo-sub">Tiger Analytics</div>'
+    if os.path.exists(_logo_path):
+        import base64
+        with open(_logo_path, "rb") as _fh:
+            _logo_b64 = base64.b64encode(_fh.read()).decode()
+        _logo_html = ""
+        st.markdown(f'<div class="brand-logo"><img src="data:image/svg+xml;base64,{_logo_b64}" '
+                    f'alt="Tiger Analytics"></div>', unsafe_allow_html=True)
+    # Single-line HTML: indented multi-line HTML with an empty slot renders as a markdown code block
+    st.markdown(f'<div class="sidebar-logo"><div class="logo-badge"><div>'
+                f'<div class="logo-text">DATA QUALITY APP</div>{_logo_html}'
+                f'</div></div></div>', unsafe_allow_html=True)
 
     # Initialize page state
     if "page" not in st.session_state:

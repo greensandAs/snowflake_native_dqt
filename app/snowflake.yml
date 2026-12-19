@@ -17,6 +17,7 @@ mixins:
       - streamlit_app.py
       - .streamlit/config.toml
       - _font_face.css
+      - assets/tiger_analytics_logo.svg
       - shared/__init__.py
       - shared/db.py
       - shared/style.py
