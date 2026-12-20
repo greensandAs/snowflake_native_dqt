@@ -36,6 +36,7 @@ SEED_FILE = os.path.join(PROJECT_ROOT, "ddl_dml", "V1.1.0__seed_metadata.sql")
 PROC_DIR = os.path.join(PROJECT_ROOT, "procedures")
 HANDLER_DIR = os.path.join(PROC_DIR, "Handlers")
 APP_DIR = os.path.join(PROJECT_ROOT, "app")
+AI_DIR = os.path.join(PROJECT_ROOT, "ai")  # semantic view, glossary search, Cortex Agent (V1.9.2)
 GRANTS_FILE = os.path.join(PROJECT_ROOT, "early_access_rollout.sql")
 
 FRAMEWORK_DB = "DQ_FRAMEWORK"
@@ -55,7 +56,7 @@ APP_STAGE = f"{FRAMEWORK_DB}.{APP_SCHEMA}.{APP_NAME}_SRC"
 APP_RUNTIME = "SYSTEM$ST_CONTAINER_RUNTIME_PY3_11"
 
 # "all" runs every phase in this order
-PHASE_ORDER = ("infra", "tables", "seed", "procedures", "streamlit", "grants")
+PHASE_ORDER = ("infra", "tables", "seed", "procedures", "ai", "streamlit", "grants")
 PHASES = PHASE_ORDER + ("all",)
 # Phases needing account-level privileges run as ADMIN_ROLE; everything else as
 # OWNER_ROLE so the objects it creates are owned by DWHBI_DEVELOPER.
@@ -148,6 +149,9 @@ def collect_files(phase: str) -> list[str]:
         )
         # Then all handlers
         files.extend(sorted(glob.glob(os.path.join(HANDLER_DIR, "R__*.sql"))))
+    if phase == "ai":
+        # Semantic view, then the search service, then the agent that uses both (V1__, V2__, V3__)
+        files.extend(sorted(glob.glob(os.path.join(AI_DIR, "V*__*.sql"))))
     if phase == "grants" and os.path.exists(GRANTS_FILE):
         files.append(GRANTS_FILE)
     return files

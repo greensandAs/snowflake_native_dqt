@@ -107,6 +107,20 @@ def page():
     except Exception:
         pass
 
+    # Business impact of current issues, last 7 days (V1.9.2)
+    try:
+        _bi = session.sql(
+            f"SELECT CURRENCY AS CCY, SUM(IMPACT_AMOUNT)::FLOAT AS AMT, COUNT_IF(IMPACT_TIER = 'P1') AS P1, COUNT(*) AS N "
+            f"FROM {FQN}.VW_DQ_BUSINESS_IMPACT WHERE IS_LATEST_FOR_RULE "
+            f"AND RUN_TIMESTAMP >= DATEADD(day, -7, CURRENT_TIMESTAMP()) GROUP BY CURRENCY ORDER BY AMT DESC NULLS LAST").to_pandas()
+        if not _bi.empty:
+            _amts = ", ".join(f"{r.AMT:,.0f} {r.CCY}" for r in _bi.itertuples() if pd.notna(r.AMT) and r.CCY)
+            st.warning(f"\U0001f4bc  **Business impact (7 days):** {(_amts + ' at risk') if _amts else 'no amounts configured'} \u00b7 "
+                       f"{int(_bi['P1'].sum())} P1 issue(s) across {int(_bi['N'].sum())} failing rule(s) "
+                       "\u2014 see Business \u203a Business Impact.")
+    except Exception:
+        pass
+
     recon_health = dash_recon_health()
     if not recon_health.empty:
         failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]

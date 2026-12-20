@@ -3,6 +3,48 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — Business-aware DQ: business context, impact scoring, Cortex Agent (code only; not yet deployed)
+
+Failed rules are now valued in business terms (process, KPI, owner, amount at risk, Business Impact Score 0–100, tier
+P1–P4), and a Cortex Agent explains how error records affect the business. See README → *Business-aware DQ*.
+
+| File | Change |
+|---|---|
+| `ddl_dml/V1.9.2__business_context.sql` | **New**, additive. Tables `DQ_BUSINESS_DOMAIN`, `_PROCESS`, `_KPI`, `DQ_DATASET_BUSINESS_MAP`, `DQ_COLUMN_BUSINESS_MAP`, `DQ_RULE_BUSINESS_IMPACT`, `DQ_BUSINESS_IMPACT_RESULTS`, `DQ_BUSINESS_RUN_NARRATIVE`, `DQ_BUSINESS_CONTEXT_SUGGESTIONS`, `DQ_BUSINESS_DOCS`, `DQ_BUSINESS_SETTINGS` (seeded, existing values kept), sequence `BIZ_ID_SEQ`. Views `VW_DQ_BUSINESS_IMPACT`, `VW_DQ_RULE_RESULTS_BUSINESS`, `VW_DQ_KPI_HEALTH`, `VW_DQ_BUSINESS_GLOSSARY`. Named V1.9.2 because `deploy.py` sorts scripts as text |
+| `procedures/R__sp_business_impact.sql` | **New**. `SP_SCORE_BUSINESS_IMPACT(run [, narrative])`: impact models FIXED_PER_RECORD / SUM_OF_COLUMN (captured rows, `DQ_RECORD` fallback, extrapolated when capped) / FIXED_PER_FAILURE / CUSTOM_SQL / NONE, impacted entities from `DQ_FAILED_ROW_KEYS`, weighted score, tiers; re-scoring replaces the run's rows; optional AI_COMPLETE briefing. `SP_SUGGEST_BUSINESS_CONTEXT(dataset)`: AI suggestions from metadata only |
+| `procedures/R__sp_business_agent_tools.sql` | **New**, owner rights. `SP_AGENT_GET_ERROR_RECORDS` (max 50 rows, PII columns masked, reason when there are none), `SP_AGENT_EXPLAIN_RULE_IMPACT` (mapping, model, last outcomes, `GET_LINEAGE` downstream, gaps) |
+| `procedures/R__execute_dq_rules_master.sql` | New best-effort step `BUSINESS_IMPACT` after the watermark when a rule failed; never changes the return code |
+| `ai/V1__semantic_view.sql`, `V2__glossary_search.sql`, `V3__business_impact_agent.sql` | **New**. `SV_DQ_BUSINESS_IMPACT`, `CSS_DQ_BUSINESS_GLOSSARY`, `DQ_BUSINESS_IMPACT_AGENT` (Analyst, Search, 2 procedure tools) and grants to `DQ_APP_EARLY_ACCESS` |
+| `utility/deploy.py` | New phase `ai` between `procedures` and `streamlit` |
+| `app/pages/business_context.py`, `business_impact.py`, `ask_agent.py` | **New** pages in a *Business* nav group. Ask DQ Agent calls `SNOWFLAKE.CORTEX.DATA_AGENT_RUN` |
+| `app/pages/home.py`, `results.py`, `error_records.py` | Business impact banner (7 days / run) and per-rule consequence, owner and next action |
+| `app/shared/db.py`, `app/streamlit_app.py`, `app/snowflake.yml` | `business_settings()`, `agent_fqn()`; pages registered and added to artifacts |
+| `demo/11_business_impact_test.sql` | **New** end-to-end test on dataset 8031 (after `demo/10`) |
+| `README.md` | *Business-aware DQ* section, phase table, folder layout, pages |
+| `dq_native_app/` | Rebuilt (`build.py` passes). Tables, procedures and pages are packaged; `ai/` is not |
+
+**Verified locally (no Snowflake objects created; nothing deployed in `sz51262`):**
+- Score, tier and extrapolation functions on sample inputs.
+- `SP_SCORE_BUSINESS_IMPACT` main flow against a mocked session. SUM_OF_COLUMN: 300 over 2 of 4 captured rows extrapolates to 600. Plus 7 × 4 FIXED_PER_RECORD and a rule with no model: total 628, NO_MODEL status, one multi-row insert.
+- All new Python bodies parse. The master body still has no unpaired apostrophes. No 3.11-incompatible f-strings were found: no 3.11 interpreter was available, so this was checked with a tokenizer.
+- The agent spec parses as YAML with the 4 tools and their resources. `split_statements` gives the expected statements for every new SQL file.
+- The three pages ran under Streamlit `AppTest` with a stubbed session, with no exceptions:
+  - metrics 640 USD / 1 P1 / 7 records;
+  - the NO_MODEL warning;
+  - the chat round trip rendered text, a table and SQL from a canned `DATA_AGENT_RUN` response.
+
+**Not verified:**
+- Nothing was run in Snowflake. The semantic view, search service and agent DDL follow the current docs (`CREATE SEMANTIC VIEW`, `CREATE CORTEX SEARCH SERVICE`, agent spec with `generic` tools and `type: procedure` resources) but were not compiled.
+- The non-streaming `DATA_AGENT_RUN` response shape is parsed defensively but was not seen live.
+- Whether a Native App can own an agent, semantic view or search service.
+
+**Deploy in the target account** (as `DWHBI_DEVELOPER`):
+1. `deploy.py --phase tables`, then `--phase procedures`.
+2. `--phase ai`.
+3. `--phase streamlit`, then `--phase grants`.
+4. Run `demo/10` (if not already run), then `demo/11`.
+5. Then verified queries can be added to the semantic view and the agent evaluated with the agent-studio tools.
+
 ## 2026-12-20 — Error Records page (code only; not yet deployed)
 
 The error-records drill-down moved from Results (inline panel / dialog) to its own sidebar page, **Results › Error Records**.

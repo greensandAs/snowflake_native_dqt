@@ -172,3 +172,20 @@ def _clean_records(df, keep_rule):
 def error_records_sql(dataset_name, run_id, rule_id):
     return (f"SELECT * FROM {failure_table(dataset_name)}\n"
             f"WHERE DATASET_RUN_ID = {int(run_id)} AND RULE_CONFIG_ID = {int(rule_id)};")
+
+
+# ── Business-aware DQ (V1.9.2) ──
+@st.cache_data(ttl=60)
+def business_settings():
+    """DQ_BUSINESS_SETTINGS as {key: value}; {} before V1.9.2 is deployed."""
+    try:
+        rows = session.sql(f"SELECT SETTING_KEY, SETTING_VALUE FROM {FQN}.DQ_BUSINESS_SETTINGS").collect()
+        return {r["SETTING_KEY"]: r["SETTING_VALUE"] for r in rows}
+    except Exception:
+        return {}
+
+
+def agent_fqn():
+    """Fully qualified name of the business impact agent (created in the framework schema by deploy.py --phase ai)."""
+    name = business_settings().get("AGENT_NAME") or "DQ_BUSINESS_IMPACT_AGENT"
+    return f"{_qi(DQ_DB)}.{_qi(DQ_SCHEMA)}.{_qi(name.upper())}"

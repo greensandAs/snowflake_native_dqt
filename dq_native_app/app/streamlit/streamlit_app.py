@@ -30,6 +30,9 @@ from pages.jobs import page as jobs_page
 from pages.results import page as results_page
 from pages.error_records import page as error_records_page
 from pages.reconciliation import page as recon_page
+from pages.business_context import page as business_context_page
+from pages.business_impact import page as business_impact_page
+from pages.ask_agent import page as ask_agent_page
 from pages.schedules import page as schedules_page
 from pages.cost import page as cost_page
 
@@ -44,6 +47,9 @@ PAGE_MAP = {
     "\U0001f4ca Results": results_page,
     "\U0001f9fe Error Records": error_records_page,
     "\U0001f504 Reconciliation": recon_page,
+    "\U0001f3f7\ufe0f Business Context": business_context_page,
+    "\U0001f4bc Business Impact": business_impact_page,
+    "\U0001f916 Ask DQ Agent": ask_agent_page,
     "\u23f0 Schedules": schedules_page,
     "\U0001f4b0 Cost": cost_page,
 }
@@ -54,6 +60,7 @@ NAV_GROUPS = [
     ("Configuration", ["\U0001f4c1 Projects", "\U0001f4e6 Datasets", "\u2699\ufe0f Rules",
                        "\U0001f4da Rule Library"]),
     ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
+    ("Business", ["\U0001f4bc Business Impact", "\U0001f916 Ask DQ Agent", "\U0001f3f7\ufe0f Business Context"]),
     ("Results", ["\U0001f4ca Results", "\U0001f9fe Error Records", "\U0001f504 Reconciliation"]),
     ("Observability", ["\U0001f4b0 Cost"]),
 ]

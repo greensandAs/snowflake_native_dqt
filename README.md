@@ -189,8 +189,8 @@ DQM/
 ├── ddl_dml/
 │   ├── V1.0.0__create_framework_tables.sql   # All table + sequence DDL (IF NOT EXISTS)
 │   ├── V1.1.0__seed_metadata.sql             # Reference data (DELETE + INSERT)
-│   └── V1.2.0 … V1.9.1__*.sql                # Retention, clustering, schedules, profiler, cost,
-│                                              # library, incremental, schema drift (+ alerting)
+│   └── V1.2.0 … V1.9.2__*.sql                # Retention, clustering, schedules, profiler, cost,
+│                                              # library, incremental, schema drift (+ alerting), business context
 ├── procedures/
 │   ├── R__execute_dq_rules_master.sql         # Dataset orchestrator (Python SP, async queries)
 │   ├── R__execute_dq_rules_project.sql        # Project orchestrator (batch all datasets)
@@ -200,9 +200,12 @@ DQM/
 │   ├── R__sp_data_profiler.sql                # Column profiler
 │   ├── R__sp_recommend_dq_rules.sql           # AI rule recommender (AI_COMPLETE)
 │   ├── R__sp_rule_library.sql                 # Rule templates / rule sets / reuse
+│   ├── R__sp_business_impact.sql              # Business impact scoring, AI business-context suggestions
+│   ├── R__sp_business_agent_tools.sql         # Custom tools of the DQ business impact agent
 │   └── Handlers/
 │       ├── R__sp_uniqueness_check.sql         # Standalone handlers (5 active)
 │       └── ... (legacy handlers, kept for rollback)
+├── ai/                                        # Semantic view, glossary search service, Cortex Agent (phase ai)
 ├── app/
 │   ├── streamlit_app.py                       # Admin UI (multipage)
 │   ├── snowflake.yml                          # Workspace / container-runtime config
@@ -210,7 +213,7 @@ DQM/
 │   └── .streamlit/config.toml                 # Theme config
 ├── dq_native_app/                             # Native App package (built from the repo by build.py)
 ├── dashboard/dq-cost.dash                     # Snowsight cost dashboard
-├── demo/                                      # 00–10 demo and end-to-end test scripts
+├── demo/                                      # 00–11 demo and end-to-end test scripts
 ├── sample_data/test_data.csv                  # Sample data for demo/07–09
 ├── utility/
 │   ├── deploy.py                              # Automated deployer (workspace + CLI)
@@ -273,6 +276,7 @@ python utility/deploy.py --phase infra        # role, warehouse, compute pool, D
 python utility/deploy.py --phase tables       # ddl_dml/V*.sql except seed                     (DWHBI_DEVELOPER)
 python utility/deploy.py --phase seed         # ddl_dml/V*seed*.sql                            (DWHBI_DEVELOPER)
 python utility/deploy.py --phase procedures   # orchestrators, engine, handlers (non-destructive)  (DWHBI_DEVELOPER)
+python utility/deploy.py --phase ai           # ai/V*.sql: semantic view, glossary search, agent  (DWHBI_DEVELOPER)
 python utility/deploy.py --phase streamlit    # upload app/ + CREATE OR REPLACE STREAMLIT      (DWHBI_DEVELOPER)
 python utility/deploy.py --phase grants       # early_access_rollout.sql                       (ACCOUNTADMIN)
 ```
@@ -281,6 +285,7 @@ python utility/deploy.py --phase grants       # early_access_rollout.sql        
 |-------|---------|--------------|
 | `infra` | `ACCOUNTADMIN` | Runs `infra/V0.0.0__platform_setup.sql`, grants `DWHBI_DEVELOPER` to the current user |
 | `tables` / `seed` / `procedures` | `DWHBI_DEVELOPER` | Framework DDL, reference data and procedures |
+| `ai` | `DWHBI_DEVELOPER` | `SV_DQ_BUSINESS_IMPACT` semantic view, `CSS_DQ_BUSINESS_GLOSSARY` search service, `DQ_BUSINESS_IMPACT_AGENT` and their grants to `DQ_APP_EARLY_ACCESS` (needs `tables` and `procedures` first) |
 | `streamlit` | `DWHBI_DEVELOPER` | Uploads the files listed in `app/snowflake.yml` to `@DQ_FRAMEWORK.APP.DQAPP_EA_SRC` and creates `DQ_FRAMEWORK.APP.DQAPP_EA` with `COMPUTE_POOL = DQM_COMPUTE_POOL_XS`, `QUERY_WAREHOUSE = DWHBI_DEVELOPER_WH` |
 | `grants` | `ACCOUNTADMIN` | Applies `early_access_rollout.sql` (consumer roles, resource monitor, app USAGE) |
 
@@ -494,6 +499,68 @@ cost views need `SNOWFLAKE.USAGE_VIEWER`. See `dq_native_app/README.md` for buil
 
 ---
 
+## Business-aware DQ
+
+A failed rule says *what* is wrong with the data; the business layer says *what it costs and who should act*.
+Failed rules are valued after every run, and a Cortex Agent explains the impact of the error records.
+
+**Business context** (app page *Business › Business Context*, tables from `V1.9.2__business_context.sql`):
+
+| Level | Table | Holds |
+|---|---|---|
+| Domain → process → KPI | `DQ_BUSINESS_DOMAIN`, `DQ_BUSINESS_PROCESS`, `DQ_BUSINESS_KPI` | Owners, process criticality 1–5, SLA, KPI consumers, regulatory flag |
+| Dataset | `DQ_DATASET_BUSINESS_MAP` | Process (one primary, used for scoring), KPI, business entity, downstream consumers |
+| Column | `DQ_COLUMN_BUSINESS_MAP` | Business term, definition, CDE, PII (masked by the agent), value column (money) |
+| Rule | `DQ_RULE_BUSINESS_IMPACT` | Impact type, impact model, consequence in business language, recommended action |
+| Documents | `DQ_BUSINESS_DOCS` | Policies, data contracts, SLAs for the glossary search |
+
+**Impact models** (per rule):
+
+| Model | Amount |
+|---|---|
+| `FIXED_PER_RECORD` | failed records × `COST_PER_RECORD` |
+| `SUM_OF_COLUMN` | sum of the value column over the captured failed rows in `DQ_ERRORS`; scaled up to `UNEXPECTED_COUNT` when `failed_row_count` capped the capture (`AMOUNT_BASIS = EXTRAPOLATED`) |
+| `FIXED_PER_FAILURE` | `FIXED_COST_PER_FAILURE` once per failed run (aggregate, table and schema checks, which capture no rows) |
+| `CUSTOM_SQL` | a trusted `SELECT` returning one number; `{FAILED_ROWS}` is replaced by the rule's failed rows |
+| `NONE` | no amount, priority only |
+
+**Scoring** — `SP_SCORE_BUSINESS_IMPACT(run_id [, with_narrative])` runs at the end of `EXECUTE_DQ_RULES_MASTER` when a rule
+failed (best-effort: audit step `BUSINESS_IMPACT`, never changes the return code) and writes `DQ_BUSINESS_IMPACT_RESULTS`.
+Re-running it on a run replaces that run's rows, so a changed impact model can be applied to old runs (*Re-score run*).
+
+- Business Impact Score 0–100 = 100 × (0.35 severity + 0.30 process criticality + 0.25 breadth + 0.10 CDE), × 1.2 for
+  regulatory KPIs, capped at 100. Breadth reaches 1 at 10 % failing rows. Weights, thresholds and multiplier are in
+  `DQ_BUSINESS_SETTINGS`.
+- Tiers: P1 ≥ 75, P2 ≥ 50, P3 ≥ 25, else P4; an amount ≥ `P1_AMOUNT` (100,000) is always P1.
+- `STATUS`: `SCORED`, `NO_MODEL` (no impact model: no amount), `UNMAPPED` (dataset has no process: criticality 3, no
+  owner), `AMOUNT_FAILED` (for example `SUM_OF_COLUMN` with no captured rows).
+- Skipped (drift) and no-new-rows results are not scored; rules that errored have no result row and are not scored.
+- Optional AI briefing per run (`DQ_BUSINESS_RUN_NARRATIVE`): button on the Business Impact page, or every run when
+  `NARRATIVE_ON_RUN = TRUE` (AI credits per run).
+
+**AI suggestions** — `SP_SUGGEST_BUSINESS_CONTEXT(dataset_id)` proposes business terms, CDE / PII / value columns and
+rule consequences with `AI_COMPLETE`, from metadata only (column names, types, profile groups, rules; no data values).
+Suggestions are reviewed and accepted on the Columns tab.
+
+**Agent** — `DQ_BUSINESS_IMPACT_AGENT` (`ai/V3__business_impact_agent.sql`), used by *Business › Ask DQ Agent* through
+`SNOWFLAKE.CORTEX.DATA_AGENT_RUN` and available in Snowflake Intelligence:
+
+| Tool | Type | Answers |
+|---|---|---|
+| `dq_impact_analyst` | Cortex Analyst on `SV_DQ_BUSINESS_IMPACT` (`VW_DQ_BUSINESS_IMPACT`, `VW_DQ_RULE_RESULTS_BUSINESS`, `VW_DQ_KPI_HEALTH`) | Amount at risk, P1 issues, pass rates, KPI health by domain / process / owner / date |
+| `business_glossary` | Cortex Search on `CSS_DQ_BUSINESS_GLOSSARY` (`VW_DQ_BUSINESS_GLOSSARY`, 1 h lag) | Meaning of terms, processes, KPIs, rule consequences, documents |
+| `get_error_records` | `SP_AGENT_GET_ERROR_RECORDS` (owner rights) | Up to 50 failed rows of a rule in a run, PII columns masked, and why there are none |
+| `explain_rule_impact` | `SP_AGENT_EXPLAIN_RULE_IMPACT` (owner rights) | Rule, business mapping, impact model, last outcomes, downstream lineage (Enterprise Edition) |
+
+Notes:
+- `CUSTOM_IMPACT_SQL` runs as the framework owner: only trusted users should be able to edit it (same as `unexpected_rows`).
+- Masking applies to agent answers only. The app's Error Records page still shows raw rows (owner's rights).
+- Analyst and the search service run with the caller's role: `ai/V3` grants them to `DQ_APP_EARLY_ACCESS`.
+- Native App: tables, procedures and pages are packaged; the semantic view, search service and agent are not (the
+  *Ask DQ Agent* page says so). Whether a Native App can own them was not verified.
+
+---
+
 ## Demo & tests
 
 | Script | Covers |
@@ -506,6 +573,7 @@ cost views need `SNOWFLAKE.USAGE_VIEWER`. See `dq_native_app/README.md` for buil
 | `demo/08` | Incremental checks end to end |
 | `demo/09` | Schema drift end to end |
 | `demo/10` | Referential integrity end to end (orphans, NULL keys, parent filter, `mostly`, broken rule) |
+| `demo/11` | Business impact end to end (context, scoring, re-scoring, agent tools with masking, AI suggestions, agent) |
 
 > Authoring rule: procedure bodies are single-quoted strings — never use an apostrophe inside them,
 > even in comments (write `do not`, or double it as `''`).
@@ -545,6 +613,11 @@ link opens to a permission error.
 | **Error Records** | Failed rows stored for a dataset / run / rule, or for **All failed rules** of a run: rule column highlighted, search, CSV download, the SQL used, and why a rule has no rows; `unexpected_rows` shows and can run its stored query. **Back to Results** keeps the run |
 | **Reconciliation** | SCD2 cross-layer validation display |
 | **Schedules** | Snowflake Task schedules and schema-drift email alerts |
+| **Business Impact** | Amount at risk, P1 issues, failed records, affected entities and KPIs; impact by process and type; issues ranked by Business Impact Score (open error records or ask the agent); KPI health; trend; AI run briefing and re-scoring |
+| **Ask DQ Agent** | Chat with `DQ_BUSINESS_IMPACT_AGENT`: answers in business terms, with the SQL and tables it used |
+| **Business Context** | Domains, processes, KPIs, dataset and column mapping, rule impact models, documents, AI suggestions, scoring settings |
+
+Home, Rule Results and Error Records also show the business impact of the current issues, the run, or the rule.
 
 ### Error records drill-down
 

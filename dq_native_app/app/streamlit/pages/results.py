@@ -102,6 +102,19 @@ def page():
                 f"{rows_txt} row(s). Row-level rule counts cover this window only; rules marked FULL "
                 f"checked the whole table.")
 
+    # Business impact of this run's failures (V1.9.2); silent before V1.9.2 is deployed
+    try:
+        _bi = session.sql(
+            f"SELECT COUNT(*) AS N, SUM(IMPACT_AMOUNT)::FLOAT AS AMT, MAX(CURRENCY) AS CCY, COUNT_IF(IMPACT_TIER = 'P1') AS P1, "
+            f"MAX_BY(PROCESS_NAME, IMPACT_SCORE) AS PROC FROM {FQN}.VW_DQ_BUSINESS_IMPACT WHERE DATASET_RUN_ID = ?",
+            params=[int(sel_run_id)]).collect()[0]
+        if _bi["N"]:
+            _amt = f"{_bi['AMT']:,.0f} {_bi['CCY']} at risk" if _bi["AMT"] is not None else "no amount configured"
+            st.warning(f"\U0001f4bc  Business impact: {_amt} \u00b7 {_bi['P1']} P1 issue(s) \u00b7 most affected process: "
+                       f"{_bi['PROC'] or 'unmapped'}. See Business \u203a Business Impact.")
+    except Exception:
+        pass
+
     results_df = load_results(sel_id, sel_run_id)
 
     if results_df.empty:

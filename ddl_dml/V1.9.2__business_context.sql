@@ -1,0 +1,310 @@
+-- Business-aware DQ (V1.9.2): business context model, rule impact models, per-run impact results. Additive and idempotent.
+-- Named V1.9.2, not V1.10.0, because deploy.py sorts the scripts as text.
+--   DQ_BUSINESS_DOMAIN / _PROCESS / _KPI   what the business does with the data, who owns it, how critical it is
+--   DQ_DATASET_BUSINESS_MAP                dataset -> process (and optionally KPI), business entity, consumers
+--   DQ_COLUMN_BUSINESS_MAP                 column -> business term, definition, CDE / PII / value-column flags
+--   DQ_RULE_BUSINESS_IMPACT                per rule: impact type, impact model (how one failure is valued), consequence text
+--   DQ_BUSINESS_IMPACT_RESULTS             written by SP_SCORE_BUSINESS_IMPACT for every failed rule of a run
+--   DQ_BUSINESS_RUN_NARRATIVE              AI_COMPLETE plain-language summary of a run (optional)
+--   DQ_BUSINESS_CONTEXT_SUGGESTIONS        AI suggestions from SP_SUGGEST_BUSINESS_CONTEXT, reviewed in the app
+--   DQ_BUSINESS_DOCS                       free-text policies / data contracts / SLAs, indexed by the glossary search service
+--   DQ_BUSINESS_SETTINGS                   key/value settings (currency, score weights, tiers, AI model, agent name)
+-- Co-authored with CoCo
+
+USE DATABASE {{framework_db}};
+USE SCHEMA {{framework_schema}};
+
+CREATE SEQUENCE IF NOT EXISTS BIZ_ID_SEQ START = 1 INCREMENT = 1;
+
+CREATE TABLE IF NOT EXISTS DQ_BUSINESS_DOMAIN (
+    DOMAIN_ID       NUMBER(38,0) DEFAULT BIZ_ID_SEQ.NEXTVAL,
+    DOMAIN_NAME     VARCHAR(255) NOT NULL,
+    DESCRIPTION     VARCHAR,
+    OWNER_NAME      VARCHAR(255),
+    OWNER_EMAIL     VARCHAR(255),
+    CREATED_BY      VARCHAR(255) DEFAULT CURRENT_USER(),
+    CREATED_AT      TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ,
+    UPDATED_AT      TIMESTAMP_NTZ(9)
+);
+
+CREATE TABLE IF NOT EXISTS DQ_BUSINESS_PROCESS (
+    PROCESS_ID      NUMBER(38,0) DEFAULT BIZ_ID_SEQ.NEXTVAL,
+    DOMAIN_ID       NUMBER(38,0),
+    PROCESS_NAME    VARCHAR(255) NOT NULL,
+    DESCRIPTION     VARCHAR,
+    CRITICALITY     NUMBER(1,0) DEFAULT 3,      -- 1 (low) .. 5 (business critical)
+    OWNER_NAME      VARCHAR(255),
+    OWNER_EMAIL     VARCHAR(255),
+    SLA_DESCRIPTION VARCHAR,
+    CREATED_BY      VARCHAR(255) DEFAULT CURRENT_USER(),
+    CREATED_AT      TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ,
+    UPDATED_AT      TIMESTAMP_NTZ(9)
+);
+
+CREATE TABLE IF NOT EXISTS DQ_BUSINESS_KPI (
+    KPI_ID          NUMBER(38,0) DEFAULT BIZ_ID_SEQ.NEXTVAL,
+    PROCESS_ID      NUMBER(38,0),
+    KPI_NAME        VARCHAR(255) NOT NULL,
+    DESCRIPTION     VARCHAR,
+    CONSUMERS       VARCHAR,                    -- reports, dashboards, teams, data products that use the KPI
+    IS_REGULATORY   BOOLEAN DEFAULT FALSE,
+    REGULATION      VARCHAR(255),               -- e.g. SOX, GDPR, IFRS 9
+    CREATED_BY      VARCHAR(255) DEFAULT CURRENT_USER(),
+    CREATED_AT      TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ,
+    UPDATED_AT      TIMESTAMP_NTZ(9)
+);
+
+CREATE TABLE IF NOT EXISTS DQ_DATASET_BUSINESS_MAP (
+    DATASET_ID           NUMBER(38,0) NOT NULL,
+    PROCESS_ID           NUMBER(38,0) NOT NULL,
+    KPI_ID               NUMBER(38,0),
+    BUSINESS_ENTITY      VARCHAR(255),          -- Customer, Order, Invoice, ...
+    DOWNSTREAM_CONSUMERS VARCHAR,
+    IS_PRIMARY           BOOLEAN DEFAULT TRUE,  -- the process used for scoring when a dataset serves several
+    CREATED_BY           VARCHAR(255) DEFAULT CURRENT_USER(),
+    CREATED_AT           TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ
+);
+
+CREATE TABLE IF NOT EXISTS DQ_COLUMN_BUSINESS_MAP (
+    DATASET_ID       NUMBER(38,0) NOT NULL,
+    COLUMN_NAME      VARCHAR(255) NOT NULL,
+    BUSINESS_TERM    VARCHAR(255),
+    DEFINITION       VARCHAR,
+    IS_CDE           BOOLEAN DEFAULT FALSE,     -- critical data element
+    IS_PII           BOOLEAN DEFAULT FALSE,     -- masked by the agent tools
+    IS_VALUE_COLUMN  BOOLEAN DEFAULT FALSE,     -- monetary amount used by the SUM_OF_COLUMN impact model
+    SOURCE           VARCHAR(20) DEFAULT 'MANUAL',  -- MANUAL | AI
+    UPDATED_BY       VARCHAR(255) DEFAULT CURRENT_USER(),
+    UPDATED_AT       TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ
+);
+
+-- IMPACT_MODEL:
+--   FIXED_PER_RECORD  failed records x COST_PER_RECORD (e.g. manual fix effort, returned mail)
+--   SUM_OF_COLUMN     SUM(VALUE_COLUMN) over the captured failed rows, extrapolated to UNEXPECTED_COUNT when capture was capped
+--   FIXED_PER_FAILURE FIXED_COST_PER_FAILURE once per failed run (aggregate / table / schema checks that capture no rows)
+--   CUSTOM_SQL        CUSTOM_IMPACT_SQL: a SELECT returning one number; {FAILED_ROWS} is replaced by the rule's failed rows of the run
+--                     (single braces on purpose: schemachange renders double-brace tokens as Jinja)
+--   NONE              scored for priority only, no amount
+CREATE TABLE IF NOT EXISTS DQ_RULE_BUSINESS_IMPACT (
+    RULE_CONFIG_ID         NUMBER(38,0) NOT NULL,
+    IMPACT_TYPE            VARCHAR(30) DEFAULT 'OPERATIONAL',   -- REVENUE | COST | COMPLIANCE | CUSTOMER_EXPERIENCE | OPERATIONAL
+    IMPACT_MODEL           VARCHAR(30) DEFAULT 'NONE',
+    COST_PER_RECORD        NUMBER(18,4),
+    VALUE_COLUMN           VARCHAR(255),
+    FIXED_COST_PER_FAILURE NUMBER(18,4),
+    CUSTOM_IMPACT_SQL      VARCHAR,
+    CURRENCY               VARCHAR(3),
+    KPI_ID                 NUMBER(38,0),        -- overrides the dataset KPI for this rule
+    CONSEQUENCE_TEXT       VARCHAR,             -- business language: what goes wrong when this rule fails
+    RECOMMENDED_ACTION     VARCHAR,
+    SOURCE                 VARCHAR(20) DEFAULT 'MANUAL',
+    UPDATED_BY             VARCHAR(255) DEFAULT CURRENT_USER(),
+    UPDATED_AT             TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ
+);
+
+CREATE TABLE IF NOT EXISTS DQ_BUSINESS_IMPACT_RESULTS (
+    DATASET_RUN_ID     NUMBER(38,0) NOT NULL,
+    DATASET_ID         NUMBER(38,0),
+    RULE_CONFIG_ID     NUMBER(38,0),
+    RUN_TIMESTAMP      TIMESTAMP_NTZ(9),
+    DOMAIN_ID          NUMBER(38,0),
+    PROCESS_ID         NUMBER(38,0),
+    KPI_ID             NUMBER(38,0),
+    IMPACT_TYPE        VARCHAR(30),
+    IMPACT_MODEL       VARCHAR(30),
+    FAILED_RECORDS     NUMBER(38,0),            -- UNEXPECTED_COUNT of the rule
+    CAPTURED_RECORDS   NUMBER(38,0),            -- rows stored in DQ_ERRORS for the rule
+    IMPACTED_ENTITIES  NUMBER(38,0),            -- distinct failed keys (DQ_FAILED_ROW_KEYS), else captured rows
+    IMPACT_AMOUNT      NUMBER(18,2),
+    CURRENCY           VARCHAR(3),
+    AMOUNT_BASIS       VARCHAR(30),             -- CAPTURED_ROWS | EXTRAPOLATED | PER_RECORD | PER_FAILURE | CUSTOM_SQL
+    IMPACT_SCORE       NUMBER(5,1),             -- 0..100
+    IMPACT_TIER        VARCHAR(2),              -- P1..P4
+    SCORE_FACTORS      VARIANT,
+    CONSEQUENCE_TEXT   VARCHAR,
+    RECOMMENDED_ACTION VARCHAR,
+    OWNER_NAME         VARCHAR(255),
+    OWNER_EMAIL        VARCHAR(255),
+    STATUS             VARCHAR(20),             -- SCORED | NO_MODEL | UNMAPPED | AMOUNT_FAILED
+    STATUS_MESSAGE     VARCHAR,
+    CREATED_AT         TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ
+);
+
+CREATE TABLE IF NOT EXISTS DQ_BUSINESS_RUN_NARRATIVE (
+    DATASET_RUN_ID NUMBER(38,0) NOT NULL,
+    NARRATIVE      VARCHAR,
+    MODEL_NAME     VARCHAR(100),
+    CREATED_AT     TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ
+);
+
+CREATE TABLE IF NOT EXISTS DQ_BUSINESS_CONTEXT_SUGGESTIONS (
+    SUGGESTION_ID NUMBER(38,0) DEFAULT BIZ_ID_SEQ.NEXTVAL,
+    DATASET_ID    NUMBER(38,0),
+    TARGET_TYPE   VARCHAR(20),                  -- COLUMN | RULE | DATASET
+    TARGET_KEY    VARCHAR(255),                 -- column name / rule config id
+    SUGGESTION    VARIANT,
+    STATUS        VARCHAR(20) DEFAULT 'PENDING',  -- PENDING | ACCEPTED | REJECTED
+    MODEL_NAME    VARCHAR(100),
+    CREATED_AT    TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ
+);
+
+CREATE TABLE IF NOT EXISTS DQ_BUSINESS_DOCS (
+    DOC_ID     NUMBER(38,0) DEFAULT BIZ_ID_SEQ.NEXTVAL,
+    TITLE      VARCHAR(500) NOT NULL,
+    DOC_TYPE   VARCHAR(50) DEFAULT 'POLICY',    -- POLICY | DATA_CONTRACT | SLA | RUNBOOK | OTHER
+    DOMAIN_ID  NUMBER(38,0),
+    CONTENT    VARCHAR,
+    CREATED_BY VARCHAR(255) DEFAULT CURRENT_USER(),
+    CREATED_AT TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ
+);
+
+CREATE TABLE IF NOT EXISTS DQ_BUSINESS_SETTINGS (
+    SETTING_KEY   VARCHAR(100) NOT NULL,
+    SETTING_VALUE VARCHAR,
+    DESCRIPTION   VARCHAR,
+    UPDATED_AT    TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ
+);
+
+-- Defaults; existing values are kept on re-run
+MERGE INTO DQ_BUSINESS_SETTINGS t
+USING (
+    SELECT * FROM VALUES
+        ('CURRENCY', 'USD', 'Currency used when a rule impact model does not set one'),
+        ('SCORE_WEIGHTS', '{"severity":0.35,"criticality":0.30,"breadth":0.25,"cde":0.10}', 'Business Impact Score weights (sum 1)'),
+        ('BREADTH_FULL_PCT', '10', 'Failure percent at which the breadth factor reaches 1'),
+        ('REGULATORY_MULTIPLIER', '1.2', 'Score multiplier when the KPI is regulatory'),
+        ('TIER_THRESHOLDS', '{"P1":75,"P2":50,"P3":25}', 'Score thresholds for P1..P3; below P3 is P4'),
+        ('P1_AMOUNT', '100000', 'An impact amount at or above this is always P1'),
+        ('NARRATIVE_ON_RUN', 'FALSE', 'TRUE = every DQ run with failures also writes an AI narrative (AI credits per run)'),
+        ('AI_MODEL', 'claude-sonnet-4-5', 'Model for narratives and business-context suggestions'),
+        ('AGENT_NAME', 'DQ_BUSINESS_IMPACT_AGENT', 'Cortex Agent in the framework schema used by the Ask DQ Agent page'),
+        ('MASK_PII', 'TRUE', 'Agent tools mask columns flagged IS_PII')
+    AS v(K, V, D)
+) s ON t.SETTING_KEY = s.K
+WHEN NOT MATCHED THEN INSERT (SETTING_KEY, SETTING_VALUE, DESCRIPTION) VALUES (s.K, s.V, s.D);
+
+-- Impact results with every business attribute, one row per failed rule and run (source of the semantic view)
+CREATE OR REPLACE VIEW VW_DQ_BUSINESS_IMPACT AS
+SELECT
+    i.DATASET_RUN_ID, i.RULE_CONFIG_ID, i.RUN_TIMESTAMP, i.RUN_TIMESTAMP::DATE AS RUN_DATE,
+    d.DATASET_ID, d.DATASET_NAME, d.LAYER,
+    p.PROJECT_ID, p.PROJECT_NAME, p.BU_NAME,
+    bd.DOMAIN_NAME, bp.PROCESS_NAME, bp.CRITICALITY AS PROCESS_CRITICALITY,
+    k.KPI_NAME, COALESCE(k.IS_REGULATORY, FALSE) AS IS_REGULATORY, k.REGULATION,
+    rc.EXPECTATION_NAME, rc.COLUMN_NAME, rc.DIMENSION, rc.SEVERITY,
+    cm.BUSINESS_TERM, COALESCE(cm.IS_CDE, FALSE) AS IS_CDE,
+    i.IMPACT_TYPE, i.IMPACT_MODEL, i.FAILED_RECORDS, i.CAPTURED_RECORDS, i.IMPACTED_ENTITIES,
+    i.IMPACT_AMOUNT, i.CURRENCY, i.AMOUNT_BASIS, i.IMPACT_SCORE, i.IMPACT_TIER,
+    i.CONSEQUENCE_TEXT, i.RECOMMENDED_ACTION, i.OWNER_NAME, i.OWNER_EMAIL, i.STATUS, i.STATUS_MESSAGE,
+    i.SCORE_FACTORS,
+    ROW_NUMBER() OVER (PARTITION BY i.RULE_CONFIG_ID ORDER BY i.DATASET_RUN_ID DESC) = 1 AS IS_LATEST_FOR_RULE
+FROM DQ_BUSINESS_IMPACT_RESULTS i
+LEFT JOIN DQ_DATASET d            ON d.DATASET_ID = i.DATASET_ID
+LEFT JOIN DQ_PROJECTS p           ON p.PROJECT_ID = d.PROJECT_ID
+LEFT JOIN DQ_BUSINESS_PROCESS bp  ON bp.PROCESS_ID = i.PROCESS_ID
+LEFT JOIN DQ_BUSINESS_DOMAIN bd   ON bd.DOMAIN_ID = i.DOMAIN_ID
+LEFT JOIN DQ_BUSINESS_KPI k       ON k.KPI_ID = i.KPI_ID
+LEFT JOIN DQ_RULE_CONFIG rc       ON rc.RULE_CONFIG_ID = i.RULE_CONFIG_ID
+LEFT JOIN DQ_COLUMN_BUSINESS_MAP cm
+       ON cm.DATASET_ID = i.DATASET_ID AND UPPER(cm.COLUMN_NAME) = UPPER(rc.COLUMN_NAME);
+
+-- Every rule result (passed and failed) with its business context: pass rates by domain / process / KPI
+CREATE OR REPLACE VIEW VW_DQ_RULE_RESULTS_BUSINESS AS
+SELECT
+    r.DATASET_RUN_ID, r.RULE_CONFIG_ID, r.RUN_TIMESTAMP, r.RUN_TIMESTAMP::DATE AS RUN_DATE,
+    d.DATASET_ID, d.DATASET_NAME, p.PROJECT_NAME,
+    bd.DOMAIN_NAME, bp.PROCESS_NAME, k.KPI_NAME,
+    rc.EXPECTATION_NAME, rc.COLUMN_NAME, COALESCE(r.DIMENSION, rc.DIMENSION) AS DIMENSION, rc.SEVERITY,
+    r.IS_SUCCESS, r.ELEMENT_COUNT, r.UNEXPECTED_COUNT, r.UNEXPECTED_PERCENT
+FROM DQ_RULE_RESULTS r
+LEFT JOIN DQ_DATASET d       ON d.DATASET_ID = r.DATASET_ID
+LEFT JOIN DQ_PROJECTS p      ON p.PROJECT_ID = d.PROJECT_ID
+LEFT JOIN DQ_RULE_CONFIG rc  ON rc.RULE_CONFIG_ID = r.RULE_CONFIG_ID
+LEFT JOIN DQ_DATASET_BUSINESS_MAP m
+       ON m.DATASET_ID = r.DATASET_ID AND COALESCE(m.IS_PRIMARY, TRUE)
+LEFT JOIN DQ_BUSINESS_PROCESS bp ON bp.PROCESS_ID = m.PROCESS_ID
+LEFT JOIN DQ_BUSINESS_DOMAIN bd  ON bd.DOMAIN_ID = bp.DOMAIN_ID
+LEFT JOIN DQ_BUSINESS_KPI k      ON k.KPI_ID = m.KPI_ID
+WHERE r.SKIP_REASON IS NULL AND NOT COALESCE(r.NO_NEW_ROWS, FALSE);
+
+-- KPI health from the latest run of each rule feeding the KPI
+CREATE OR REPLACE VIEW VW_DQ_KPI_HEALTH AS
+WITH latest AS (
+    SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.RULE_CONFIG_ID ORDER BY r.DATASET_RUN_ID DESC) AS RN
+    FROM DQ_RULE_RESULTS r
+    WHERE r.SKIP_REASON IS NULL AND NOT COALESCE(r.NO_NEW_ROWS, FALSE)
+), rule_kpi AS (
+    SELECT rc.RULE_CONFIG_ID, rc.DATASET_ID, COALESCE(bi.KPI_ID, m.KPI_ID) AS KPI_ID
+    FROM DQ_RULE_CONFIG rc
+    LEFT JOIN DQ_RULE_BUSINESS_IMPACT bi ON bi.RULE_CONFIG_ID = rc.RULE_CONFIG_ID
+    LEFT JOIN DQ_DATASET_BUSINESS_MAP m  ON m.DATASET_ID = rc.DATASET_ID AND COALESCE(m.IS_PRIMARY, TRUE)
+    WHERE COALESCE(rc.IS_ACTIVE, TRUE)
+)
+SELECT
+    k.KPI_ID, k.KPI_NAME, k.IS_REGULATORY, bp.PROCESS_NAME, bd.DOMAIN_NAME,
+    COUNT(l.RULE_CONFIG_ID) AS RULES_CHECKED,
+    COUNT_IF(l.IS_SUCCESS = FALSE) AS RULES_FAILING,
+    ROUND(100 * COUNT_IF(l.IS_SUCCESS) / NULLIF(COUNT(l.RULE_CONFIG_ID), 0), 1) AS PASS_RATE,
+    SUM(i.IMPACT_AMOUNT) AS AMOUNT_AT_RISK,
+    MAX(i.IMPACT_SCORE) AS MAX_IMPACT_SCORE,
+    MAX(l.RUN_TIMESTAMP) AS LAST_CHECKED_AT
+FROM DQ_BUSINESS_KPI k
+LEFT JOIN DQ_BUSINESS_PROCESS bp ON bp.PROCESS_ID = k.PROCESS_ID
+LEFT JOIN DQ_BUSINESS_DOMAIN bd  ON bd.DOMAIN_ID = bp.DOMAIN_ID
+LEFT JOIN rule_kpi rk            ON rk.KPI_ID = k.KPI_ID
+LEFT JOIN latest l               ON l.RULE_CONFIG_ID = rk.RULE_CONFIG_ID AND l.RN = 1
+LEFT JOIN DQ_BUSINESS_IMPACT_RESULTS i
+       ON i.DATASET_RUN_ID = l.DATASET_RUN_ID AND i.RULE_CONFIG_ID = l.RULE_CONFIG_ID AND l.IS_SUCCESS = FALSE
+GROUP BY k.KPI_ID, k.KPI_NAME, k.IS_REGULATORY, bp.PROCESS_NAME, bd.DOMAIN_NAME;
+
+-- Business glossary text for the Cortex Search service (ai/V2__glossary_search.sql)
+CREATE OR REPLACE VIEW VW_DQ_BUSINESS_GLOSSARY AS
+SELECT 'DOMAIN-' || DOMAIN_ID AS DOC_KEY, 'DOMAIN' AS DOC_TYPE, DOMAIN_NAME AS TITLE,
+       'Business domain ' || DOMAIN_NAME || '. ' || COALESCE(DESCRIPTION, '')
+         || ' Owner: ' || COALESCE(OWNER_NAME, 'not set') || '.' AS CONTENT,
+       DOMAIN_NAME, NULL::VARCHAR AS PROCESS_NAME, NULL::VARCHAR AS DATASET_NAME, NULL::NUMBER AS RULE_CONFIG_ID
+FROM DQ_BUSINESS_DOMAIN
+UNION ALL
+SELECT 'PROCESS-' || bp.PROCESS_ID, 'PROCESS', bp.PROCESS_NAME,
+       'Business process ' || bp.PROCESS_NAME || ' (domain ' || COALESCE(bd.DOMAIN_NAME, '-') || ', criticality '
+         || COALESCE(bp.CRITICALITY, 3) || ' of 5). ' || COALESCE(bp.DESCRIPTION, '')
+         || ' SLA: ' || COALESCE(bp.SLA_DESCRIPTION, 'not set') || '. Owner: ' || COALESCE(bp.OWNER_NAME, 'not set') || '.',
+       bd.DOMAIN_NAME, bp.PROCESS_NAME, NULL, NULL
+FROM DQ_BUSINESS_PROCESS bp LEFT JOIN DQ_BUSINESS_DOMAIN bd ON bd.DOMAIN_ID = bp.DOMAIN_ID
+UNION ALL
+SELECT 'KPI-' || k.KPI_ID, 'KPI', k.KPI_NAME,
+       'KPI ' || k.KPI_NAME || ' (process ' || COALESCE(bp.PROCESS_NAME, '-') || '). ' || COALESCE(k.DESCRIPTION, '')
+         || ' Used by: ' || COALESCE(k.CONSUMERS, 'not set') || '.'
+         || IFF(k.IS_REGULATORY, ' Regulatory reporting: ' || COALESCE(k.REGULATION, 'yes') || '.', ''),
+       bd.DOMAIN_NAME, bp.PROCESS_NAME, NULL, NULL
+FROM DQ_BUSINESS_KPI k
+LEFT JOIN DQ_BUSINESS_PROCESS bp ON bp.PROCESS_ID = k.PROCESS_ID
+LEFT JOIN DQ_BUSINESS_DOMAIN bd  ON bd.DOMAIN_ID = bp.DOMAIN_ID
+UNION ALL
+SELECT 'COLUMN-' || cm.DATASET_ID || '-' || cm.COLUMN_NAME, 'BUSINESS_TERM', COALESCE(cm.BUSINESS_TERM, cm.COLUMN_NAME),
+       'Column ' || cm.COLUMN_NAME || ' of dataset ' || COALESCE(d.DATASET_NAME, '-') || ' means "'
+         || COALESCE(cm.BUSINESS_TERM, cm.COLUMN_NAME) || '": ' || COALESCE(cm.DEFINITION, 'no definition') || '.'
+         || IFF(cm.IS_CDE, ' Critical data element.', '') || IFF(cm.IS_PII, ' Personal data.', '')
+         || IFF(cm.IS_VALUE_COLUMN, ' Monetary value used for impact.', ''),
+       bd.DOMAIN_NAME, bp.PROCESS_NAME, d.DATASET_NAME, NULL
+FROM DQ_COLUMN_BUSINESS_MAP cm
+LEFT JOIN DQ_DATASET d ON d.DATASET_ID = cm.DATASET_ID
+LEFT JOIN DQ_DATASET_BUSINESS_MAP m ON m.DATASET_ID = cm.DATASET_ID AND COALESCE(m.IS_PRIMARY, TRUE)
+LEFT JOIN DQ_BUSINESS_PROCESS bp ON bp.PROCESS_ID = m.PROCESS_ID
+LEFT JOIN DQ_BUSINESS_DOMAIN bd  ON bd.DOMAIN_ID = bp.DOMAIN_ID
+UNION ALL
+SELECT 'RULE-' || bi.RULE_CONFIG_ID, 'RULE_IMPACT', rc.EXPECTATION_NAME || ' on ' || COALESCE(rc.COLUMN_NAME, 'table'),
+       'Rule ' || bi.RULE_CONFIG_ID || ' (' || rc.EXPECTATION_NAME || ' on ' || COALESCE(rc.COLUMN_NAME, 'table')
+         || ', dataset ' || COALESCE(d.DATASET_NAME, '-') || ', severity ' || COALESCE(rc.SEVERITY, '-') || '). Impact type '
+         || COALESCE(bi.IMPACT_TYPE, '-') || '. When it fails: ' || COALESCE(bi.CONSEQUENCE_TEXT, 'not described')
+         || ' Recommended action: ' || COALESCE(bi.RECOMMENDED_ACTION, 'not set') || '.',
+       bd.DOMAIN_NAME, bp.PROCESS_NAME, d.DATASET_NAME, bi.RULE_CONFIG_ID
+FROM DQ_RULE_BUSINESS_IMPACT bi
+LEFT JOIN DQ_RULE_CONFIG rc ON rc.RULE_CONFIG_ID = bi.RULE_CONFIG_ID
+LEFT JOIN DQ_DATASET d      ON d.DATASET_ID = rc.DATASET_ID
+LEFT JOIN DQ_DATASET_BUSINESS_MAP m ON m.DATASET_ID = rc.DATASET_ID AND COALESCE(m.IS_PRIMARY, TRUE)
+LEFT JOIN DQ_BUSINESS_PROCESS bp ON bp.PROCESS_ID = m.PROCESS_ID
+LEFT JOIN DQ_BUSINESS_DOMAIN bd  ON bd.DOMAIN_ID = bp.DOMAIN_ID
+UNION ALL
+SELECT 'DOC-' || dc.DOC_ID, dc.DOC_TYPE, dc.TITLE, dc.CONTENT, bd.DOMAIN_NAME, NULL, NULL, NULL
+FROM DQ_BUSINESS_DOCS dc LEFT JOIN DQ_BUSINESS_DOMAIN bd ON bd.DOMAIN_ID = dc.DOMAIN_ID;

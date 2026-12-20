@@ -119,7 +119,31 @@ def page():
     if rule_id is None:
         _all_rules(failed, ds_name, run_id)
     else:
+        _business_impact_note(run_id, rule_id)
         _error_records_panel(failed[failed["RULE_CONFIG_ID"] == rule_id].iloc[0], run_id, key="er")
+
+
+def _business_impact_note(run_id, rule_id):
+    """What these records mean for the business (V1.9.2); silent when not scored or not deployed."""
+    try:
+        rows = session.sql(
+            f"SELECT IMPACT_TIER, IMPACT_SCORE, IMPACT_AMOUNT::FLOAT AS AMT, CURRENCY, PROCESS_NAME, KPI_NAME, "
+            f"CONSEQUENCE_TEXT, RECOMMENDED_ACTION, OWNER_NAME FROM {FQN}.VW_DQ_BUSINESS_IMPACT "
+            f"WHERE DATASET_RUN_ID = ? AND RULE_CONFIG_ID = ?", params=[int(run_id), int(rule_id)]).collect()
+    except Exception:
+        return
+    if not rows:
+        return
+    b = rows[0]
+    amt = f"{b['AMT']:,.0f} {b['CURRENCY']} at risk" if b["AMT"] is not None else "no amount configured"
+    parts = [f"**{b['IMPACT_TIER']}** (score {b['IMPACT_SCORE']})", amt,
+             f"process {b['PROCESS_NAME'] or 'unmapped'}" + (f", KPI {b['KPI_NAME']}" if b["KPI_NAME"] else "")]
+    text = "\U0001f4bc  " + " \u00b7 ".join(parts)
+    if b["CONSEQUENCE_TEXT"]:
+        text += f"  \n{b['CONSEQUENCE_TEXT']}"
+    if b["RECOMMENDED_ACTION"] or b["OWNER_NAME"]:
+        text += f"  \n**Next:** {b['RECOMMENDED_ACTION'] or 'not set'} ({b['OWNER_NAME'] or 'no owner'})"
+    st.warning(text)
 
 
 def _back(ds_id, run_id):

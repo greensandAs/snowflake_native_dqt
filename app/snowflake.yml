@@ -37,6 +37,9 @@ mixins:
       - pages/recommend.py
       - pages/reuse.py
       - pages/library.py
+      - pages/business_context.py
+      - pages/business_impact.py
+      - pages/ask_agent.py
     title: DATA QUALITY APP (EA)
     query_warehouse: DWHBI_DEVELOPER_WH
     compute_pool: DQM_COMPUTE_POOL_XS

@@ -5,6 +5,7 @@
 -- V1.9.1: a failed drift check blocks the run (409) unless DRIFT_POLICY = WARN
 -- V1.9.2: uniqueness rules default to scope NEW_VS_ALL in incremental runs (UNIQ_SCOPE in the rule payload)
 -- V1.10: rules mapped to SP_DQ_CHECK_ENGINE run as one engine call per scope group (one scan for row and aggregate rules)
+-- Business impact (V1.9.2 DDL): failed rules are scored for business impact (SP_SCORE_BUSINESS_IMPACT) at the end of the run, best-effort
 -- Co-authored with CoCo
 USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -962,6 +963,22 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                 wm_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "WATERMARK_UPDATE", f"Watermark update failed: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "FAILED", str(e)[:500]))
         try:
             log_and_return(session, config, wm_logs, 0)
+        except Exception:
+            pass
+
+    # =========================================================================
+    # BUSINESS IMPACT (V1.9.2): value the failed rules in business terms (DQ_BUSINESS_IMPACT_RESULTS).
+    # Best-effort: a scoring problem is audit-logged and never changes the return code.
+    # =========================================================================
+    if failure_count > 0:
+        bi_start = datetime.datetime.now()
+        try:
+            bi_out = session.sql(f"CALL {FRAMEWORK_PATH}.SP_SCORE_BUSINESS_IMPACT(?)", params=[int(run_id)]).collect()
+            bi_logs = [(run_id, "EXECUTE_DQ_RULES_MASTER", "BUSINESS_IMPACT", f"Business impact scored: {str(bi_out[0][0])[:400]}", bi_start, datetime.datetime.now(), "COMPLETED", None)]
+        except Exception as e:
+            bi_logs = [(run_id, "EXECUTE_DQ_RULES_MASTER", "BUSINESS_IMPACT", f"Business impact scoring skipped: {str(e)[:300]}", bi_start, datetime.datetime.now(), "WARNING", str(e)[:500])]
+        try:
+            log_and_return(session, config, bi_logs, 0)
         except Exception:
             pass
 
