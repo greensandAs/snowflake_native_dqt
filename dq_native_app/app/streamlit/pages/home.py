@@ -94,6 +94,19 @@ def page():
     with k3: st.metric("Total Rules", rt)
     with k4: st.metric("Active Rules", ra, delta=f"{active_pct}% activated")
 
+    # Open breaking schema drift (V1.9.0)
+    try:
+        _drift = session.sql(
+            f"SELECT d.DATASET_NAME, COUNT(*) AS N FROM {FQN}.DQ_SCHEMA_DRIFT_LOG l "
+            f"LEFT JOIN {FQN}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
+            f"WHERE l.STATUS = 'OPEN' AND l.SEVERITY = 'BREAKING' GROUP BY d.DATASET_NAME ORDER BY N DESC").to_pandas()
+        if not _drift.empty:
+            st.error("\U0001f9ec  **Breaking schema changes** in: "
+                     + ", ".join(f"{r.DATASET_NAME} ({int(r.N)})" for r in _drift.itertuples())
+                     + " \u2014 review them in Datasets \u203a Schema.")
+    except Exception:
+        pass
+
     recon_health = dash_recon_health()
     if not recon_health.empty:
         failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]

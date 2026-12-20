@@ -108,6 +108,12 @@ def main(session, P_PROJECT_ID, P_PARALLEL_JOBS, P_MODE="AUTO"):
         if code == success_code:
             summary["passed"] += 1
             status = "PASS"
+        elif code == 409:
+            # V1.9.0: rules skipped or run blocked by schema drift - reported as a failure, not an error
+            summary["failed"] += 1
+            summary["schema_drift"] = summary.get("schema_drift", 0) + 1
+            status = "SCHEMA_DRIFT"
+            worst = failed_code if worst != error_code else worst
         elif code == failed_code:
             summary["failed"] += 1
             status = "FAIL"

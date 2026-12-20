@@ -9,6 +9,7 @@ EXECUTE AS CALLER
 AS
 $$
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -414,8 +415,8 @@ BEGIN
                           WHERE rn > 1 AND NOT (' || v_ignore_condition || ')' || 
                           CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
 
-                EXECUTE IMMEDIATE v_sql;
-                v_rows_inserted := SQLROWCOUNT;
+                CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+                v_rows_inserted := v_capture_rows;
                 v_log_message := v_rows_inserted || ' rows inserted directly into failed records table: ' || v_failed_records_table;
             ELSE
                 v_log_message := 'Skipping full failed record capture due to large volume.';

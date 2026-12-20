@@ -8,6 +8,7 @@ LANGUAGE SQL
 EXECUTE AS CALLER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     v_sql TEXT;
     v_result RESULTSET;
@@ -219,7 +220,8 @@ BEGIN
             v_failed_records_table := v_clean_dataset_name || ''_DQ_FAILURE'';
             v_full_target_table_name := ''"'' || v_dq_db_name || ''"."DQ_ERRORS"."'' || v_failed_records_table || ''"'';
             EXECUTE IMMEDIATE ''CREATE TABLE IF NOT EXISTS '' || v_full_target_table_name || '' AS SELECT '' || v_run_id || ''::NUMBER(38,0) AS DATASET_RUN_ID, '' || v_data_asset_id || ''::NUMBER(38,0) AS DATASET_ID, '' || v_check_config_id || ''::NUMBER(38,0) AS RULE_CONFIG_ID, CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, * FROM ('' || v_final_unexpected_query || '') WHERE 1=0'';
-            EXECUTE IMMEDIATE ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM ('' || v_final_unexpected_query || '')'';
+            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM ('' || v_final_unexpected_query || '')'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
             v_log_message := ''Captured '' || v_unexpected || '' failed records into '' || v_failed_records_table;
             UPDATE DQ_RULE_AUDIT_LOG SET STATUS = ''COMPLETED'', END_TIMESTAMP = CURRENT_TIMESTAMP(), LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
         EXCEPTION WHEN OTHER THEN

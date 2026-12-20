@@ -92,12 +92,44 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
             batch_id = result.get("batch_id")
         else:
             result_code = int(session.call(f"{fw}.EXECUTE_DQ_RULES_MASTER", int(P_TARGET_ID)))
-            run_status = "SUCCESS" if result_code == success_code else "FAILURE"
+            run_status = ("SUCCESS" if result_code == success_code
+                          else "SCHEMA_DRIFT" if result_code == 409 else "FAILURE")
     except Exception as e:
         run_status = "ERROR"
         error_msg = str(e)[:2000]
 
     completed = datetime.datetime.now()
+
+    # Schema drift alert (V1.9.0): email when a dataset run in this schedule found BREAKING drift.
+    # SP_SEND_DQ_ALERT is a no-op unless DQ_ALERT_CONFIG has SCHEMA_DRIFT enabled.
+    try:
+        if P_SCHEDULE_TYPE == "PROJECT" and batch_id is not None:
+            where, wparams = "l.BATCH_ID = ?", [batch_id]
+        else:
+            where, wparams = ("l.DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM " + fw +
+                              ".DQ_DATASET_RUN_LOG WHERE DATASET_ID = ?)"), [int(P_TARGET_ID)]
+        drift_rows = session.sql(
+            f"SELECT l.DATASET_ID, d.DATASET_NAME, l.DATASET_RUN_ID, l.RUN_STATUS, l.DRIFT_SUMMARY "
+            f"FROM {fw}.DQ_DATASET_RUN_LOG l LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
+            f"WHERE {where} AND l.DRIFT_STATUS = 'BREAKING'", params=wparams).collect()
+        if drift_rows:
+            lines = []
+            for r in drift_rows:
+                info = json.loads(r["DRIFT_SUMMARY"]) if r["DRIFT_SUMMARY"] else {}
+                changes = "; ".join(
+                    f"{c.get('change_type')} {c.get('column_name') or ''}"
+                    + (f" -> {c.get('new_column_name')}" if c.get("new_column_name") else "")
+                    for c in info.get("changes", []) if c.get("severity") == "BREAKING")
+                lines.append(f"- {r['DATASET_NAME']} (dataset {r['DATASET_ID']}, run {r['DATASET_RUN_ID']}, "
+                             f"{r['RUN_STATUS']}, policy {info.get('policy')}): {changes}; "
+                             f"rules skipped: {info.get('skipped_rule_ids') or 'none'}")
+            session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
+                         f"DQ schema drift in scheduled run (schedule {int(P_SCHEDULE_ID)})",
+                         "Breaking schema changes were found when the scheduled DQ run started:\n\n"
+                         + "\n".join(lines)
+                         + "\n\nReview and accept them on the DQ app's Datasets > Schema page.")
+    except Exception:
+        pass
 
     # Log the run
     try:

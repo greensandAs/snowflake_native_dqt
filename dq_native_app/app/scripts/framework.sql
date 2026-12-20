@@ -660,12 +660,44 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
             batch_id = result.get("batch_id")
         else:
             result_code = int(session.call(f"{fw}.EXECUTE_DQ_RULES_MASTER", int(P_TARGET_ID)))
-            run_status = "SUCCESS" if result_code == success_code else "FAILURE"
+            run_status = ("SUCCESS" if result_code == success_code
+                          else "SCHEMA_DRIFT" if result_code == 409 else "FAILURE")
     except Exception as e:
         run_status = "ERROR"
         error_msg = str(e)[:2000]
 
     completed = datetime.datetime.now()
+
+    # Schema drift alert (V1.9.0): email when a dataset run in this schedule found BREAKING drift.
+    # SP_SEND_DQ_ALERT is a no-op unless DQ_ALERT_CONFIG has SCHEMA_DRIFT enabled.
+    try:
+        if P_SCHEDULE_TYPE == "PROJECT" and batch_id is not None:
+            where, wparams = "l.BATCH_ID = ?", [batch_id]
+        else:
+            where, wparams = ("l.DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM " + fw +
+                              ".DQ_DATASET_RUN_LOG WHERE DATASET_ID = ?)"), [int(P_TARGET_ID)]
+        drift_rows = session.sql(
+            f"SELECT l.DATASET_ID, d.DATASET_NAME, l.DATASET_RUN_ID, l.RUN_STATUS, l.DRIFT_SUMMARY "
+            f"FROM {fw}.DQ_DATASET_RUN_LOG l LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
+            f"WHERE {where} AND l.DRIFT_STATUS = 'BREAKING'", params=wparams).collect()
+        if drift_rows:
+            lines = []
+            for r in drift_rows:
+                info = json.loads(r["DRIFT_SUMMARY"]) if r["DRIFT_SUMMARY"] else {}
+                changes = "; ".join(
+                    f"{c.get('change_type')} {c.get('column_name') or ''}"
+                    + (f" -> {c.get('new_column_name')}" if c.get("new_column_name") else "")
+                    for c in info.get("changes", []) if c.get("severity") == "BREAKING")
+                lines.append(f"- {r['DATASET_NAME']} (dataset {r['DATASET_ID']}, run {r['DATASET_RUN_ID']}, "
+                             f"{r['RUN_STATUS']}, policy {info.get('policy')}): {changes}; "
+                             f"rules skipped: {info.get('skipped_rule_ids') or 'none'}")
+            session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
+                         f"DQ schema drift in scheduled run (schedule {int(P_SCHEDULE_ID)})",
+                         "Breaking schema changes were found when the scheduled DQ run started:\n\n"
+                         + "\n".join(lines)
+                         + "\n\nReview and accept them on the DQ app's Datasets > Schema page.")
+    except Exception:
+        pass
 
     # Log the run
     try:
@@ -1095,6 +1127,72 @@ SELECT COALESCE(lf.DATASET_ID, i.DATASET_ID)         AS DATASET_ID,
 FROM last_full lf
 FULL OUTER JOIN incr i ON i.DATASET_ID = lf.DATASET_ID AND i.RULE_CONFIG_ID = lf.RULE_CONFIG_ID;
 
+-- ===== ddl_dml/V1.9.0__schema_drift.sql
+
+-- Accepted column list per dataset. Types are in DESCRIBE format, e.g. NUMBER(38,0), VARCHAR(100).
+CREATE TABLE IF NOT EXISTS METADATA.DQ_DATASET_SCHEMA_BASELINE (
+    DATASET_ID        NUMBER(38, 0) NOT NULL,
+    COLUMN_NAME       VARCHAR(16777216) NOT NULL,
+    DATA_TYPE         VARCHAR(16777216),
+    ORDINAL_POSITION  NUMBER(38, 0),
+    BASELINE_SOURCE   VARCHAR(20),          -- AUTO (first check) | CREATED (dataset registration) | ACCEPTED (user)
+    CAPTURED_BY       VARCHAR(16777216) DEFAULT CURRENT_USER(),
+    CAPTURED_AT       TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    CONSTRAINT PK_DQ_DATASET_SCHEMA_BASELINE PRIMARY KEY (DATASET_ID, COLUMN_NAME)
+);
+
+-- One row per detected change. An OPEN change seen again only bumps LAST_SEEN_AT / SEEN_COUNT.
+CREATE TABLE IF NOT EXISTS METADATA.DQ_SCHEMA_DRIFT_LOG (
+    DRIFT_ID           NUMBER(38, 0) NOT NULL AUTOINCREMENT START 1 INCREMENT 1 NOORDER,
+    DATASET_ID         NUMBER(38, 0),
+    CHANGE_TYPE        VARCHAR(20),         -- ADDED | DROPPED | RENAMED | TYPE_CHANGED | REORDERED | SOURCE_MISSING
+    COLUMN_NAME        VARCHAR(16777216),   -- baseline name (new name for ADDED)
+    NEW_COLUMN_NAME    VARCHAR(16777216),   -- RENAMED only
+    OLD_TYPE           VARCHAR(16777216),
+    NEW_TYPE           VARCHAR(16777216),
+    OLD_POSITION       NUMBER(38, 0),
+    NEW_POSITION       NUMBER(38, 0),
+    SEVERITY           VARCHAR(10),         -- BREAKING | INFO
+    AFFECTED_RULE_IDS  ARRAY,
+    AFFECTS            ARRAY,               -- e.g. ["PRIMARY_KEY", "INCREMENTAL_COLUMN"]
+    STATUS             VARCHAR(10) DEFAULT 'OPEN',   -- OPEN | ACCEPTED | RESOLVED (change went away)
+    FIRST_SEEN_AT      TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    LAST_SEEN_AT       TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    SEEN_COUNT         NUMBER(38, 0) DEFAULT 1,
+    FIRST_RUN_ID       NUMBER(38, 0),
+    LAST_RUN_ID        NUMBER(38, 0),
+    CHECK_SOURCE       VARCHAR(20),         -- RUN | PREFLIGHT | SCAN
+    RESOLVED_BY        VARCHAR(16777216),
+    RESOLVED_AT        TIMESTAMP_NTZ(9),
+    CONSTRAINT PK_DQ_SCHEMA_DRIFT_LOG PRIMARY KEY (DRIFT_ID)
+);
+
+-- Email alert settings. Sending needs an email notification integration (see README -> Schema drift).
+CREATE TABLE IF NOT EXISTS METADATA.DQ_ALERT_CONFIG (
+    ALERT_TYPE                VARCHAR(50) NOT NULL,   -- SCHEMA_DRIFT
+    IS_ENABLED                BOOLEAN DEFAULT FALSE,
+    NOTIFICATION_INTEGRATION  VARCHAR(16777216),
+    RECIPIENTS                VARCHAR(16777216),      -- comma-separated
+    UPDATED_BY                VARCHAR(16777216) DEFAULT CURRENT_USER(),
+    UPDATED_AT                TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    CONSTRAINT PK_DQ_ALERT_CONFIG PRIMARY KEY (ALERT_TYPE)
+);
+
+MERGE INTO METADATA.DQ_ALERT_CONFIG t
+USING (SELECT 'SCHEMA_DRIFT' AS ALERT_TYPE) s ON t.ALERT_TYPE = s.ALERT_TYPE
+WHEN NOT MATCHED THEN INSERT (ALERT_TYPE, IS_ENABLED) VALUES (s.ALERT_TYPE, FALSE);
+
+-- Run policy when a BREAKING change is found: WARN | SKIP_BROKEN | BLOCK (NULL = SKIP_BROKEN)
+ALTER TABLE METADATA.DQ_DATASET ADD COLUMN IF NOT EXISTS DRIFT_POLICY VARCHAR(20);
+
+-- Rules not run because of drift: IS_SUCCESS NULL, SKIP_REASON = 'SCHEMA_DRIFT'
+ALTER TABLE METADATA.DQ_RULE_RESULTS ADD COLUMN IF NOT EXISTS SKIP_REASON VARCHAR(50);
+
+-- Drift found at run start: NONE | INFO | BREAKING | BASELINE_CREATED | CHECK_FAILED
+ALTER TABLE METADATA.DQ_DATASET_RUN_LOG ADD COLUMN IF NOT EXISTS DRIFT_STATUS VARCHAR(20);
+
+ALTER TABLE METADATA.DQ_DATASET_RUN_LOG ADD COLUMN IF NOT EXISTS DRIFT_SUMMARY VARIANT;
+
 -- ===== procedures/R__execute_dq_rules_master.sql
 
 -- The 3-argument version would stay as an ambiguous overload next to the new signature
@@ -1476,6 +1574,40 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     error_rule_ids = []
 
     # =========================================================================
+    # SCHEMA DRIFT CHECK (V1.9.0)
+    # Live columns vs DQ_DATASET_SCHEMA_BASELINE. BREAKING drift: WARN runs everything, SKIP_BROKEN (default)
+    # skips the affected rules, BLOCK runs nothing. Skipped rules get a SKIP_REASON = SCHEMA_DRIFT result row.
+    # =========================================================================
+    drift, drift_status, drift_policy = {}, "NONE", "SKIP_BROKEN"
+    drift_skip_ids, drift_blocked, drift_skipped = set(), False, []
+    step_start_time = datetime.datetime.now()
+    try:
+        drift = session.call(f"{FRAMEWORK_PATH}.SP_CHECK_SCHEMA_DRIFT", int(P_DATASET_ID), True, "RUN", int(run_id))
+        drift = json.loads(drift) if isinstance(drift, str) else (drift or {})
+        drift_status = {"NO_DRIFT": "NONE"}.get(drift.get("status"), drift.get("status") or "CHECK_FAILED")
+        drift_policy = str(drift.get("policy") or "SKIP_BROKEN").upper()
+        if drift_status == "BREAKING":
+            if drift_policy == "BLOCK":
+                drift_blocked = True
+                drift_skip_ids = set(int(x) for x in rules_df["RULE_CONFIG_ID"])
+            elif drift_policy != "WARN":
+                drift_skip_ids = set(int(x) for x in (drift.get("broken_rule_ids") or []))
+        _chg = ", ".join((str(c.get("change_type")) + " " + str(c.get("column_name") or "")).strip() for c in (drift.get("changes") or [])[:20])
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK",
+                                  f"Drift {drift_status} (policy {drift_policy})" + (f": {_chg}" if _chg else "")
+                                  + (f"; skipping rules {sorted(drift_skip_ids)}" if drift_skip_ids else ""),
+                                  step_start_time, datetime.datetime.now(),
+                                  "WARNING" if drift_status == "BREAKING" else "COMPLETED", None))
+    except Exception as e:
+        drift_status = "CHECK_FAILED"
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Drift check failed, rules run as usual: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
+    drift_summary = {"status": drift_status, "policy": drift_policy, "blocked": drift_blocked,
+                     "skipped_rule_ids": sorted(drift_skip_ids),
+                     "changes": [{k: c.get(k) for k in ("change_type", "column_name", "new_column_name", "old_type",
+                                                         "new_type", "severity", "affected_rule_ids", "affects")}
+                                 for c in (drift.get("changes") or [])]}
+
+    # =========================================================================
     # INCREMENTAL WINDOW (V1.8.0)
     # The window is fixed once per run: (watermark - look-back, MAX(date column) at run start].
     # Rules with an incremental scope get it in their payload; FN_DQ_WINDOW_SOURCE wraps their FROM clause.
@@ -1601,6 +1733,9 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
             rule_entry = {
                 "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": rule_scope
             }
+            if int(rule["RULE_CONFIG_ID"]) in drift_skip_ids:
+                drift_skipped.append(rule_entry)
+                continue
             if rule_scope == "INCREMENTAL":
                 if rows_in_window == 0:
                     # Nothing new to check: recorded as a NO_NEW_ROWS result instead of calling the handler
@@ -1656,7 +1791,11 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         
         step_end_time = datetime.datetime.now()
         
-        if not rule_configs and error_count == 0:
+        if drift_blocked:
+            log_message = f"Run blocked by schema drift (policy BLOCK): {len(drift_skipped)} rule(s) not run."
+            log_status = "SCHEMA_DRIFT"
+            error_message = None
+        elif not rule_configs and error_count == 0:
             log_message = f"No new rows in the window; {len(skipped_rules)} incremental rule(s) recorded as NO_NEW_ROWS."
             log_status = "SKIPPED"
             error_message = None
@@ -1709,8 +1848,18 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                         rc["DATASET_NAME"], rc["EXPECTATION_NAME"], rc["DIMENSION"],
                         json.dumps({"no_new_rows": True, "incr_col": incr_col}),
                         _fmt_ts(window_start), _fmt_ts(window_end)]).collect()
-        if incr_ids or full_ids or skipped_rules:
-            master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagged {len(incr_ids)} incremental, {len(full_ids)} full and {len(skipped_rules)} no-new-rows result(s)", step_start_time, datetime.datetime.now(), "COMPLETED", None))
+        for rc in drift_skipped:
+            _rid = int(rc["RULE_CONFIG_ID"])
+            _why = [c for c in drift_summary["changes"] if _rid in (c.get("affected_rule_ids") or []) or c.get("affects")]
+            session.sql(
+                f"INSERT INTO {results_path} (DATASET_RUN_ID, DATASET_ID, RULE_CONFIG_ID, EXPECTATION_ID, RUN_NAME, RUN_TIMESTAMP, "
+                f"DATASET_NAME, EXPECTATION_NAME, IS_SUCCESS, DIMENSION, DETAILS, RUN_MODE, SKIP_REASON) "
+                f"SELECT ?, ?, ?, TRY_TO_NUMBER(?), ?, CURRENT_TIMESTAMP(), ?, ?, NULL, ?, PARSE_JSON(?), ?, ''SCHEMA_DRIFT''",
+                params=[int(run_id), int(rc["DATASET_ID"]), _rid, str(rc["EXPECTATION_ID"]), rc["RUN_NAME"],
+                        rc["DATASET_NAME"], rc["EXPECTATION_NAME"], rc["DIMENSION"],
+                        json.dumps({"schema_drift": _why, "policy": drift_policy}), rc.get("RUN_MODE")]).collect()
+        if incr_ids or full_ids or skipped_rules or drift_skipped:
+            master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagged {len(incr_ids)} incremental, {len(full_ids)} full, {len(skipped_rules)} no-new-rows and {len(drift_skipped)} schema-drift result(s)", step_start_time, datetime.datetime.now(), "COMPLETED", None))
     except Exception as e:
         master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagging results with run scope failed: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
 
@@ -1841,12 +1990,14 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     # Determine Final Status (Prioritize Execution Error if File Gen Fails)
     if error_count > 0 or file_generation_error:
         final_status = "ERROR"
+    elif drift_skipped:
+        final_status = "SCHEMA_DRIFT"
     elif failure_count > 0:
         final_status = "FAILURE"
     else:
         final_status = "SUCCESS"
         
-    success_percent = (success_count * 100.0) / total_rules if total_rules > 0 else (100 if skipped_rules else 0)
+    success_percent = (success_count * 100.0) / total_rules if total_rules > 0 else (100 if skipped_rules and not drift_skipped else 0)
     
     try:
         log_and_return(session, config, master_audit_logs, 0)
@@ -1863,6 +2014,9 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                     {format_for_sql(run_mode, is_string=True)}, {format_for_sql(window_start)}, {format_for_sql(window_end)}, {format_for_sql(rows_in_window)}, {len(skipped_rules)}, {format_for_sql(window_end if dataset_incremental else None)})
         """
         session.sql(final_insert_sql).collect()
+        # PARSE_JSON isn't allowed in a VALUES list, so the drift summary is set separately
+        session.sql(f"UPDATE {run_log_table_path} SET DRIFT_STATUS = ?, DRIFT_SUMMARY = PARSE_JSON(?) WHERE DATASET_RUN_ID = ?",
+                    params=[drift_status, json.dumps(drift_summary), int(run_id)]).collect()
     except Exception as e:
         master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RUN_LOG_INSERT", f"Failed to insert run log: {str(e)}", datetime.datetime.now(), datetime.datetime.now(), "FAILED", f"Failed to insert run log: {str(e)}"))
         try:
@@ -1872,13 +2026,15 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
 
     # =========================================================================
     # WATERMARK (V1.8.0): advance only when the run completed without execution errors.
-    # Rule failures still advance it - their rows are already in DQ_ERRORS; a FULL run re-checks everything.
+    # Rule failures still advance it - their rows are already in DQ_ERRORS;
+
+a FULL run re-checks everything.
     # =========================================================================
     if update_watermark:
         wm_logs = []
         step_start_time = datetime.datetime.now()
-        if final_status == "ERROR":
-            wm_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "WATERMARK_UPDATE", "Run ended in ERROR: watermark not moved", step_start_time, datetime.datetime.now(), "SKIPPED", None))
+        if final_status in ("ERROR", "SCHEMA_DRIFT"):
+            wm_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "WATERMARK_UPDATE", f"Run ended in {final_status}: watermark not moved", step_start_time, datetime.datetime.now(), "SKIPPED", None))
         else:
             try:
                 session.sql(f"""
@@ -1910,6 +2066,8 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     # Final Return Code Logic
     if error_count > 0 or file_generation_error: 
         return int(config["EXECUTION_ERROR"])
+    elif drift_skipped:
+        return 409
     elif failure_count > 0: 
         return int(config["FAILED_CODE"])
     else: 
@@ -2025,6 +2183,12 @@ def main(session, P_PROJECT_ID, P_PARALLEL_JOBS, P_MODE="AUTO"):
         if code == success_code:
             summary["passed"] += 1
             status = "PASS"
+        elif code == 409:
+            # V1.9.0: rules skipped or run blocked by schema drift - reported as a failure, not an error
+            summary["failed"] += 1
+            summary["schema_drift"] = summary.get("schema_drift", 0) + 1
+            status = "SCHEMA_DRIFT"
+            worst = failed_code if worst != error_code else worst
         elif code == failed_code:
             summary["failed"] += 1
             status = "FAIL"
@@ -2061,6 +2225,168 @@ def main(session, P_PROJECT_ID, P_PARALLEL_JOBS, P_MODE="AUTO"):
         summary["_log_error"] = str(e)[:300]
 
     return summary
+$$;
+
+-- ===== procedures/R__sp_capture_failed_rows.sql
+
+CREATE OR REPLACE PROCEDURE METADATA.SP_CAPTURE_FAILED_ROWS("P_INSERT_SQL" VARCHAR)
+RETURNS NUMBER(38, 0)
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS OWNER
+AS $$
+import re
+
+INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+(\S+)\s+SELECT\s+(.*?),\s*\*\s+FROM\s+(.*)$", re.IGNORECASE | re.DOTALL)
+AUDIT_COLS = ["DATASET_RUN_ID", "DATASET_ID", "RULE_CONFIG_ID", "DQ_LOAD_TIMESTAMP"]
+RECORD_COL = "DQ_RECORD"
+
+
+def q(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def base_type(t):
+    return str(t).split("(")[0].strip().upper()
+
+
+def type_args(t):
+    m = re.search(r"\((.*)\)", str(t))
+    return [int(x) for x in re.findall(r"\d+", m.group(1))] if m else []
+
+
+def compatible(src_t, tgt_t):
+    """True if a source value of src_t can go into a target column of tgt_t without loss or error."""
+    if str(src_t).upper() == str(tgt_t).upper():
+        return True
+    sb, tb = base_type(src_t), base_type(tgt_t)
+    if sb != tb:
+        return False
+    sa, ta = type_args(src_t), type_args(tgt_t)
+    if sb == "VARCHAR":
+        return not sa or (ta and ta[0] >= sa[0])
+    if sb == "NUMBER":
+        # same scale and no fewer integer digits
+        return len(sa) == 2 and len(ta) == 2 and sa[1] == ta[1] and ta[0] >= sa[0]
+    # TIMESTAMP_*/TIME precision, BINARY length: same family is accepted
+    return True
+
+
+def widen_varchar(src_t, tgt_t):
+    return base_type(src_t) == base_type(tgt_t) == "VARCHAR"
+
+
+def describe_query(session, sql):
+    job = session.sql(sql).collect_nowait()
+    job.result()
+    return [(r["name"], r["type"]) for r in session.sql(f"DESCRIBE RESULT '{job.query_id}'").collect()]
+
+
+def main(session, P_INSERT_SQL):
+    m = INSERT_RE.match(P_INSERT_SQL or "")
+    if not m:
+        # Not the expected shape: run it as-is so behaviour is unchanged
+        return _exec_count(session, P_INSERT_SQL)
+    target, audit_sql, rest = m.group(1), m.group(2), m.group(3)
+    audit_exprs = [a.strip() for a in audit_sql.split(",")]
+    ids = [re.match(r"\s*(\d+)", a) for a in audit_exprs[:3]]
+    run_id, rule_id = (ids[0].group(1) if ids[0] else None), (ids[2].group(1) if len(ids) > 2 and ids[2] else None)
+    src = f"(SELECT * FROM {rest})"
+    notes = []
+    try:
+        src_cols = describe_query(session, f"SELECT * FROM {src} LIMIT 0")
+        exists = True
+        try:
+            tgt_cols = [(r["name"], r["type"]) for r in session.sql(f"DESCRIBE TABLE {target}").collect()]
+        except Exception:
+            exists, tgt_cols = False, []
+        if not exists:
+            session.sql(
+                f"CREATE TABLE IF NOT EXISTS {target} AS SELECT "
+                f"{audit_exprs[0]}::NUMBER(38,0) AS DATASET_RUN_ID, {audit_exprs[1]}::NUMBER(38,0) AS DATASET_ID, "
+                f"{audit_exprs[2]}::NUMBER(38,0) AS RULE_CONFIG_ID, CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, "
+                f"s.*, OBJECT_CONSTRUCT_KEEP_NULL(s.*) AS {RECORD_COL} FROM {src} s LIMIT 0").collect()
+            tgt_cols = [(r["name"], r["type"]) for r in session.sql(f"DESCRIBE TABLE {target}").collect()]
+        # The first four columns are the audit columns, whatever they are called
+        audit_targets = [c for c, _ in tgt_cols[:4]]
+        tgt_types = {c: t for c, t in tgt_cols}
+        if RECORD_COL not in tgt_types:
+            session.sql(f"ALTER TABLE {target} ADD COLUMN {RECORD_COL} VARIANT").collect()
+            tgt_types[RECORD_COL] = "VARIANT"
+            notes.append(f"added {RECORD_COL}")
+
+        mapping = []  # (source column, target column)
+        for col, s_type in src_cols:
+            dest = col if col not in audit_targets and col != RECORD_COL else f"{col}__SRC"
+            if dest not in tgt_types:
+                session.sql(f"ALTER TABLE {target} ADD COLUMN {q(dest)} {s_type}").collect()
+                tgt_types[dest] = s_type
+                notes.append(f"added {dest} {s_type}")
+            elif not compatible(s_type, tgt_types[dest]):
+                if widen_varchar(s_type, tgt_types[dest]):
+                    session.sql(f"ALTER TABLE {target} ALTER COLUMN {q(dest)} SET DATA TYPE {s_type}").collect()
+                    notes.append(f"widened {dest} to {s_type}")
+                    tgt_types[dest] = s_type
+                else:
+                    v = 2
+                    while f"{dest}__V{v}" in tgt_types and not compatible(s_type, tgt_types[f"{dest}__V{v}"]):
+                        v += 1
+                    versioned = f"{dest}__V{v}"
+                    if versioned not in tgt_types:
+                        session.sql(f"ALTER TABLE {target} ADD COLUMN {q(versioned)} {s_type}").collect()
+                        tgt_types[versioned] = s_type
+                        notes.append(f"{dest} type {tgt_types[dest]} -> {s_type}: added {versioned}")
+                    dest = versioned
+            mapping.append((col, dest))
+
+        cols = ", ".join([q(c) for c in audit_targets] + [q(d) for _, d in mapping] + [RECORD_COL])
+        vals = ", ".join(audit_exprs[:4] + [f"s.{q(c)}" for c, _ in mapping] + ["OBJECT_CONSTRUCT_KEEP_NULL(s.*)"])
+        n = _exec_count(session, f"INSERT INTO {target} ({cols}) SELECT {vals} FROM {src} s")
+        if notes:
+            _log(session, run_id, rule_id, "COMPLETED", "Failure table evolved: " + "; ".join(notes), None)
+        return n
+    except Exception as e:
+        err = str(e)[:900]
+        # Last resort: keep the full row even if the typed columns can't be written
+        try:
+            audit_targets = AUDIT_COLS
+            try:
+                audit_targets = [r["name"] for r in session.sql(f"DESCRIBE TABLE {target}").collect()][:4]
+                session.sql(f"ALTER TABLE {target} ADD COLUMN IF NOT EXISTS {RECORD_COL} VARIANT").collect()
+            except Exception:
+                pass
+            cols = ", ".join([q(c) for c in audit_targets] + [RECORD_COL])
+            n = _exec_count(session, f"INSERT INTO {target} ({cols}) SELECT {', '.join(audit_exprs[:4])}, "
+                                     f"OBJECT_CONSTRUCT_KEEP_NULL(s.*) FROM {src} s")
+            _log(session, run_id, rule_id, "WARNING",
+                 f"Typed failure-row insert failed; stored {n} row(s) in {RECORD_COL} only", err)
+            return n
+        except Exception as e2:
+            _log(session, run_id, rule_id, "WARNING", "Failed-row capture skipped; rule result is still recorded",
+                 f"{err} | fallback: {str(e2)[:500]}")
+            return -1
+
+
+def _exec_count(session, sql):
+    rows = session.sql(sql).collect()
+    try:
+        return int(rows[0][0]) if rows else 0
+    except Exception:
+        return 0
+
+
+def _log(session, run_id, rule_id, status, message, error):
+    try:
+        session.sql(
+            "INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, "
+            "START_TIMESTAMP, END_TIMESTAMP, STATUS, LOG_MESSAGE, ERROR_MESSAGE) "
+            "SELECT TRY_TO_NUMBER(?), TRY_TO_NUMBER(?), 'SP_CAPTURE_FAILED_ROWS', 'CAPTURE_FAILED_ROWS', "
+            "CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), ?, ?, ?",
+            params=[run_id or "", rule_id or "", status, message[:4000], error]).collect()
+    except Exception:
+        pass
 $$;
 
 -- ===== procedures/R__sp_data_profiler.sql
@@ -3285,6 +3611,401 @@ def main(session, P_ACTION, P_ARGS):
     return {"status": "ERROR", "error": f"unknown action {P_ACTION}"}
 $$;
 
+-- ===== procedures/R__sp_schema_drift.sql
+
+CREATE OR REPLACE PROCEDURE METADATA.SP_CHECK_SCHEMA_DRIFT("P_DATASET_ID" NUMBER(38, 0), "P_PERSIST" BOOLEAN DEFAULT FALSE,
+                                                  "P_SOURCE" VARCHAR DEFAULT 'PREFLIGHT', "P_RUN_ID" NUMBER(38, 0) DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS OWNER
+AS $$
+import datetime
+import json
+
+# Rule-argument keys that hold column names (values may be a string, a comma list or a JSON list)
+COLUMN_KEY_HINTS = ("column", "partition_key", "business_key", "key_column", "date_col", "timestamp_col")
+
+
+def q(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _names(value):
+    if value is None:
+        return []
+    if isinstance(value, list):
+        out = []
+        for v in value:
+            out += _names(v)
+        return out
+    if isinstance(value, str):
+        return [p.strip().strip('"') for p in value.split(",") if p.strip()]
+    return []
+
+
+def rule_columns(rule):
+    cols = set(c.upper() for c in _names(rule["COLUMN_NAME"]))
+    kw = rule["KWARGS"]
+    try:
+        kw = json.loads(kw) if isinstance(kw, str) else (kw or {})
+    except Exception:
+        kw = {}
+    if isinstance(kw, dict):
+        for k, v in kw.items():
+            if any(h in str(k).lower() for h in COLUMN_KEY_HINTS):
+                cols.update(c.upper() for c in _names(v))
+    return cols
+
+
+def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=None):
+    _DEFAULT_FQN = "METADATA"
+    try:
+        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
+        fw = f"{q(_cfg['DQ_DB_NAME'])}.{q(_cfg['DQ_SCHEMA_NAME'])}"
+    except Exception:
+        fw = _DEFAULT_FQN
+    ds_id = int(P_DATASET_ID)
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+
+    ds_rows = session.sql(
+        f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, CUSTOM_SQL, PRIMARY_KEY_COLUMNS, "
+        f"INCR_DATE_COLUMN_1, COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS DRIFT_POLICY "
+        f"FROM {fw}.DQ_DATASET WHERE DATASET_ID = ?", params=[ds_id]).collect()
+    if not ds_rows:
+        return {"dataset_id": ds_id, "status": "CHECK_FAILED", "error": "dataset not found"}
+    ds = ds_rows[0].as_dict()
+    policy = str(ds["DRIFT_POLICY"]).upper()
+    src = (f"({ds['CUSTOM_SQL']}) AS dq_src" if str(ds["DATASET_TYPE"]).upper() == "QUERY"
+           else f"{q(ds['DATABASE_NAME'])}.{q(ds['SCHEMA_NAME'])}.{q(ds['TABLE_NAME'])}")
+
+    rules = [r.as_dict() for r in session.sql(
+        f"SELECT RULE_CONFIG_ID, COLUMN_NAME, KWARGS FROM {fw}.DQ_RULE_CONFIG "
+        f"WHERE DATASET_ID = ? AND IS_ACTIVE = TRUE", params=[ds_id]).collect()]
+    all_rule_ids = sorted(int(r["RULE_CONFIG_ID"]) for r in rules)
+    rule_cols = {int(r["RULE_CONFIG_ID"]): rule_columns(r) for r in rules}
+    try:
+        pk_cols = set(c.upper() for c in _names(json.loads(ds["PRIMARY_KEY_COLUMNS"] or "{}").get("primary_key")))
+    except Exception:
+        pk_cols = set()
+    incr_col = (ds["INCR_DATE_COLUMN_1"] or "").upper()
+
+    # Live columns: describe a zero-row query, which works for tables, views and QUERY datasets alike
+    try:
+        job = session.sql(f"SELECT * FROM {src} LIMIT 0").collect_nowait()
+        job.result()
+        live = [(r["name"], r["type"]) for r in session.sql(f"DESCRIBE RESULT '{job.query_id}'").collect()]
+    except Exception as e:
+        result = {"dataset_id": ds_id, "status": "BREAKING", "policy": policy, "checked_at": now,
+                  "changes": [{"change_type": "SOURCE_MISSING", "column_name": None, "severity": "BREAKING",
+                               "affected_rule_ids": all_rule_ids, "affects": ["SOURCE"],
+                               "detail": str(e).splitlines()[0][:300]}],
+                  "broken_rule_ids": all_rule_ids, "live_columns": []}
+        if P_PERSIST:
+            _persist(session, fw, ds_id, result["changes"], P_SOURCE, P_RUN_ID)
+        return result
+    live_cols = [{"name": n, "type": t, "position": i + 1} for i, (n, t) in enumerate(live)]
+
+    base = [r.as_dict() for r in session.sql(
+        f"SELECT COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION FROM {fw}.DQ_DATASET_SCHEMA_BASELINE "
+        f"WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION", params=[ds_id]).collect()]
+    if not base:
+        _write_baseline(session, fw, ds_id, live_cols, "AUTO")
+        return {"dataset_id": ds_id, "status": "BASELINE_CREATED", "policy": policy, "checked_at": now,
+                "changes": [], "broken_rule_ids": [], "live_columns": live_cols}
+
+    base_map = {b["COLUMN_NAME"]: b for b in base}
+    live_map = {c["name"]: c for c in live_cols}
+    dropped = [b for b in base if b["COLUMN_NAME"] not in live_map]
+    added = [c for c in live_cols if c["name"] not in base_map]
+    changes = []
+
+    # Likely rename: a dropped and an added column at the same position with the same type
+    for d in list(dropped):
+        match = next((a for a in added if a["position"] == d["ORDINAL_POSITION"]
+                      and str(a["type"]).upper() == str(d["DATA_TYPE"]).upper()), None)
+        if match:
+            dropped.remove(d)
+            added.remove(match)
+            changes.append({"change_type": "RENAMED", "column_name": d["COLUMN_NAME"], "new_column_name": match["name"],
+                            "old_type": d["DATA_TYPE"], "new_type": match["type"],
+                            "old_position": d["ORDINAL_POSITION"], "new_position": match["position"]})
+    for d in dropped:
+        changes.append({"change_type": "DROPPED", "column_name": d["COLUMN_NAME"], "old_type": d["DATA_TYPE"],
+                        "old_position": d["ORDINAL_POSITION"]})
+    for a in added:
+        changes.append({"change_type": "ADDED", "column_name": a["name"], "new_type": a["type"],
+                        "new_position": a["position"]})
+    for b in base:
+        c = live_map.get(b["COLUMN_NAME"])
+        if c and str(c["type"]).upper() != str(b["DATA_TYPE"]).upper():
+            changes.append({"change_type": "TYPE_CHANGED", "column_name": b["COLUMN_NAME"], "old_type": b["DATA_TYPE"],
+                            "new_type": c["type"], "old_position": b["ORDINAL_POSITION"], "new_position": c["position"]})
+    common_base = [b["COLUMN_NAME"] for b in base if b["COLUMN_NAME"] in live_map]
+    common_live = [c["name"] for c in live_cols if c["name"] in base_map]
+    if common_base != common_live:
+        changes.append({"change_type": "REORDERED", "column_name": None,
+                        "detail": "Column order changed: " + ", ".join(common_live[:50])})
+
+    # Impact and severity
+    broken = set()
+    for ch in changes:
+        col = (ch.get("column_name") or "").upper()
+        ch["affected_rule_ids"], ch["affects"] = [], []
+        if ch["change_type"] in ("DROPPED", "RENAMED", "TYPE_CHANGED") and col:
+            ch["affected_rule_ids"] = sorted(rid for rid, cols in rule_cols.items() if col in cols)
+            if col in pk_cols:
+                ch["affects"].append("PRIMARY_KEY")
+            if col == incr_col:
+                ch["affects"].append("INCREMENTAL_COLUMN")
+        if ch["affected_rule_ids"] or ch["affects"]:
+            ch["severity"] = "BREAKING"
+            # A broken key or incremental column affects every rule; a broken rule column only its rules
+            broken.update(all_rule_ids if ch["affects"] else ch["affected_rule_ids"])
+        else:
+            ch["severity"] = "INFO"
+
+    status = ("BREAKING" if any(c["severity"] == "BREAKING" for c in changes)
+              else "INFO" if changes else "NO_DRIFT")
+    if P_PERSIST:
+        _persist(session, fw, ds_id, changes, P_SOURCE, P_RUN_ID)
+    return {"dataset_id": ds_id, "status": status, "policy": policy, "checked_at": now, "changes": changes,
+            "broken_rule_ids": sorted(broken), "live_columns": live_cols}
+
+
+def _write_baseline(session, fw, ds_id, live_cols, source):
+    session.sql(f"DELETE FROM {fw}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ?", params=[ds_id]).collect()
+    if live_cols:
+        session.sql(
+            f"INSERT INTO {fw}.DQ_DATASET_SCHEMA_BASELINE (DATASET_ID, COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION, BASELINE_SOURCE) "
+            f"SELECT ?, f.value:name::VARCHAR, f.value:type::VARCHAR, f.value:position::NUMBER, ? "
+            f"FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f",
+            params=[ds_id, source, json.dumps(live_cols)]).collect()
+
+
+def _persist(session, fw, ds_id, changes, source, run_id):
+    """Upsert OPEN drift rows; OPEN rows whose change is no longer present become RESOLVED."""
+    log = f"{fw}.DQ_SCHEMA_DRIFT_LOG"
+    keys = []
+    for ch in changes:
+        key = [ch["change_type"], ch.get("column_name") or "", ch.get("new_column_name") or "", ch.get("new_type") or ""]
+        keys.append("|".join(key))
+        params = [ds_id] + key
+        existing = session.sql(
+            f"SELECT DRIFT_ID FROM {log} WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND CHANGE_TYPE = ? "
+            f"AND COALESCE(COLUMN_NAME, '') = ? AND COALESCE(NEW_COLUMN_NAME, '') = ? AND COALESCE(NEW_TYPE, '') = ?",
+            params=params).collect()
+        if existing:
+            session.sql(
+                f"UPDATE {log} SET LAST_SEEN_AT = CURRENT_TIMESTAMP(), SEEN_COUNT = SEEN_COUNT + 1, "
+                f"LAST_RUN_ID = COALESCE(TRY_TO_NUMBER(?), LAST_RUN_ID), SEVERITY = ?, "
+                f"AFFECTED_RULE_IDS = PARSE_JSON(?), AFFECTS = PARSE_JSON(?) WHERE DRIFT_ID = ?",
+                params=["" if run_id is None else str(run_id), ch["severity"], json.dumps(ch["affected_rule_ids"]),
+                        json.dumps(ch["affects"]), int(existing[0]["DRIFT_ID"])]).collect()
+        else:
+            session.sql(
+                f"INSERT INTO {log} (DATASET_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME, OLD_TYPE, NEW_TYPE, "
+                f"OLD_POSITION, NEW_POSITION, SEVERITY, AFFECTED_RULE_IDS, AFFECTS, FIRST_RUN_ID, LAST_RUN_ID, CHECK_SOURCE) "
+                f"SELECT ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), TRY_TO_NUMBER(?), TRY_TO_NUMBER(?), ?, "
+                f"PARSE_JSON(?), PARSE_JSON(?), TRY_TO_NUMBER(?), TRY_TO_NUMBER(?), ?",
+                params=[ds_id, ch["change_type"], key[1], key[2], ch.get("old_type"), key[3],
+                        str(ch.get("old_position") or ""), str(ch.get("new_position") or ""), ch["severity"],
+                        json.dumps(ch["affected_rule_ids"]), json.dumps(ch["affects"]),
+                        "" if run_id is None else str(run_id), "" if run_id is None else str(run_id), source]).collect()
+    session.sql(
+        f"UPDATE {log} SET STATUS = 'RESOLVED', RESOLVED_BY = CURRENT_USER(), RESOLVED_AT = CURRENT_TIMESTAMP() "
+        f"WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND NOT ARRAY_CONTAINS("
+        f"(CHANGE_TYPE || '|' || COALESCE(COLUMN_NAME, '') || '|' || COALESCE(NEW_COLUMN_NAME, '') || '|' || "
+        f"COALESCE(NEW_TYPE, ''))::VARIANT, PARSE_JSON(?)::ARRAY)",
+        params=[ds_id, json.dumps(keys)]).collect()
+$$;
+
+CREATE OR REPLACE PROCEDURE METADATA.SP_ACCEPT_SCHEMA_BASELINE("P_DATASET_ID" NUMBER(38, 0), "P_COLUMN_MAP" VARCHAR DEFAULT NULL,
+                                                      "P_SOURCE" VARCHAR DEFAULT 'ACCEPTED')
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS OWNER
+AS $$
+import json
+
+
+def q(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _remap(value, cmap):
+    """Replace mapped column names in a rule value (string, comma list or list), case-insensitive."""
+    if isinstance(value, list):
+        return [_remap(v, cmap) for v in value]
+    if isinstance(value, str):
+        parts = value.split(",")
+        if not any(p.strip().strip('"').upper() in cmap for p in parts):
+            return value
+        return ",".join(cmap.get(p.strip().strip('"').upper(), p.strip()) for p in parts)
+    return value
+
+
+def main(session, P_DATASET_ID, P_COLUMN_MAP=None, P_SOURCE="ACCEPTED"):
+    """Make the live schema the baseline, close OPEN drift rows and optionally point rules at renamed columns.
+    P_COLUMN_MAP: JSON object {"OLD_COLUMN": "NEW_COLUMN", ...}."""
+    _DEFAULT_FQN = "METADATA"
+    try:
+        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
+        fw = f"{q(_cfg['DQ_DB_NAME'])}.{q(_cfg['DQ_SCHEMA_NAME'])}"
+    except Exception:
+        fw = _DEFAULT_FQN
+    ds_id = int(P_DATASET_ID)
+    check = session.call(f"{fw}.SP_CHECK_SCHEMA_DRIFT", ds_id, False, "ACCEPT", None)
+    check = json.loads(check) if isinstance(check, str) else check
+    live = check.get("live_columns") or []
+    if not live:
+        return {"dataset_id": ds_id, "status": "FAILED", "error": "source columns could not be read"}
+
+    session.sql(f"DELETE FROM {fw}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ?", params=[ds_id]).collect()
+    session.sql(
+        f"INSERT INTO {fw}.DQ_DATASET_SCHEMA_BASELINE (DATASET_ID, COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION, BASELINE_SOURCE) "
+        f"SELECT ?, f.value:name::VARCHAR, f.value:type::VARCHAR, f.value:position::NUMBER, ? "
+        f"FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f", params=[ds_id, P_SOURCE, json.dumps(live)]).collect()
+    closed = session.sql(
+        f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET STATUS = 'ACCEPTED', RESOLVED_BY = CURRENT_USER(), "
+        f"RESOLVED_AT = CURRENT_TIMESTAMP() WHERE DATASET_ID = ? AND STATUS = 'OPEN'", params=[ds_id]).collect()
+
+    updated_rules = []
+    cmap = {}
+    if P_COLUMN_MAP:
+        try:
+            cmap = {str(k).strip().upper(): str(v).strip() for k, v in json.loads(P_COLUMN_MAP).items() if v}
+        except Exception as e:
+            return {"dataset_id": ds_id, "status": "BASELINE_ACCEPTED", "rules_updated": [],
+                    "warning": f"column map ignored: {e}"}
+    if cmap:
+        for r in session.sql(f"SELECT RULE_CONFIG_ID, COLUMN_NAME, KWARGS FROM {fw}.DQ_RULE_CONFIG WHERE DATASET_ID = ?",
+                             params=[ds_id]).collect():
+            col = _remap(r["COLUMN_NAME"], cmap) if r["COLUMN_NAME"] else r["COLUMN_NAME"]
+            try:
+                kw = json.loads(r["KWARGS"]) if r["KWARGS"] else None
+            except Exception:
+                kw = None
+            new_kw = ({k: (_remap(v, cmap) if "column" in k.lower() or "key" in k.lower() else v) for k, v in kw.items()}
+                      if isinstance(kw, dict) else kw)
+            if col != r["COLUMN_NAME"] or new_kw != kw:
+                session.sql(f"UPDATE {fw}.DQ_RULE_CONFIG SET COLUMN_NAME = ?, KWARGS = ? WHERE RULE_CONFIG_ID = ?",
+                            params=[col, json.dumps(new_kw) if new_kw is not None else r["KWARGS"],
+                                    int(r["RULE_CONFIG_ID"])]).collect()
+                updated_rules.append(int(r["RULE_CONFIG_ID"]))
+        ds = session.sql(f"SELECT PRIMARY_KEY_COLUMNS, INCR_DATE_COLUMN_1 FROM {fw}.DQ_DATASET WHERE DATASET_ID = ?",
+                         params=[ds_id]).collect()[0]
+        try:
+            pk = json.loads(ds["PRIMARY_KEY_COLUMNS"]) if ds["PRIMARY_KEY_COLUMNS"] else None
+        except Exception:
+            pk = None
+        new_pk = {**pk, "primary_key": _remap(pk.get("primary_key"), cmap)} if isinstance(pk, dict) else pk
+        incr = cmap.get((ds["INCR_DATE_COLUMN_1"] or "").upper(), ds["INCR_DATE_COLUMN_1"])
+        session.sql(f"UPDATE {fw}.DQ_DATASET SET PRIMARY_KEY_COLUMNS = ?, INCR_DATE_COLUMN_1 = ? WHERE DATASET_ID = ?",
+                    params=[json.dumps(new_pk) if new_pk is not None else ds["PRIMARY_KEY_COLUMNS"], incr, ds_id]).collect()
+    return {"dataset_id": ds_id, "status": "BASELINE_ACCEPTED", "columns": len(live),
+            "drift_rows_closed": int(closed[0][0]) if closed else 0, "rules_updated": updated_rules}
+$$;
+
+CREATE OR REPLACE PROCEDURE METADATA.SP_SEND_DQ_ALERT("P_ALERT_TYPE" VARCHAR, "P_SUBJECT" VARCHAR, "P_BODY" VARCHAR)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS OWNER
+AS $$
+def main(session, P_ALERT_TYPE, P_SUBJECT, P_BODY):
+    """Email an alert if DQ_ALERT_CONFIG has it enabled. Returns SENT / DISABLED / FAILED: ...; never raises."""
+    _DEFAULT_FQN = "METADATA"
+    try:
+        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
+        fw = f"\"{_cfg['DQ_DB_NAME']}\".\"{_cfg['DQ_SCHEMA_NAME']}\""
+    except Exception:
+        fw = _DEFAULT_FQN
+    try:
+        rows = session.sql(f"SELECT IS_ENABLED, NOTIFICATION_INTEGRATION, RECIPIENTS FROM {fw}.DQ_ALERT_CONFIG "
+                           f"WHERE ALERT_TYPE = ?", params=[P_ALERT_TYPE]).collect()
+        if not rows or not rows[0]["IS_ENABLED"] or not rows[0]["NOTIFICATION_INTEGRATION"] or not rows[0]["RECIPIENTS"]:
+            return "DISABLED"
+        session.sql("CALL SYSTEM$SEND_EMAIL(?, ?, ?, ?)",
+                    params=[rows[0]["NOTIFICATION_INTEGRATION"], rows[0]["RECIPIENTS"],
+                            (P_SUBJECT or "DQ alert")[:250], P_BODY or "-"]).collect()
+        return "SENT"
+    except Exception as e:
+        return "FAILED: " + str(e)[:300]
+$$;
+
+CREATE OR REPLACE PROCEDURE METADATA.SP_SCHEMA_DRIFT_SCAN()
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS OWNER
+AS $$
+import json
+
+
+def _line(r):
+    text = f"- [{r['SEVERITY']}] {r['DATASET_NAME']} (dataset {r['DATASET_ID']}): {r['CHANGE_TYPE']} {r['COLUMN_NAME'] or ''}"
+    if r["NEW_COLUMN_NAME"]:
+        text += f" -> {r['NEW_COLUMN_NAME']}"
+    if r["CHANGE_TYPE"] == "TYPE_CHANGED":
+        text += f" ({r['OLD_TYPE']} -> {r['NEW_TYPE']})"
+    rules = json.loads(r["AFFECTED_RULE_IDS"]) if r["AFFECTED_RULE_IDS"] else []
+    if rules:
+        text += " | rules " + ", ".join(str(x) for x in rules)
+    return text
+
+
+def main(session):
+    """Check every dataset with active rules; email changes first seen in this scan (plus open BREAKING count)."""
+    _DEFAULT_FQN = "METADATA"
+    try:
+        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
+        fw = f"\"{_cfg['DQ_DB_NAME']}\".\"{_cfg['DQ_SCHEMA_NAME']}\""
+    except Exception:
+        fw = _DEFAULT_FQN
+    scan_start = session.sql("SELECT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ AS T").collect()[0]["T"]
+    datasets = session.sql(
+        f"SELECT d.DATASET_ID, d.DATASET_NAME FROM {fw}.DQ_DATASET d WHERE EXISTS (SELECT 1 FROM {fw}.DQ_RULE_CONFIG r "
+        f"WHERE r.DATASET_ID = d.DATASET_ID AND r.IS_ACTIVE = TRUE) ORDER BY d.DATASET_ID").collect()
+    summary = {"datasets_checked": 0, "breaking": [], "info": [], "baseline_created": [], "errors": []}
+    for d in datasets:
+        try:
+            res = session.call(f"{fw}.SP_CHECK_SCHEMA_DRIFT", int(d["DATASET_ID"]), True, "SCAN", None)
+            res = json.loads(res) if isinstance(res, str) else res
+            summary["datasets_checked"] += 1
+            bucket = {"BREAKING": "breaking", "INFO": "info", "BASELINE_CREATED": "baseline_created"}.get(res.get("status"))
+            if bucket:
+                summary[bucket].append(int(d["DATASET_ID"]))
+        except Exception as e:
+            summary["errors"].append({"dataset_id": int(d["DATASET_ID"]), "error": str(e)[:300]})
+
+    new_rows = session.sql(
+        f"SELECT d.DATASET_NAME, l.DATASET_ID, l.CHANGE_TYPE, l.COLUMN_NAME, l.NEW_COLUMN_NAME, l.OLD_TYPE, l.NEW_TYPE, "
+        f"l.SEVERITY, l.AFFECTED_RULE_IDS FROM {fw}.DQ_SCHEMA_DRIFT_LOG l "
+        f"LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
+        f"WHERE l.STATUS = 'OPEN' AND l.FIRST_SEEN_AT >= ? ORDER BY l.SEVERITY, l.DATASET_ID", params=[scan_start]).collect()
+    open_breaking = session.sql(f"SELECT COUNT(*) AS C FROM {fw}.DQ_SCHEMA_DRIFT_LOG WHERE STATUS = 'OPEN' "
+                                f"AND SEVERITY = 'BREAKING'").collect()[0]["C"]
+    summary["new_changes"] = len(new_rows)
+    if new_rows:
+        lines = [_line(r) for r in new_rows]
+        body = ("New schema changes found by the daily DQ schema drift scan:\n\n" + "\n".join(lines) +
+                f"\n\nOpen BREAKING changes in total: {open_breaking}.\n"
+                "Review and accept them on the DQ app's Datasets > Schema page.")
+        summary["email"] = session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
+                                        f"DQ schema drift: {len(new_rows)} new change(s)", body)
+    return summary
+$$;
+
 -- ===== procedures/Handlers/R__sp_column_distinct_values_to_contain_set.sql
 
 CREATE OR REPLACE PROCEDURE METADATA.SP_COLUMN_DISTINCT_VALUES_TO_CONTAIN_SET("RULE" VARIANT)
@@ -3604,6 +4325,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS $$
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard framework variables
     v_sql TEXT;
@@ -3961,8 +4683,8 @@ BEGIN
                      ' WHERE ' || v_where_clause_condition ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_rows_inserted := SQLROWCOUNT;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
             
             v_log_message := v_rows_inserted || ' rows inserted into structured failure table: ' || v_failed_records_table;
 
@@ -4054,6 +4776,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -4367,8 +5090,8 @@ BEGIN
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_log_message := SQLROWCOUNT || '' rows inserted into '' || v_full_target_table_name || ''table.'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_log_message := v_capture_rows || '' rows inserted into '' || v_full_target_table_name || ''table.'';
         EXCEPTION
             WHEN OTHER THEN
                 v_error_message := ''Failed to process structured records: '' || SQLERRM;
@@ -4448,6 +5171,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -4768,8 +5492,8 @@ BEGIN
                      '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_from_clause || 
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
-            EXECUTE IMMEDIATE v_sql;
-            v_log_message := SQLROWCOUNT || '' rows inserted into '' || v_failed_records_table || '' table.'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_log_message := v_capture_rows || '' rows inserted into '' || v_failed_records_table || '' table.'';
         EXCEPTION
             WHEN OTHER THEN
                 v_error_message := ''Failed to process structured records: '' || SQLERRM;
@@ -5168,6 +5892,7 @@ EXECUTE AS OWNER
 AS
 $$
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -5573,8 +6298,8 @@ BEGIN
                           WHERE rn > 1 AND NOT (' || v_ignore_condition || ')' || 
                           CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
 
-                EXECUTE IMMEDIATE v_sql;
-                v_rows_inserted := SQLROWCOUNT;
+                CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+                v_rows_inserted := v_capture_rows;
                 v_log_message := v_rows_inserted || ' rows inserted directly into failed records table: ' || v_failed_records_table;
             ELSE
                 v_log_message := 'Skipping full failed record capture due to large volume.';
@@ -5689,6 +6414,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     v_sql TEXT;
     v_result RESULTSET;
@@ -6346,8 +7072,8 @@ BEGIN
                          CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
             END IF;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_rows_inserted := SQLROWCOUNT;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
             
             v_log_message := v_rows_inserted || '' rows inserted into structured failure table: '' || v_failed_records_table;
 
@@ -9232,6 +9958,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS $$
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -9646,8 +10373,8 @@ BEGIN
                      ' WHERE ' || v_where_clause_condition ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_rows_inserted := SQLROWCOUNT;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
             v_log_message := v_rows_inserted || ' rows inserted into structured failure table: ' || v_failed_records_table;
         EXCEPTION
             WHEN OTHER THEN
@@ -9748,6 +10475,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_sql TEXT;
     v_result RESULTSET;
     v_total INT DEFAULT 0;
@@ -10079,8 +10807,8 @@ BEGIN
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_rows_inserted := SQLROWCOUNT;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
             
             v_log_message := v_rows_inserted || '' rows inserted into structured failure table: '' || v_failed_records_table;
 
@@ -10177,6 +10905,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     v_sql TEXT;
     v_result RESULTSET;
@@ -10484,7 +11213,7 @@ BEGIN
 
             -- 2. Create Failure Table IF NOT EXISTS
             -- We replicate the source schema (from v_from_clause) and prepend audit columns
-            v_sql := ''CREATE TABLE IF NOT EXISTS '' || v_failed_records_table || '' AS '' ||
+            v_sql := ''CREATE TABLE IF NOT EXISTS '' || v_full_target_table_name || '' AS '' ||
                      ''SELECT '' ||
                      v_run_id || ''::NUMBER(38,0) AS DATASET_RUN_ID, '' ||
                      v_data_asset_id || ''::NUMBER(38,0) AS DATASET_ID, '' ||
@@ -10496,7 +11225,7 @@ BEGIN
 
             -- 3. Insert Failed Records
             -- This applies to both Initial and Incremental loads because v_incremental_filter is used
-            v_sql := ''INSERT INTO '' || v_failed_records_table || '' '' ||
+            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' '' ||
                      ''SELECT '' ||
                      v_run_id || '', '' ||
                      v_data_asset_id || '', '' ||
@@ -10506,8 +11235,8 @@ BEGIN
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_rows_inserted := SQLROWCOUNT;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
             
             v_log_message := v_rows_inserted || '' rows inserted into structured failure table: '' || v_failed_records_table;
 
@@ -11201,6 +11930,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     v_sql TEXT;
     v_result RESULTSET;
@@ -11577,8 +12307,8 @@ BEGIN
                      '' WHERE '' || v_where_clause_condition ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_rows_inserted := SQLROWCOUNT;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
             
             v_log_message := v_rows_inserted || '' rows inserted into structured failure table: '' || v_failed_records_table;
 
@@ -11747,6 +12477,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -12061,8 +12792,8 @@ BEGIN
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_log_message := SQLROWCOUNT || '' rows inserted into structured failure table.'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_log_message := v_capture_rows || '' rows inserted into structured failure table.'';
         EXCEPTION
             WHEN OTHER THEN
                 v_error_message := ''Failed to process structured records: '' || SQLERRM;
@@ -12212,6 +12943,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -12525,8 +13257,8 @@ BEGIN
                      '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_from_clause || 
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
-            EXECUTE IMMEDIATE v_sql;
-            v_log_message := SQLROWCOUNT || '' rows inserted into '' || v_full_target_table_name || '' table.'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_log_message := v_capture_rows || '' rows inserted into '' || v_full_target_table_name || '' table.'';
             
         EXCEPTION
             WHEN OTHER THEN
@@ -12594,6 +13326,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -12906,8 +13639,8 @@ BEGIN
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_log_message := SQLROWCOUNT || '' rows inserted into structured failure table.'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_log_message := v_capture_rows || '' rows inserted into structured failure table.'';
         EXCEPTION
             WHEN OTHER THEN
                 v_error_message := ''Failed to process structured records: '' || SQLERRM;
@@ -13057,6 +13790,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -13376,7 +14110,7 @@ BEGIN
                      '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_from_clause || 
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
-            EXECUTE IMMEDIATE v_sql;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
         EXCEPTION
             WHEN OTHER THEN
                 v_error_message := ''Failure table capture error: '' || SQLERRM;
@@ -16851,6 +17585,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     v_sql TEXT;
     v_result RESULTSET;
@@ -17062,7 +17797,8 @@ BEGIN
             v_failed_records_table := v_clean_dataset_name || ''_DQ_FAILURE'';
             v_full_target_table_name := ''"'' || v_dq_db_name || ''"."DQ_ERRORS"."'' || v_failed_records_table || ''"'';
             EXECUTE IMMEDIATE ''CREATE TABLE IF NOT EXISTS '' || v_full_target_table_name || '' AS SELECT '' || v_run_id || ''::NUMBER(38,0) AS DATASET_RUN_ID, '' || v_data_asset_id || ''::NUMBER(38,0) AS DATASET_ID, '' || v_check_config_id || ''::NUMBER(38,0) AS RULE_CONFIG_ID, CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, * FROM ('' || v_final_unexpected_query || '') WHERE 1=0'';
-            EXECUTE IMMEDIATE ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM ('' || v_final_unexpected_query || '')'';
+            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM ('' || v_final_unexpected_query || '')'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
             v_log_message := ''Captured '' || v_unexpected || '' failed records into '' || v_failed_records_table;
             UPDATE DQ_RULE_AUDIT_LOG SET STATUS = ''COMPLETED'', END_TIMESTAMP = CURRENT_TIMESTAMP(), LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
         EXCEPTION WHEN OTHER THEN
@@ -17562,6 +18298,7 @@ EXECUTE AS OWNER
 AS
 $$
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -17975,8 +18712,8 @@ BEGIN
                           'WHERE ' || v_where_clause_condition || COALESCE(v_incremental_filter, '') || 
                           CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
 
-                EXECUTE IMMEDIATE v_sql;
-                v_rows_inserted := SQLROWCOUNT;
+                CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+                v_rows_inserted := v_capture_rows;
                 v_log_message := v_rows_inserted || ' rows inserted directly into failed records table: ' || v_failed_records_table;
             ELSE
                 v_log_message := 'Skipping full failed record capture due to large volume.';
@@ -18089,6 +18826,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     v_sql TEXT;
     v_result RESULTSET;
@@ -18357,8 +19095,8 @@ BEGIN
                      '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''' '' ||
                      '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1'' ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
-            EXECUTE IMMEDIATE v_sql;
-            v_rows_inserted := SQLROWCOUNT;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
             v_log_message := v_rows_inserted || '' records stored in '' || v_failed_records_table;
         EXCEPTION
              WHEN OTHER THEN 
@@ -18499,6 +19237,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -18891,8 +19630,8 @@ BEGIN
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_log_message := SQLROWCOUNT || '' rows inserted into'' || v_full_target_table_name ||'' table.'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_log_message := v_capture_rows || '' rows inserted into'' || v_full_target_table_name ||'' table.'';
         EXCEPTION
             WHEN OTHER THEN
                 v_error_message := ''Failed to process structured records: '' || SQLERRM;
@@ -19047,6 +19786,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     v_sql TEXT;
     v_result RESULTSET;
@@ -19362,8 +20102,8 @@ BEGIN
             EXECUTE IMMEDIATE v_sql;
 
             v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_from_clause || '' WHERE '' || v_where_clause_condition || v_incremental_filter || CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
-            EXECUTE IMMEDIATE v_sql;
-            v_rows_inserted := SQLROWCOUNT;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
             v_log_message := v_rows_inserted || '' rows inserted into structured failure table: '' || v_failed_records_table;
         EXCEPTION
             WHEN OTHER THEN
@@ -19484,6 +20224,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -19792,8 +20533,8 @@ BEGIN
                      '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_from_clause || 
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
-            EXECUTE IMMEDIATE v_sql;
-            v_log_message := SQLROWCOUNT || '' rows inserted into '' || v_failed_records_table || '' table.'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_log_message := v_capture_rows || '' rows inserted into '' || v_failed_records_table || '' table.'';
         EXCEPTION
             WHEN OTHER THEN
                 v_error_message := ''Failed to process structured failure table: '' || SQLERRM;
@@ -19863,6 +20604,7 @@ LANGUAGE SQL
 EXECUTE AS OWNER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -20199,8 +20941,8 @@ BEGIN
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_log_message := SQLROWCOUNT || '' rows inserted into '' || v_full_target_table_name || '' table.'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_log_message := v_capture_rows || '' rows inserted into '' || v_full_target_table_name || '' table.'';
         EXCEPTION
             WHEN OTHER THEN
                 v_error_message := ''Failed to process structured records: '' || SQLERRM;
@@ -20349,6 +21091,7 @@ EXECUTE AS OWNER
 AS
 $$
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -20763,8 +21506,8 @@ BEGIN
                      ' WHERE ' || v_where_clause_condition ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
 
-            EXECUTE IMMEDIATE v_sql;
-            v_rows_inserted := SQLROWCOUNT;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
             
             v_log_message := v_rows_inserted || ' rows inserted into structured failure table: ' || v_failed_records_table;
 

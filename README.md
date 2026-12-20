@@ -334,6 +334,76 @@ Selective and retry runs (`P_RULE_CONFIG_IDS`) re-check the window of the last f
 
 ---
 
+## Schema drift
+
+Before a run, the framework checks whether the source table's columns still match what its rules were built against, and handles changes without breaking the run (`ddl_dml/V1.9.0__schema_drift.sql`, `procedures/R__sp_schema_drift.sql`).
+
+**Baseline:** `DQ_DATASET_SCHEMA_BASELINE` stores each dataset's columns, types and order.
+- New datasets: saved when the dataset is created.
+- Existing datasets: saved by the first check.
+- Updated only when someone accepts a new schema.
+
+**Check:** `SP_CHECK_SCHEMA_DRIFT(dataset_id, persist, source, run_id)` compares the live columns with the baseline. It works for tables, views and QUERY datasets. It reports:
+
+| Change | Example | Severity |
+|---|---|---|
+| `DROPPED` | `EMAIL` removed | BREAKING if a rule, key or incremental column uses it |
+| `RENAMED` | `EMAIL` → `CONTACT_EMAIL` (a drop plus an add at the same position, same type) | as above |
+| `TYPE_CHANGED` | `SCORE NUMBER(38,0)` → `VARCHAR` (length/precision changes count) | as above |
+| `ADDED` | new column | INFO |
+| `REORDERED` | same columns, different order | INFO |
+| `SOURCE_MISSING` | table or view dropped, query fails | BREAKING, every rule |
+
+Rule columns come from `DQ_RULE_CONFIG.COLUMN_NAME` and any rule argument whose name contains `column` or `key`. A changed primary-key or incremental column affects every rule. Column names inside the SQL of `unexpected_rows` rules are not parsed.
+
+**Run policy:** `DQ_DATASET.DRIFT_POLICY`, set on Datasets → Create New or Datasets → Schema. The check runs first in every run, and its result is stored in `DQ_DATASET_RUN_LOG.DRIFT_STATUS` / `DRIFT_SUMMARY`.
+
+| Policy | On BREAKING drift |
+|---|---|
+| `SKIP_BROKEN` (default) | Affected rules aren't run and get a result row with `SKIP_REASON = 'SCHEMA_DRIFT'` and `IS_SUCCESS = NULL`. Other rules run. Run status is `SCHEMA_DRIFT`, return code 409 |
+| `WARN` | Everything runs; the drift is logged |
+| `BLOCK` | No rule runs; every rule gets a `SCHEMA_DRIFT` result; return code 409 |
+
+Runs with skipped rules never move the incremental watermark. Rules skipped this way are left out of pass rates.
+
+**Accepting a change:**
+- Open **Datasets → Schema** to see what changed, then use **Accept new schema**. For renamed or dropped columns it can point rules, primary keys and the incremental column at the new name.
+- SQL equivalent: `CALL SP_ACCEPT_SCHEMA_BASELINE(<id>, '{"EMAIL": "CONTACT_EMAIL"}', 'ACCEPTED')`.
+- `DQ_SCHEMA_DRIFT_LOG` keeps every change with status OPEN, ACCEPTED or RESOLVED (RESOLVED means the change went away on its own).
+
+**Where you see it:**
+- Jobs pre-flight: shows the drift before you click Run.
+- Home: banner for open BREAKING drift.
+- Results: shows a "Skipped (drift)" status.
+
+**Failure tables are schema-safe:** all 21 handlers that write `DQ_ERRORS.<DATASET>_DQ_FAILURE` go through `SP_CAPTURE_FAILED_ROWS`, which:
+- inserts by column name, so reordered or dropped columns can't misplace data;
+- adds new source columns to the failure table;
+- adds `<COL>__V2` when a column's type changes and leaves the old column alone;
+- stores the whole failed row in `DQ_RECORD` (VARIANT);
+- never fails the rule: if the rows can't be written, it logs a WARNING (`STEP_NAME = 'CAPTURE_FAILED_ROWS'`) and the rule still records its result.
+
+**Email alerts:**
+- A scheduled run that finds BREAKING drift sends one email.
+- The daily task `TASK_DQ_SCHEMA_DRIFT_SCAN` (06:00 UTC, created **suspended**) checks every dataset with active rules and emails only changes it hasn't seen before.
+
+One-time setup by an ACCOUNTADMIN. Recipients must be users in this account with verified email addresses:
+
+```sql
+CREATE NOTIFICATION INTEGRATION DQ_EMAIL_INT TYPE = EMAIL ENABLED = TRUE
+  ALLOWED_RECIPIENTS = ('dq-owner@company.com');
+GRANT USAGE ON INTEGRATION DQ_EMAIL_INT TO ROLE DWHBI_DEVELOPER;
+ALTER TASK DQ_FRAMEWORK.METADATA.TASK_DQ_SCHEMA_DRIFT_SCAN RESUME;   -- optional daily scan
+```
+
+Then enter the integration and recipients on **Schedules → Schema drift alerts** (stored in `DQ_ALERT_CONFIG`) and use **Send test email**. Without an integration, emails are skipped (`SP_SEND_DQ_ALERT` returns `DISABLED`) and drift is still logged and shown in the app.
+
+**Native App:** the drift check, policies and schema-safe failure tables work the same way. The daily scan task isn't packaged (it needs a consumer warehouse), and email works only if the consumer grants the app use of an email integration.
+
+**Test:** `demo/09_schema_drift_test.sql` covers baseline creation, added, renamed (SKIP_BROKEN and BLOCK), accept with rule fix-up, a type change under WARN, reordered columns, a failure-table write that fails, and the scan.
+
+---
+
 ## Streamlit Admin UI
 
 Deployed as `DQ_FRAMEWORK.APP.DQAPP_EA` on the container runtime (`DQM_COMPUTE_POOL_XS`,

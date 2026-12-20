@@ -8,6 +8,7 @@ LANGUAGE SQL
 EXECUTE AS CALLER
 AS '
 DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
     v_error_flag BOOLEAN DEFAULT TRUE;
     -- Standard Framework Variables
     v_sql TEXT;
@@ -321,8 +322,8 @@ BEGIN
                      '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_from_clause || 
                      '' WHERE '' || v_where_clause_condition || v_incremental_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
-            EXECUTE IMMEDIATE v_sql;
-            v_log_message := SQLROWCOUNT || '' rows inserted into '' || v_full_target_table_name || '' table.'';
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_log_message := v_capture_rows || '' rows inserted into '' || v_full_target_table_name || '' table.'';
             
         EXCEPTION
             WHEN OTHER THEN

@@ -3,6 +3,7 @@
 
 import streamlit as st
 import json as json_lib
+import pandas as pd
 from shared.db import (session, FQN, get_databases, get_schemas, get_tables, get_columns,
                        get_columns_with_types)
 from shared.helpers import empty_state, search_df, paginate, sticky_header
@@ -38,7 +39,7 @@ def page():
     if "ds_view" not in st.session_state:
         st.session_state.ds_view = "list"
 
-    col_list, col_new, col_incr = st.columns([1, 1, 1])
+    col_list, col_new, col_incr, col_schema = st.columns([1, 1, 1, 1])
     with col_list:
         if st.button("\U0001f4cb  All Datasets", use_container_width=True,
                      type="primary" if st.session_state.ds_view == "list" else "secondary"):
@@ -53,6 +54,11 @@ def page():
         if st.button("\u23f1\ufe0f  Incremental Settings", use_container_width=True,
                      type="primary" if st.session_state.ds_view == "incremental" else "secondary"):
             st.session_state.ds_view = "incremental"
+            st.rerun()
+    with col_schema:
+        if st.button("\U0001f9ec  Schema", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "schema" else "secondary"):
+            st.session_state.ds_view = "schema"
             st.rerun()
 
     st.divider()
@@ -129,6 +135,8 @@ def page():
 
             d_incr, d_incr_col, d_lookback, d_full_every = _incremental_inputs(
                 "new", d_type, d_db, d_schema_val, d_table)
+            d_policy = POLICY_OPTIONS[st.selectbox("If the source schema changes", list(POLICY_OPTIONS.keys()),
+                                                   help=POLICY_HELP, key="ds_policy")]
 
             if st.button("\u2728  Create Dataset", use_container_width=True, type="primary"):
                 if not d_name.strip():
@@ -183,15 +191,21 @@ def page():
                                 f"(DATASET_ID,PROJECT_ID,DATASET_TYPE,DATASET_NAME,DATABASE_NAME,"
                                 f"SCHEMA_NAME,TABLE_NAME,CUSTOM_SQL,PRIMARY_KEY_COLUMNS,"
                                 f"DATASET_DESCRIPTION,IS_INCREMENTAL,INCR_DATE_COLUMN_1,INCR_LOOKBACK_MINUTES,"
-                                f"FULL_RUN_EVERY_DAYS,CREATED_BY,CREATED_TIMESTAMP) "
-                                f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
+                                f"FULL_RUN_EVERY_DAYS,DRIFT_POLICY,CREATED_BY,CREATED_TIMESTAMP) "
+                                f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
                                 params=[nid, pid, d_type, ds_vals["DATASET_NAME"], ds_vals["DATABASE_NAME"],
                                         ds_vals["SCHEMA_NAME"], ds_vals["TABLE_NAME"], ds_vals["CUSTOM_SQL"],
                                         pk_json, ds_vals["DATASET_DESCRIPTION"],
                                         d_incr, d_incr_col if d_incr else None,
                                         d_lookback if d_incr else None,
-                                        (d_full_every or None) if d_incr else None],
+                                        (d_full_every or None) if d_incr else None, d_policy],
                             ).collect()
+                            # Schema baseline for drift detection (V1.9.0); a failure here doesn't block creation
+                            try:
+                                session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, NULL, 'CREATED')",
+                                            params=[nid]).collect()
+                            except Exception as base_err:
+                                st.warning(f"\u26a0\ufe0f  Schema baseline not saved; the first run will create it: {base_err}")
                             st.success(f"\u2705  Dataset **{d_name.upper()}** created \u2014 ID {nid} \u00b7 "
                                        f"profiled {prof['columns']} columns over {prof['profiled_rows']:,} rows")
                             load_datasets.clear()
@@ -203,8 +217,19 @@ def page():
     elif st.session_state.ds_view == "incremental":
         _incremental_settings(datasets_df)
 
+    elif st.session_state.ds_view == "schema":
+        _schema_drift_view(datasets_df)
+
 
 DATE_TYPES = ("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ")
+
+# DQ_DATASET.DRIFT_POLICY (V1.9.0): what a run does when a schema change breaks rules
+POLICY_OPTIONS = {"Skip affected rules (recommended)": "SKIP_BROKEN", "Warn only, run all rules": "WARN",
+                  "Block the whole run": "BLOCK"}
+POLICY_HELP = ("Checked when every run starts. Skip: rules using a dropped, renamed or retyped column are skipped "
+               "and the run is flagged SCHEMA_DRIFT; other rules still run. Warn: everything runs, the change is "
+               "logged. Block: nothing runs until the change is accepted. A changed key or incremental column "
+               "affects every rule.")
 
 
 def _incremental_inputs(key, ds_type, db, sch, tbl, current=None):
@@ -294,3 +319,96 @@ def _incremental_settings(datasets_df):
             session.sql(f"DELETE FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).collect()
             st.success("\u2705  Watermark reset.")
             st.rerun()
+
+
+def _schema_drift_view(datasets_df):
+    """Baseline vs live schema, drift policy, accept-new-schema with rule fix-up, drift history (V1.9.0)."""
+    if datasets_df.empty:
+        empty_state("\U0001f9ec", "No datasets yet", "Create a dataset first.")
+        return
+    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
+    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="drift_ds")]
+    try:
+        res = json_lib.loads(session.sql(f"CALL {FQN}.SP_CHECK_SCHEMA_DRIFT(?, FALSE, 'PREFLIGHT', NULL)",
+                                         params=[ds_id]).collect()[0][0])
+    except Exception as e:
+        st.error(f"\u274c  Schema check failed: {e}")
+        return
+    status, changes = res.get("status"), res.get("changes") or []
+    if status == "BREAKING":
+        st.error(f"\U0001f6a8  Breaking schema change \u2014 rules affected: {res.get('broken_rule_ids') or 'all'}. "
+                 f"Policy: **{res.get('policy')}**.")
+    elif status == "INFO":
+        st.warning("\u26a0\ufe0f  The schema changed, but no rule depends on the changed columns.")
+    elif status == "BASELINE_CREATED":
+        st.info("\u2139\ufe0f  No baseline existed \u2014 the current schema was saved as the baseline.")
+    else:
+        st.success("\u2705  No schema drift: the source matches the baseline.")
+
+    if changes:
+        st.dataframe(pd.DataFrame([{
+            "Change": c.get("change_type"), "Column": c.get("column_name"), "New name": c.get("new_column_name"),
+            "Old type": c.get("old_type"), "New type": c.get("new_type"), "Severity": c.get("severity"),
+            "Rules affected": ", ".join(str(x) for x in c.get("affected_rule_ids") or []),
+            "Also affects": ", ".join(c.get("affects") or []), "Detail": c.get("detail")} for c in changes]),
+            use_container_width=True, hide_index=True)
+
+    cur_policy = session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P FROM {FQN}.DQ_DATASET "
+                             f"WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]["P"]
+    p1, p2 = st.columns([3, 1])
+    with p1:
+        new_policy = POLICY_OPTIONS[st.selectbox(
+            "If the source schema changes", list(POLICY_OPTIONS.keys()), help=POLICY_HELP, key=f"drift_pol_{ds_id}",
+            index=list(POLICY_OPTIONS.values()).index(cur_policy) if cur_policy in POLICY_OPTIONS.values() else 0)]
+    with p2:
+        st.write("")
+        if st.button("Save policy", key=f"drift_pol_save_{ds_id}", use_container_width=True):
+            session.sql(f"UPDATE {FQN}.DQ_DATASET SET DRIFT_POLICY = ? WHERE DATASET_ID = ?",
+                        params=[new_policy, ds_id]).collect()
+            st.success("\u2705  Policy saved.")
+
+    if changes:
+        st.markdown("**Accept the new schema**")
+        st.caption("Makes the current source schema the baseline and closes the open changes. "
+                   "Optionally point rules, key columns and the incremental column at renamed columns.")
+        live_names = [c["name"] for c in res.get("live_columns") or []]
+        col_map = {}
+        for c in changes:
+            if c.get("change_type") == "RENAMED":
+                col_map[c["column_name"]] = st.text_input(
+                    f"Rules on {c['column_name']} should now use", value=c.get("new_column_name") or "",
+                    key=f"drift_map_{ds_id}_{c['column_name']}")
+            elif c.get("change_type") == "DROPPED" and (c.get("affected_rule_ids") or c.get("affects")):
+                pick = st.selectbox(f"Replacement for dropped column {c['column_name']}",
+                                    ["(no replacement)"] + live_names, key=f"drift_map_{ds_id}_{c['column_name']}")
+                if pick != "(no replacement)":
+                    col_map[c["column_name"]] = pick
+        col_map = {k: v.strip() for k, v in col_map.items() if v and v.strip()}
+        ok = st.checkbox("I reviewed the changes above", key=f"drift_ok_{ds_id}")
+        if st.button("\u2705  Accept new schema", type="primary", disabled=not ok, key=f"drift_accept_{ds_id}"):
+            out = json_lib.loads(session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, ?, 'ACCEPTED')",
+                                             params=[ds_id, json_lib.dumps(col_map) if col_map else None]
+                                             ).collect()[0][0])
+            if out.get("status") == "BASELINE_ACCEPTED":
+                st.success(f"\u2705  Baseline updated ({out.get('columns')} columns). "
+                           f"Rules updated: {out.get('rules_updated') or 'none'}.")
+            else:
+                st.error(f"\u274c  {out.get('error') or out}")
+
+    with st.expander("Baseline vs current columns"):
+        base = session.sql(f"SELECT ORDINAL_POSITION AS POS, COLUMN_NAME, DATA_TYPE, BASELINE_SOURCE, CAPTURED_AT "
+                           f"FROM {FQN}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION",
+                           params=[ds_id]).to_pandas()
+        b1, b2 = st.columns(2)
+        with b1:
+            st.caption("Baseline")
+            st.dataframe(base, use_container_width=True, hide_index=True)
+        with b2:
+            st.caption("Current source")
+            st.dataframe(pd.DataFrame(res.get("live_columns") or []), use_container_width=True, hide_index=True)
+    with st.expander("Drift history"):
+        st.dataframe(session.sql(
+            f"SELECT DRIFT_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME, OLD_TYPE, NEW_TYPE, SEVERITY, STATUS, "
+            f"FIRST_SEEN_AT, LAST_SEEN_AT, SEEN_COUNT, RESOLVED_BY, RESOLVED_AT FROM {FQN}.DQ_SCHEMA_DRIFT_LOG "
+            f"WHERE DATASET_ID = ? ORDER BY DRIFT_ID DESC LIMIT 100", params=[ds_id]).to_pandas(),
+            use_container_width=True, hide_index=True)

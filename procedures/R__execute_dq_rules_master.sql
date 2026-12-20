@@ -1,5 +1,7 @@
 -- DQ rules master orchestrator: full + selective (Option B) rule execution with RUN_SCOPE tracking
 -- V1.8.0: P_MODE (AUTO | FULL | INCREMENTAL) - incremental window, per-rule scope and dataset watermark
+-- V1.9.0: schema drift check before the rules run; DQ_DATASET.DRIFT_POLICY = WARN | SKIP_BROKEN | BLOCK; returns 409
+--         when rules were skipped or the run was blocked by drift
 -- Co-authored with CoCo
 USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -381,6 +383,40 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     error_rule_ids = []
 
     # =========================================================================
+    # SCHEMA DRIFT CHECK (V1.9.0)
+    # Live columns vs DQ_DATASET_SCHEMA_BASELINE. BREAKING drift: WARN runs everything, SKIP_BROKEN (default)
+    # skips the affected rules, BLOCK runs nothing. Skipped rules get a SKIP_REASON = SCHEMA_DRIFT result row.
+    # =========================================================================
+    drift, drift_status, drift_policy = {}, "NONE", "SKIP_BROKEN"
+    drift_skip_ids, drift_blocked, drift_skipped = set(), False, []
+    step_start_time = datetime.datetime.now()
+    try:
+        drift = session.call(f"{FRAMEWORK_PATH}.SP_CHECK_SCHEMA_DRIFT", int(P_DATASET_ID), True, "RUN", int(run_id))
+        drift = json.loads(drift) if isinstance(drift, str) else (drift or {})
+        drift_status = {"NO_DRIFT": "NONE"}.get(drift.get("status"), drift.get("status") or "CHECK_FAILED")
+        drift_policy = str(drift.get("policy") or "SKIP_BROKEN").upper()
+        if drift_status == "BREAKING":
+            if drift_policy == "BLOCK":
+                drift_blocked = True
+                drift_skip_ids = set(int(x) for x in rules_df["RULE_CONFIG_ID"])
+            elif drift_policy != "WARN":
+                drift_skip_ids = set(int(x) for x in (drift.get("broken_rule_ids") or []))
+        _chg = ", ".join((str(c.get("change_type")) + " " + str(c.get("column_name") or "")).strip() for c in (drift.get("changes") or [])[:20])
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK",
+                                  f"Drift {drift_status} (policy {drift_policy})" + (f": {_chg}" if _chg else "")
+                                  + (f"; skipping rules {sorted(drift_skip_ids)}" if drift_skip_ids else ""),
+                                  step_start_time, datetime.datetime.now(),
+                                  "WARNING" if drift_status == "BREAKING" else "COMPLETED", None))
+    except Exception as e:
+        drift_status = "CHECK_FAILED"
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Drift check failed, rules run as usual: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
+    drift_summary = {"status": drift_status, "policy": drift_policy, "blocked": drift_blocked,
+                     "skipped_rule_ids": sorted(drift_skip_ids),
+                     "changes": [{k: c.get(k) for k in ("change_type", "column_name", "new_column_name", "old_type",
+                                                         "new_type", "severity", "affected_rule_ids", "affects")}
+                                 for c in (drift.get("changes") or [])]}
+
+    # =========================================================================
     # INCREMENTAL WINDOW (V1.8.0)
     # The window is fixed once per run: (watermark - look-back, MAX(date column) at run start].
     # Rules with an incremental scope get it in their payload; FN_DQ_WINDOW_SOURCE wraps their FROM clause.
@@ -506,6 +542,9 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
             rule_entry = {
                 "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": rule_scope
             }
+            if int(rule["RULE_CONFIG_ID"]) in drift_skip_ids:
+                drift_skipped.append(rule_entry)
+                continue
             if rule_scope == "INCREMENTAL":
                 if rows_in_window == 0:
                     # Nothing new to check: recorded as a NO_NEW_ROWS result instead of calling the handler
@@ -561,7 +600,11 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         
         step_end_time = datetime.datetime.now()
         
-        if not rule_configs and error_count == 0:
+        if drift_blocked:
+            log_message = f"Run blocked by schema drift (policy BLOCK): {len(drift_skipped)} rule(s) not run."
+            log_status = "SCHEMA_DRIFT"
+            error_message = None
+        elif not rule_configs and error_count == 0:
             log_message = f"No new rows in the window; {len(skipped_rules)} incremental rule(s) recorded as NO_NEW_ROWS."
             log_status = "SKIPPED"
             error_message = None
@@ -614,8 +657,18 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                         rc["DATASET_NAME"], rc["EXPECTATION_NAME"], rc["DIMENSION"],
                         json.dumps({"no_new_rows": True, "incr_col": incr_col}),
                         _fmt_ts(window_start), _fmt_ts(window_end)]).collect()
-        if incr_ids or full_ids or skipped_rules:
-            master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagged {len(incr_ids)} incremental, {len(full_ids)} full and {len(skipped_rules)} no-new-rows result(s)", step_start_time, datetime.datetime.now(), "COMPLETED", None))
+        for rc in drift_skipped:
+            _rid = int(rc["RULE_CONFIG_ID"])
+            _why = [c for c in drift_summary["changes"] if _rid in (c.get("affected_rule_ids") or []) or c.get("affects")]
+            session.sql(
+                f"INSERT INTO {results_path} (DATASET_RUN_ID, DATASET_ID, RULE_CONFIG_ID, EXPECTATION_ID, RUN_NAME, RUN_TIMESTAMP, "
+                f"DATASET_NAME, EXPECTATION_NAME, IS_SUCCESS, DIMENSION, DETAILS, RUN_MODE, SKIP_REASON) "
+                f"SELECT ?, ?, ?, TRY_TO_NUMBER(?), ?, CURRENT_TIMESTAMP(), ?, ?, NULL, ?, PARSE_JSON(?), ?, ''SCHEMA_DRIFT''",
+                params=[int(run_id), int(rc["DATASET_ID"]), _rid, str(rc["EXPECTATION_ID"]), rc["RUN_NAME"],
+                        rc["DATASET_NAME"], rc["EXPECTATION_NAME"], rc["DIMENSION"],
+                        json.dumps({"schema_drift": _why, "policy": drift_policy}), rc.get("RUN_MODE")]).collect()
+        if incr_ids or full_ids or skipped_rules or drift_skipped:
+            master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagged {len(incr_ids)} incremental, {len(full_ids)} full, {len(skipped_rules)} no-new-rows and {len(drift_skipped)} schema-drift result(s)", step_start_time, datetime.datetime.now(), "COMPLETED", None))
     except Exception as e:
         master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagging results with run scope failed: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
 
@@ -746,12 +799,14 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     # Determine Final Status (Prioritize Execution Error if File Gen Fails)
     if error_count > 0 or file_generation_error:
         final_status = "ERROR"
+    elif drift_skipped:
+        final_status = "SCHEMA_DRIFT"
     elif failure_count > 0:
         final_status = "FAILURE"
     else:
         final_status = "SUCCESS"
         
-    success_percent = (success_count * 100.0) / total_rules if total_rules > 0 else (100 if skipped_rules else 0)
+    success_percent = (success_count * 100.0) / total_rules if total_rules > 0 else (100 if skipped_rules and not drift_skipped else 0)
     
     try:
         log_and_return(session, config, master_audit_logs, 0)
@@ -768,6 +823,9 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                     {format_for_sql(run_mode, is_string=True)}, {format_for_sql(window_start)}, {format_for_sql(window_end)}, {format_for_sql(rows_in_window)}, {len(skipped_rules)}, {format_for_sql(window_end if dataset_incremental else None)})
         """
         session.sql(final_insert_sql).collect()
+        # PARSE_JSON isn't allowed in a VALUES list, so the drift summary is set separately
+        session.sql(f"UPDATE {run_log_table_path} SET DRIFT_STATUS = ?, DRIFT_SUMMARY = PARSE_JSON(?) WHERE DATASET_RUN_ID = ?",
+                    params=[drift_status, json.dumps(drift_summary), int(run_id)]).collect()
     except Exception as e:
         master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RUN_LOG_INSERT", f"Failed to insert run log: {str(e)}", datetime.datetime.now(), datetime.datetime.now(), "FAILED", f"Failed to insert run log: {str(e)}"))
         try:
@@ -782,8 +840,8 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     if update_watermark:
         wm_logs = []
         step_start_time = datetime.datetime.now()
-        if final_status == "ERROR":
-            wm_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "WATERMARK_UPDATE", "Run ended in ERROR: watermark not moved", step_start_time, datetime.datetime.now(), "SKIPPED", None))
+        if final_status in ("ERROR", "SCHEMA_DRIFT"):
+            wm_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "WATERMARK_UPDATE", f"Run ended in {final_status}: watermark not moved", step_start_time, datetime.datetime.now(), "SKIPPED", None))
         else:
             try:
                 session.sql(f"""
@@ -815,6 +873,8 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     # Final Return Code Logic
     if error_count > 0 or file_generation_error: 
         return int(config["EXECUTION_ERROR"])
+    elif drift_skipped:
+        return 409
     elif failure_count > 0: 
         return int(config["FAILED_CODE"])
     else: 

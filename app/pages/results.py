@@ -32,7 +32,7 @@ def page():
                    r.IS_SUCCESS, r.ELEMENT_COUNT, r.UNEXPECTED_COUNT,
                    r.UNEXPECTED_PERCENT, r.RUN_TIMESTAMP,
                    COALESCE(r.RUN_MODE, 'FULL') AS RUN_MODE, r.WINDOW_START, r.WINDOW_END,
-                   COALESCE(r.NO_NEW_ROWS, FALSE) AS NO_NEW_ROWS,
+                   COALESCE(r.NO_NEW_ROWS, FALSE) AS NO_NEW_ROWS, r.SKIP_REASON,
                    rc.COLUMN_NAME, rc.SEVERITY, rc.DIMENSION
             FROM {FQN}.DQ_RULE_RESULTS r
             LEFT JOIN {FQN}.DQ_RULE_CONFIG rc ON r.RULE_CONFIG_ID = rc.RULE_CONFIG_ID
@@ -44,7 +44,8 @@ def page():
     def load_runs_for_dataset(dsid):
         return session.sql(
             f"SELECT DATASET_RUN_ID, RUN_STATUS, SUCCESS_PERCENT, CREATED_TIMESTAMP, "
-            f"COALESCE(RUN_MODE, 'FULL') AS RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW "
+            f"COALESCE(RUN_MODE, 'FULL') AS RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW, "
+            f"DRIFT_STATUS, DRIFT_SUMMARY "
             f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID = {int(dsid)} "
             f"ORDER BY CREATED_TIMESTAMP DESC LIMIT 30"
         ).to_pandas()
@@ -68,6 +69,12 @@ def page():
     sel_run_label = st.selectbox("Run", list(run_labels.keys()), key="res_run_sel")
     sel_run_id = run_labels[sel_run_label]
     run_row = runs_df[runs_df["DATASET_RUN_ID"] == sel_run_id].iloc[0]
+    if run_row.get("DRIFT_STATUS") == "BREAKING":
+        _ds = json_lib.loads(run_row["DRIFT_SUMMARY"]) if run_row.get("DRIFT_SUMMARY") else {}
+        _bc = ", ".join(f"{c.get('change_type')} {c.get('column_name') or ''}".strip()
+                        for c in _ds.get("changes", []) if c.get("severity") == "BREAKING")
+        st.error(f"\U0001f9ec  Schema drift at run start ({_bc}); policy {_ds.get('policy')} \u2014 "
+                 f"{'run blocked' if _ds.get('blocked') else 'skipped rules: ' + str(_ds.get('skipped_rule_ids') or 'none')}.")
     if run_row["RUN_MODE"] == "INCREMENTAL":
         rows_txt = int(run_row["ROWS_IN_WINDOW"]) if pd.notna(run_row["ROWS_IN_WINDOW"]) else "?"
         st.info(f"\u23f1\ufe0f  Incremental run \u2014 window ({run_row['WINDOW_START']}, {run_row['WINDOW_END']}], "
@@ -82,14 +89,17 @@ def page():
 
     # Rules with no new rows in the window are shown but kept out of the pass rate
     no_new = int(results_df["NO_NEW_ROWS"].sum())
-    checked_df = results_df[~results_df["NO_NEW_ROWS"].astype(bool)]
+    drift_skipped = int((results_df["SKIP_REASON"] == "SCHEMA_DRIFT").sum())
+    checked_df = results_df[~results_df["NO_NEW_ROWS"].astype(bool) & results_df["SKIP_REASON"].isna()]
     total = len(checked_df)
     passed = int(checked_df["IS_SUCCESS"].sum())
     failed = total - passed
     pass_pct = round(100 * passed / total) if total else 0
 
     k1, k2, k3, k4 = st.columns(4)
-    with k1: st.metric("Rules Checked", total, help=f"{no_new} rule(s) had no new rows" if no_new else None)
+    _skip_help = "; ".join(x for x in [f"{no_new} rule(s) had no new rows" if no_new else "",
+                                        f"{drift_skipped} rule(s) skipped by schema drift" if drift_skipped else ""] if x)
+    with k1: st.metric("Rules Checked", total, help=_skip_help or None)
     with k2: st.metric("Passed", passed)
     with k3: st.metric("Failed", failed)
     with k4: st.metric("Pass Rate", f"{pass_pct}%" if total else "\u2014")
@@ -100,7 +110,8 @@ def page():
 
     with tab_all:
         disp = results_df.copy()
-        disp["STATUS"] = disp.apply(lambda r: "NO NEW ROWS" if r["NO_NEW_ROWS"]
+        disp["STATUS"] = disp.apply(lambda r: "SKIPPED (DRIFT)" if r["SKIP_REASON"] == "SCHEMA_DRIFT"
+                                    else "NO NEW ROWS" if r["NO_NEW_ROWS"]
                                     else ("PASS" if r["IS_SUCCESS"] else "FAIL"), axis=1)
         disp["UNEXPECTED_%"] = disp["UNEXPECTED_PERCENT"].apply(
             lambda x: f"{float(x):.2f}%" if pd.notna(x) else "\u2014")

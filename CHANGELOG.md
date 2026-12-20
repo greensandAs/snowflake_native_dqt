@@ -3,6 +3,52 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — Schema drift detection and schema-safe failure tables (code only; not yet deployed or tested)
+
+Replaces the "Upcoming" plan entry. Decisions:
+- Default policy is `SKIP_BROKEN`.
+- Alerts are email only.
+- Snowflake's built-in `SCHEMA_CHANGE_*` checks are not used: they need Enterprise Edition and table ownership, and don't work in the Native App.
+
+See README → *Schema drift*.
+
+**Problem fixed:**
+- Nothing detected schema changes before a run.
+- Failure tables were written with a positional `INSERT … SELECT *`. An added or dropped source column made the insert fail, so the rule's result was lost and the run ended in ERROR. Reordered columns put data in the wrong columns without any error.
+
+| File | Change |
+|---|---|
+| `ddl_dml/V1.9.0__schema_drift.sql` | **New**, additive. Tables `DQ_DATASET_SCHEMA_BASELINE`, `DQ_SCHEMA_DRIFT_LOG` and `DQ_ALERT_CONFIG` (seeded with a disabled `SCHEMA_DRIFT` row). New columns `DQ_DATASET.DRIFT_POLICY`, `DQ_RULE_RESULTS.SKIP_REASON`, `DQ_DATASET_RUN_LOG.DRIFT_STATUS` / `DRIFT_SUMMARY` |
+| `procedures/R__sp_schema_drift.sql` | **New**. `SP_CHECK_SCHEMA_DRIFT` finds added, dropped, renamed, type-changed and reordered columns and a missing source, plus the rules, keys and incremental column each change affects, with BREAKING/INFO severity; it upserts the drift log. `SP_ACCEPT_SCHEMA_BASELINE` updates the baseline, closes open changes and can remap rule columns. `SP_SEND_DQ_ALERT` (never raises). `SP_SCHEMA_DRIFT_SCAN`. Task `TASK_DQ_SCHEMA_DRIFT_SCAN`, daily at 06:00 UTC, created suspended |
+| `procedures/R__sp_capture_failed_rows.sql` | **New** `SP_CAPTURE_FAILED_ROWS`. Takes the handler's old INSERT text and inserts by column name. Adds new source columns, a `<COL>__V2` column on a type change, and `DQ_RECORD` VARIANT with the full row. If the typed insert fails, it stores `DQ_RECORD` only; if that also fails, it logs a WARNING and returns -1. Never raises |
+| `procedures/Handlers/*` (21 with failure capture) | `EXECUTE IMMEDIATE v_sql` for the failure-table insert replaced by `CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows`, so a capture problem no longer turns the rule into ERROR. **Bug fix in `R__sp_null_only_check.sql`:** it created and inserted into a bare `<DATASET>_DQ_FAILURE` in the session's current schema instead of `DQ_ERRORS` |
+| `procedures/R__execute_dq_rules_master.sql` | New `SCHEMA_DRIFT_CHECK` step before the rules run. Applies `WARN` / `SKIP_BROKEN` / `BLOCK`; skipped rules get `SKIP_REASON = 'SCHEMA_DRIFT'` result rows. New run status `SCHEMA_DRIFT` and return code 409 (ERROR still takes priority). Writes `DRIFT_STATUS` / `DRIFT_SUMMARY`. The watermark doesn't move when rules were skipped |
+| `procedures/R__execute_dq_rules_project.sql` | Return code 409 is counted as failed with a `SCHEMA_DRIFT` status, and the summary has a `schema_drift` count |
+| `ddl_dml/V1.4.0__scheduled_tasks.sql` | Scheduled-run wrapper: run status `SCHEMA_DRIFT`, and one email per scheduled run that found BREAKING drift |
+| `app/pages/datasets.py` | New **Schema** view: drift status, the changes and affected rules, policy, **Accept new schema** with mapping for renamed or dropped columns, baseline vs current columns, drift history. Create New has a policy choice and saves the baseline when the dataset is created |
+| `app/pages/jobs.py` | Pre-flight runs the drift check and says what the run will do; handles code 409; run history shows `SCHEMA_DRIFT` |
+| `app/pages/results.py` | Drift banner for the run; `SKIPPED (DRIFT)` status; skipped rules left out of the pass rate and charts |
+| `app/pages/home.py` | Banner for open BREAKING drift |
+| `app/pages/schedules.py` | **Schema drift alerts**: integration, recipients, on/off, test email |
+| `dq_native_app/` | Rebuilt. The scan task is dropped like the retention task; the drift check and capture are included |
+| `demo/09_schema_drift_test.sql` | **New** end-to-end test on dataset 8021, a copy of TEST_DATA |
+| `README.md` | New *Schema drift* section, including the one-time email setup |
+
+**Deploy in the target account** (as `DWHBI_DEVELOPER`, after the V1.8.0 entry below):
+1. `python utility/deploy.py --phase tables` (adds V1.9.0, redeploys V1.4.0)
+2. `--phase procedures`
+3. `--phase streamlit`, then `--phase grants`
+4. Optional, as an ACCOUNTADMIN: create the email integration and resume the scan task (README → *Schema drift*)
+5. Run `demo/09_schema_drift_test.sql`
+
+Existing datasets get their baseline on the first check after deploy. Existing failure tables gain `DQ_RECORD` the next time a failing row is captured; existing data isn't migrated.
+
+**Not verified:** nothing has been deployed or executed (account `cj85942` has no `DQ_FRAMEWORK`). What was checked:
+- all Python bodies compile;
+- the drift diff logic passed a local test with a mocked session: rename, drop, add and type change, with the right severity and affected rules;
+- `OBJECT_CONSTRUCT_KEEP_NULL(s.*)` and `DESCRIBE RESULT '<query_id>'` were tried on Snowflake;
+- `build.py` passes its checks.
+
 ## 2026-12-20 — Incremental DQ checks (code only; not yet deployed or tested)
 
 Before this change, every run checked the whole table. The orchestrator never passed `IS_INCREMENTAL`, the date column or a watermark to the handlers, `MAX_VALIDATED_TIMESTAMP` was never written, and only 17 of the 44 handler files had a filter step. See README → *Incremental checks*.

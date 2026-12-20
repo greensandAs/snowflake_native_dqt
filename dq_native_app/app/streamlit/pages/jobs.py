@@ -145,6 +145,30 @@ def page():
                 f'<div class="preflight-item {cls}">{icon}  {msg_ok if ok else msg_fail}</div>',
                 unsafe_allow_html=True)
 
+        # Schema drift (V1.9.0): same check the run does first, without logging it
+        try:
+            _dr = json_lib.loads(session.sql(f"CALL {FQN}.SP_CHECK_SCHEMA_DRIFT(?, FALSE, 'PREFLIGHT', NULL)",
+                                             params=[sel_id]).collect()[0][0])
+            _chg = _dr.get("changes") or []
+            _txt = ", ".join(f"{c.get('change_type')} {c.get('column_name') or ''}".strip()
+                             + (f" \u2192 {c.get('new_column_name')}" if c.get("new_column_name") else "")
+                             for c in _chg[:8])
+            if _dr.get("status") == "BREAKING":
+                _act = {"BLOCK": "the run will be blocked",
+                        "WARN": "all rules will still run (policy WARN)"}.get(
+                    _dr.get("policy"), f"rules {_dr.get('broken_rule_ids')} will be skipped")
+                st.markdown(f'<div class="preflight-item preflight-fail">\U0001f6a8  Breaking schema change: {_txt} '
+                            f'\u2014 {_act}. Review it in Datasets \u203a Schema.</div>', unsafe_allow_html=True)
+            elif _dr.get("status") == "INFO":
+                st.markdown(f'<div class="preflight-item preflight-ok">\u26a0\ufe0f  Schema changed (no rule affected): '
+                            f'{_txt}</div>', unsafe_allow_html=True)
+            elif _dr.get("status") in ("NO_DRIFT", "BASELINE_CREATED"):
+                st.markdown('<div class="preflight-item preflight-ok">\u2705  Source schema matches the baseline</div>',
+                            unsafe_allow_html=True)
+        except Exception as _e:
+            st.markdown(f'<div class="preflight-item preflight-fail">\u2753  Schema check unavailable: '
+                        f'{str(_e).splitlines()[0][:150]}</div>', unsafe_allow_html=True)
+
         if not sev_dist.empty:
             sev_colors = SEV_CSS
             parts = "  ".join(
@@ -238,6 +262,10 @@ def page():
                                 status.update(label="Complete \u2014 some failures",
                                               state="complete", expanded=False)
                                 st.session_state["_toast_msg"] = "DQ run complete \u2014 some rules failed"
+                            elif result == 409:
+                                st.write("\U0001f9ec  Schema drift: some or all rules were skipped \u2014 "
+                                         "see **Datasets \u203a Schema** and **Rule Results**.")
+                                status.update(label="Complete \u2014 schema drift", state="error", expanded=True)
                             else:
                                 st.write(f"\U0001f534  One or more rules **errored** (code {result}).")
                                 status.update(label=f"Execution error (code {result})",
@@ -254,7 +282,8 @@ def page():
             if hist_df.empty:
                 empty_state("\u23f1\ufe0f", "No runs yet", "Execute to see history here.")
             else:
-                status_icons = {"SUCCESS": "\u2705", "FAILURE": "\u274c", "ERROR": "\U0001f534", "PARTIAL_SUCCESS": "\u26a0\ufe0f"}
+                status_icons = {"SUCCESS": "\u2705", "FAILURE": "\u274c", "ERROR": "\U0001f534", "PARTIAL_SUCCESS": "\u26a0\ufe0f",
+                                "SCHEMA_DRIFT": "\U0001f9ec"}
                 _fallback_icon = "\u2753"
                 hist_df["STATUS"] = hist_df["RUN_STATUS"].apply(
                     lambda s: f"{status_icons.get(str(s).upper(), _fallback_icon)}  {s}")

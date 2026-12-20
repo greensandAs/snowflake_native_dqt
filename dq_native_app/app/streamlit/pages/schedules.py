@@ -328,3 +328,49 @@ def page():
             "  30 8 1 * *    1st of month at 8:30 AM",
             language=None,
         )
+
+    div()
+    _drift_alert_settings()
+
+
+def _drift_alert_settings():
+    """Email recipients for schema drift alerts (DQ_ALERT_CONFIG, V1.9.0)."""
+    st.markdown("### Schema drift alerts")
+    st.caption("Emails when a scheduled run finds a breaking schema change, and from the daily drift scan "
+               "(task TASK_DQ_SCHEMA_DRIFT_SCAN, created suspended). Needs an email notification integration "
+               "created by an ACCOUNTADMIN \u2014 see README \u203a Schema drift.")
+    try:
+        cfg = session.sql(f"SELECT IS_ENABLED, NOTIFICATION_INTEGRATION, RECIPIENTS FROM {FQN}.DQ_ALERT_CONFIG "
+                          f"WHERE ALERT_TYPE = 'SCHEMA_DRIFT'").collect()
+    except Exception as e:
+        st.info(f"Alert settings not available yet (deploy V1.9.0): {str(e).splitlines()[0][:150]}")
+        return
+    cur = cfg[0].as_dict() if cfg else {}
+    a1, a2 = st.columns(2)
+    with a1:
+        integ = st.text_input("Notification integration", value=cur.get("NOTIFICATION_INTEGRATION") or "",
+                              key="alert_integ", placeholder="e.g. DQ_EMAIL_INT")
+    with a2:
+        recips = st.text_input("Recipients (comma-separated)", value=cur.get("RECIPIENTS") or "",
+                               key="alert_recips", placeholder="dq-team@company.com")
+    enabled = st.toggle("Send schema drift emails", value=bool(cur.get("IS_ENABLED")), key="alert_on")
+    b1, b2 = st.columns(2)
+    with b1:
+        if st.button("\U0001f4be  Save alert settings", use_container_width=True, key="alert_save"):
+            if enabled and not (integ.strip() and recips.strip()):
+                st.error("\u274c  Integration and recipients are required to enable alerts.")
+            else:
+                session.sql(
+                    f"MERGE INTO {FQN}.DQ_ALERT_CONFIG t USING (SELECT 'SCHEMA_DRIFT' AS ALERT_TYPE) s "
+                    f"ON t.ALERT_TYPE = s.ALERT_TYPE WHEN MATCHED THEN UPDATE SET IS_ENABLED = ?, "
+                    f"NOTIFICATION_INTEGRATION = ?, RECIPIENTS = ?, UPDATED_BY = CURRENT_USER(), "
+                    f"UPDATED_AT = CURRENT_TIMESTAMP() WHEN NOT MATCHED THEN INSERT "
+                    f"(ALERT_TYPE, IS_ENABLED, NOTIFICATION_INTEGRATION, RECIPIENTS) VALUES (s.ALERT_TYPE, ?, ?, ?)",
+                    params=[enabled, integ.strip() or None, recips.strip() or None,
+                            enabled, integ.strip() or None, recips.strip() or None]).collect()
+                st.success("\u2705  Saved.")
+    with b2:
+        if st.button("\u2709\ufe0f  Send test email", use_container_width=True, key="alert_test"):
+            out = session.sql(f"CALL {FQN}.SP_SEND_DQ_ALERT('SCHEMA_DRIFT', 'DQ framework test alert', "
+                              f"'Test email from the DQ framework schema drift alerts.')").collect()[0][0]
+            (st.success if out == "SENT" else st.warning)(f"Result: {out}")
