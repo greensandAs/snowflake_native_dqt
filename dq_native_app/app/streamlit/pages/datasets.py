@@ -50,7 +50,7 @@ def page():
             st.session_state.ds_view = "create"
             st.rerun()
     with col_incr:
-        if st.button("\u23f1\ufe0f  Incremental", use_container_width=True,
+        if st.button("\u23f1\ufe0f  Incremental Settings", use_container_width=True,
                      type="primary" if st.session_state.ds_view == "incremental" else "secondary"):
             st.session_state.ds_view = "incremental"
             st.rerun()
@@ -127,6 +127,9 @@ def page():
 
             st.markdown('</div>', unsafe_allow_html=True)
 
+            d_incr, d_incr_col, d_lookback, d_full_every = _incremental_inputs(
+                "new", d_type, d_db, d_schema_val, d_table)
+
             if st.button("\u2728  Create Dataset", use_container_width=True, type="primary"):
                 if not d_name.strip():
                     st.error("\u274c  Dataset Name is required.")
@@ -134,6 +137,8 @@ def page():
                     st.error("\u274c  Database, Schema, and Table are all required.")
                 elif d_type == "QUERY" and not d_custom_sql:
                     st.error("\u274c  Custom SQL is required.")
+                elif d_incr and not d_incr_col:
+                    st.error("\u274c  Pick the date / timestamp column for incremental checks.")
                 else:
                     try:
                         pid = int(proj_options[d_project])
@@ -177,11 +182,15 @@ def page():
                                 f"INSERT INTO {FQN}.DQ_DATASET "
                                 f"(DATASET_ID,PROJECT_ID,DATASET_TYPE,DATASET_NAME,DATABASE_NAME,"
                                 f"SCHEMA_NAME,TABLE_NAME,CUSTOM_SQL,PRIMARY_KEY_COLUMNS,"
-                                f"DATASET_DESCRIPTION,CREATED_BY,CREATED_TIMESTAMP) "
-                                f"VALUES(?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
+                                f"DATASET_DESCRIPTION,IS_INCREMENTAL,INCR_DATE_COLUMN_1,INCR_LOOKBACK_MINUTES,"
+                                f"FULL_RUN_EVERY_DAYS,CREATED_BY,CREATED_TIMESTAMP) "
+                                f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
                                 params=[nid, pid, d_type, ds_vals["DATASET_NAME"], ds_vals["DATABASE_NAME"],
                                         ds_vals["SCHEMA_NAME"], ds_vals["TABLE_NAME"], ds_vals["CUSTOM_SQL"],
-                                        pk_json, ds_vals["DATASET_DESCRIPTION"]],
+                                        pk_json, ds_vals["DATASET_DESCRIPTION"],
+                                        d_incr, d_incr_col if d_incr else None,
+                                        d_lookback if d_incr else None,
+                                        (d_full_every or None) if d_incr else None],
                             ).collect()
                             st.success(f"\u2705  Dataset **{d_name.upper()}** created \u2014 ID {nid} \u00b7 "
                                        f"profiled {prof['columns']} columns over {prof['profiled_rows']:,} rows")
@@ -196,6 +205,53 @@ def page():
 
 
 DATE_TYPES = ("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ")
+
+
+def _incremental_inputs(key, ds_type, db, sch, tbl, current=None):
+    """Incremental card shared by Create New and Incremental Settings (V1.8.0).
+    Returns (enabled, date column, look-back minutes, full run every N days)."""
+    current = current or {}
+    st.markdown('<div class="card"><div class="card-title">\u23f1\ufe0f  Incremental checks</div>',
+                unsafe_allow_html=True)
+    st.caption("Row-level rules check only rows newer than the watermark (minus the look-back). "
+               "Table-level rules (row count, schema, aggregates) keep checking the whole table. "
+               "The first run always checks the whole table.")
+    enabled = st.toggle("Incremental", value=bool(current.get("IS_INCREMENTAL")), key=f"incr_on_{key}")
+    incr_col, lookback, full_every = None, 0, 0
+    if enabled:
+        current_col = current.get("INCR_DATE_COLUMN_1") or ""
+        if ds_type == "TABLE":
+            date_cols = []
+            if db and sch and tbl:
+                try:
+                    types = get_columns_with_types(db, sch, tbl)
+                    date_cols = [c for c, t in types.items() if t in DATE_TYPES]
+                except Exception:
+                    date_cols = []
+            if current_col and current_col not in date_cols:
+                date_cols.insert(0, current_col)
+            if not (db and sch and tbl):
+                st.caption("Pick the source table first.")
+            elif not date_cols:
+                st.warning("\u26a0\ufe0f  This table has no DATE or TIMESTAMP column, so it can't be checked incrementally.")
+            else:
+                incr_col = st.selectbox("Date / timestamp column *", date_cols,
+                                        index=date_cols.index(current_col) if current_col in date_cols else 0,
+                                        key=f"incr_col_{key}",
+                                        help="Must increase as rows are loaded or updated, e.g. UPDATED_AT or LOAD_TS.")
+        else:
+            incr_col = st.text_input("Date / timestamp column of the query result *", value=current_col,
+                                     key=f"incr_col_{key}").strip() or None
+        c1, c2 = st.columns(2)
+        with c1:
+            lookback = st.number_input("Look-back (minutes)", min_value=0, step=60,
+                                       value=int(current.get("INCR_LOOKBACK_MINUTES") or 0), key=f"incr_lb_{key}",
+                                       help="Re-check this much before the watermark to catch late-arriving rows.")
+        with c2:
+            full_every = st.number_input("Force a full run every N days (0 = never)", min_value=0, step=1,
+                                         value=int(current.get("FULL_RUN_EVERY_DAYS") or 0), key=f"incr_full_{key}")
+    st.markdown('</div>', unsafe_allow_html=True)
+    return enabled, incr_col, int(lookback), int(full_every)
 
 
 def _incremental_settings(datasets_df):
@@ -213,40 +269,9 @@ def _incremental_settings(datasets_df):
         f"SELECT INCR_COLUMN, WATERMARK_VALUE, LAST_RUN_ID, LAST_RUN_MODE, LAST_FULL_RUN_AT, UPDATED_AT "
         f"FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).to_pandas()
 
-    st.markdown('<div class="card"><div class="card-title">\u23f1\ufe0f  Incremental checks</div>',
-                unsafe_allow_html=True)
-    st.caption("Row-level rules check only rows newer than the watermark (minus the look-back). "
-               "Table-level rules (row count, schema, aggregates) keep checking the whole table.")
-    enabled = st.toggle("Incremental", value=bool(ds["IS_INCREMENTAL"]), key=f"incr_on_{ds_id}")
-    current_col = ds["INCR_DATE_COLUMN_1"] or ""
-    if ds["DATASET_TYPE"] == "TABLE" and ds["TABLE_NAME"]:
-        try:
-            types = get_columns_with_types(ds["DATABASE_NAME"], ds["SCHEMA_NAME"], ds["TABLE_NAME"])
-            date_cols = [c for c, t in types.items() if t in DATE_TYPES]
-        except Exception:
-            date_cols = []
-        if current_col and current_col not in date_cols:
-            date_cols.insert(0, current_col)
-        if not date_cols:
-            st.warning("\u26a0\ufe0f  This table has no DATE or TIMESTAMP column, so it can't be checked incrementally.")
-            incr_col = None
-        else:
-            incr_col = st.selectbox("Date / timestamp column *", date_cols,
-                                    index=date_cols.index(current_col) if current_col in date_cols else 0,
-                                    key=f"incr_col_{ds_id}",
-                                    help="Must increase as rows are loaded or updated, e.g. UPDATED_AT or LOAD_TS.")
-    else:
-        incr_col = st.text_input("Date / timestamp column of the query result *", value=current_col,
-                                 key=f"incr_col_{ds_id}").strip() or None
-    c1, c2 = st.columns(2)
-    with c1:
-        lookback = st.number_input("Look-back (minutes)", min_value=0, step=60,
-                                   value=int(ds["INCR_LOOKBACK_MINUTES"] or 0), key=f"incr_lb_{ds_id}",
-                                   help="Re-check this much before the watermark to catch late-arriving rows.")
-    with c2:
-        full_every = st.number_input("Force a full run every N days (0 = never)", min_value=0, step=1,
-                                     value=int(ds["FULL_RUN_EVERY_DAYS"] or 0), key=f"incr_full_{ds_id}")
-    st.markdown('</div>', unsafe_allow_html=True)
+    st.caption("Change incremental settings of an existing dataset. New datasets set this on Create New.")
+    enabled, incr_col, lookback, full_every = _incremental_inputs(
+        str(ds_id), ds["DATASET_TYPE"], ds["DATABASE_NAME"], ds["SCHEMA_NAME"], ds["TABLE_NAME"], ds)
 
     if st.button("\U0001f4be  Save incremental settings", type="primary", use_container_width=True):
         if enabled and not incr_col:

@@ -277,7 +277,7 @@ SELECT * FROM DQ_FRAMEWORK.METADATA.DQ_RULE_AUDIT_LOG WHERE DATASET_RUN_ID = <ru
 A dataset marked incremental checks only new rows on each run instead of the whole table
 (`ddl_dml/V1.8.0__incremental_dq.sql`).
 
-**Turn it on:** go to **Datasets → Incremental**, then:
+**Turn it on:** when creating a dataset (**Datasets → Create New**, *Incremental checks* card), or later for an existing one in **Datasets → Incremental Settings**. Then:
 - pick a DATE or TIMESTAMP column that increases as rows load (e.g. `UPDATED_AT`)
 - optionally set a look-back (minutes) to re-check late-arriving rows
 - optionally set a "full run every N days" cadence
