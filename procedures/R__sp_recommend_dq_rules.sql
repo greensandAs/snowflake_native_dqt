@@ -20,7 +20,8 @@ import re
 import uuid
 
 # Expectations the recommender may propose (recon/source-file/custom SQL are configured explicitly)
-AI_EXCLUDED = {"expect_table_row_count_to_equal_source_file", "unexpected_rows_expectation"}
+AI_EXCLUDED = {"expect_table_row_count_to_equal_source_file", "unexpected_rows_expectation",
+               "expect_column_values_to_exist_in_parent_table"}  # parent table is not in the profile
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 PASS_RATE_WARN = 90.0
 DRY_RUN_SAMPLE = 100000

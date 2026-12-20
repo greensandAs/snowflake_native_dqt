@@ -1,10 +1,11 @@
--- DQ check engine (V1.10): one procedure for the 40 expectations that used to have a handler each.
+-- DQ check engine (V1.10): one procedure for the 41 expectations that used to have a handler each.
 --   SP_DQ_CHECK_ENGINE(RULES ARRAY) -> {"codes": {"<rule_config_id>": <code>, ...}}
 -- All rules in a call share one source (same dataset, same incremental window). Kinds of builder:
 --   row        failure condition per row         -> COUNT_IF(<fail>) in the shared scan, mostly decides pass/fail
 --   aggregate  metric expressions (AVG, MIN, ...) -> added to the SAME scan, evaluated in Python
 --   two-pass   z-score: mean/stddev from the scan, then one extra scan shared by all z-score rules
 --   schema     column list from the zero-row DESCRIBE the engine runs anyway -> no data scan
+--   ref        referential integrity: one LEFT JOIN count per rule against the parent table, then row capture
 -- Builders reproduce the old handlers' conditions and pass/fail rules (see README, Check engine).
 -- Outputs per rule are unchanged: DQ_RULE_RESULTS row, DQ_FAILED_ROW_KEYS (dataset primary key) and failed rows in
 -- DQ_ERRORS.<DATASET>_DQ_FAILURE via SP_CAPTURE_FAILED_ROWS (ERROR_FLAG / failed_row_count honoured).
@@ -270,6 +271,47 @@ def b_in_given_format(rule, kw, types):
         raise ValueError("format is required (Snowflake format, e.g. YYYY-MM-DD)")
     return {"fail": f"{not_blank(c)} AND TRY_TO_TIMESTAMP(TRIM({c}::STRING), {lit(fmt)}) IS NULL",
             "missing": blank(c), "value": c}
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Referential integrity (family E, kind "ref"). A subquery is not allowed inside COUNT_IF in the shared scan, so the
+# counts come from one LEFT JOIN per rule; the row condition (NOT IN subquery) is only used in WHERE clauses for
+# failed keys, failed rows and value counts, so capture works as for any row rule. NULL child values are missing,
+# not failures. Parent argument names avoid "column" / "key": the drift check treats those as child columns.
+# ----------------------------------------------------------------------------------------------------------------
+def ident(name):
+    """Typed-in identifier: double-quoted keeps its case, otherwise upper case (Snowflake resolution)."""
+    n = str(name).strip()
+    return n[1:-1] if len(n) > 1 and n.startswith('"') and n.endswith('"') else n.upper()
+
+
+def parent_table(rule, kw):
+    name = kw.get("parent_table")
+    if not name or not str(name).strip():
+        raise ValueError("parent_table is required")
+    parts = [ident(p) for p in str(name).split(".")]
+    if len(parts) > 3 or any(not p for p in parts):
+        raise ValueError(f"parent_table must be TABLE, SCHEMA.TABLE or DB.SCHEMA.TABLE, got {name!r}")
+    if len(parts) < 3:
+        defaults = [rule.get("DATABASE_NAME"), rule.get("SCHEMA_NAME")]
+        if any(not d for d in defaults[:3 - len(parts)]):
+            raise ValueError("parent_table must be fully qualified for QUERY datasets")
+        parts = defaults[:3 - len(parts)] + parts
+    return ".".join(q(p) for p in parts)
+
+
+def b_ref_integrity(rule, kw, types):
+    c = q(column_of(rule, kw))
+    field = kw.get("parent_field")
+    if not field:
+        raise ValueError("parent_field is required")
+    pf = q(ident(field))
+    where = f"{pf} IS NOT NULL"
+    if kw.get("parent_filter") and str(kw["parent_filter"]).strip():
+        where += f" AND ({kw['parent_filter']})"
+    parent = f"SELECT {pf} FROM {parent_table(rule, kw)} WHERE {where}"
+    return {"kind": "ref", "fail": f"({c} IS NOT NULL AND {c} NOT IN ({parent}))", "missing": f"({c} IS NULL)", "base": "nonmissing",
+            "value": c, "col": c, "parent_sql": parent, "parent_name": str(kw.get("parent_table"))}
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -628,6 +670,8 @@ BUILDERS = {
     "expect_table_column_count_to_equal": _schema(s_column_count_equal),
     "expect_table_columns_to_match_set": _schema(s_columns_match_set),
     "expect_table_columns_to_match_ordered_list": _schema(s_columns_match_list),
+    # referential integrity (family E)
+    "expect_column_values_to_exist_in_parent_table": b_ref_integrity,
 }
 
 
@@ -747,7 +791,7 @@ def _run(ctx, rules):
 
     # One scan for every row and aggregate rule (chunks of MAX_RULES_PER_SCAN); a broken rule is isolated
     scanned = []
-    data_specs = [s for s in specs if s["kind"] != "schema"]
+    data_specs = [s for s in specs if s["kind"] not in ("schema", "ref")]
     for i in range(0, len(data_specs), MAX_RULES_PER_SCAN):
         scanned += _scan(ctx, data_specs[i:i + MAX_RULES_PER_SCAN])
 
@@ -771,13 +815,17 @@ def _run(ctx, rules):
     for i in range(0, len(second), MAX_RULES_PER_SCAN):
         scanned += _scan(ctx, second[i:i + MAX_RULES_PER_SCAN])
 
+    # Referential integrity: one LEFT JOIN count per rule, then finished like a row rule
+    for s in [s for s in specs if s["kind"] == "ref"]:
+        scanned += _scan_ref(ctx, s)
+
     pk_cols = _primary_key(session, fw, first)
     done = set()
     for s in scanned:
         if id(s) in done:      # z-score specs appear in both scans; finish them once
             continue
         done.add(id(s))
-        if s["kind"] == "row" and "n_total" in s:
+        if s["kind"] in ("row", "ref") and "n_total" in s:
             _finish_row(ctx, s, pk_cols)
         elif s["kind"] == "agg":
             def outcome(s=s):
@@ -827,6 +875,26 @@ def _scan(ctx, specs):
         for s in specs:
             out += _scan(ctx, [s])
         return out
+
+
+def _scan_ref(ctx, s):
+    session, src, audit, run_id = ctx["session"], ctx["src"], ctx["audit"], ctx["run_id"]
+    t0 = datetime.datetime.now()
+    c = s["col"]
+    try:
+        row = session.sql(
+            f"SELECT COUNT(*) AS T, COUNT_IF(s.{c} IS NULL) AS M, COUNT_IF(s.{c} IS NOT NULL AND r.K IS NULL) AS U "
+            f"FROM (SELECT * FROM {src}) s LEFT JOIN (SELECT DISTINCT p.* FROM ({s['parent_sql']}) p) r (K) "
+            f"ON s.{c} = r.K").collect()[0]
+        s["n_total"], s["missing_count"], s["unexpected"] = int(row["T"] or 0), int(row["M"] or 0), int(row["U"] or 0)
+        audit.add(run_id, s["rid"], "MAIN_QUERY", "COMPLETED",
+                  f"{s['unexpected']} of {s['n_total']} rows have no match in {s['parent_name']} "
+                  f"({s['missing_count']} NULL)", start=t0)
+        return [s]
+    except Exception as e:
+        ctx["codes"][str(s["rid"])] = ctx["err"]
+        audit.add(run_id, s["rid"], "MAIN_QUERY", "FAILED", error=f"Referential integrity query failed: {e}", start=t0)
+        return []
 
 
 def _primary_key(session, fw, rule):

@@ -3,6 +3,30 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — Referential integrity check, new INTEGRITY dimension (code only; not yet deployed)
+
+New expectation **28 `expect_column_values_to_exist_in_parent_table`** (dimension `INTEGRITY`, check type `REFERENTIAL_INTEGRITY_CHECK`, `CHECK_LEVEL` `ROW`). A row fails when its value is not NULL and is missing from the parent table's key column. Runs in `SP_DQ_CHECK_ENGINE` (41 of 46 checks now). See README → *Referential integrity*.
+
+| File | Change |
+|---|---|
+| `procedures/R__sp_dq_check_engine.sql` | New builder kind `ref` (`b_ref_integrity`, `parent_table`, `ident`, `_scan_ref`). Counts come from one `LEFT JOIN` per rule against `SELECT DISTINCT` parent keys; the row condition (`NOT IN (subquery)`) is used only in `WHERE` clauses, so failed keys, failed rows (`SP_CAPTURE_FAILED_ROWS`), top-20 orphan values, `mostly`, `failed_row_count` and `ERROR_FLAG` work as for row checks. NULL values are `MISSING_COUNT`; percent is of non-null values. A bad parent table marks only that rule ERROR |
+| `ddl_dml/V1.1.0__seed_metadata.sql` | Master row 28, mapping row → `SP_DQ_CHECK_ENGINE` / `v2.0`, arguments 227–232 (`column`, `parent_table`, `parent_field`, `parent_filter`, `mostly`, `failed_row_count`) |
+| `app/pages/home.py` | `INTEGRITY` colour in the dimension donut. The Rules page needs no change: dimensions and the argument form come from the seed |
+| `procedures/R__sp_recommend_dq_rules.sql` | Check added to `AI_EXCLUDED` (the profile has no parent table to propose) |
+| `demo/10_referential_integrity_test.sql` | **New** end-to-end test on dataset 8031 (`DQ_SAMPLE.RI_ORDERS` → `RI_CUSTOMER`) |
+| `README.md`, `dq_native_app/README.md` | Check documented; app consumers must also grant SELECT on the parent table |
+| `dq_native_app/` | Rebuilt (`build.py` passes) |
+
+**Design notes:**
+- Why a separate query: `COUNT_IF(x NOT IN (SELECT ...))` inside the shared scan fails with "Unsupported subquery type cannot be evaluated" (confirmed in `ju33535`).
+- Parent argument names avoid "column" / "key": `SP_CHECK_SCHEMA_DRIFT` and `SP_ACCEPT_SCHEMA_BASELINE` treat such arguments as columns of the dataset, which would report the parent column as a dropped child column.
+- Typed-in parent table / field names are upper-cased unless double-quoted (Snowflake identifier resolution).
+- Single-column keys only.
+
+**Verified in `ju33535`** (inline data, no objects created): the generated count query and row condition on a QUERY-type source with duplicate and NULL parent keys and a `parent_filter` give total 6 / missing 1 / orphans 2, and the `WHERE` condition returns the same 2 rows. The Python body parses; identifier parsing rejects empty, `a..b` and 4-part names.
+
+**Not verified:** not deployed or called (no `DQ_FRAMEWORK` in this account). Deploy with `--phase seed` and `--phase procedures` (and `--phase streamlit`, `--phase grants` for the colour), then run `demo/10`.
+
 ## 2026-12-20 — Check engine covers families B–D: 40 of 45 checks in one procedure (code only; not yet deployed)
 
 Extends the row-check engine (entry below) and renames it **`SP_DQ_ROW_CHECK` → `SP_DQ_CHECK_ENGINE`** (`procedures/R__sp_dq_check_engine.sql`; the old name was never deployed, so there is no wrapper).

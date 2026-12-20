@@ -4,7 +4,7 @@
 
 A **metadata-driven, zero-code data quality framework** built entirely on Snowflake. It allows teams to define, execute, and monitor data quality rules against any table or custom SQL query — without writing validation logic manually.
 
-The framework ships with **45 pre-built check types** (not-null, uniqueness, range, regex, data type, freshness, SCD reconciliation, source-file count match, and more) that can be configured via a Streamlit UI or direct metadata inserts.
+The framework ships with **46 pre-built check types** (not-null, uniqueness, range, regex, data type, freshness, referential integrity, SCD reconciliation, source-file count match, and more) that can be configured via a Streamlit UI or direct metadata inserts.
 
 ---
 
@@ -64,6 +64,11 @@ The framework ships with **45 pre-built check types** (not-null, uniqueness, ran
                  └───────────┬───────────┘
                              ▼
                  ┌───────────────────────┐
+                 │  1b. SCHEMA_DRIFT_CHECK│  Compare live columns to baseline;
+                 │                       │  apply WARN / SKIP_BROKEN / BLOCK
+                 └───────────┬───────────┘
+                             ▼
+                 ┌───────────────────────┐
                  │  2. VALIDATE DATASET  │  Fetch DB/Schema/Table from DQ_DATASET
                  └───────────┬───────────┘
                              ▼
@@ -73,8 +78,9 @@ The framework ships with **45 pre-built check types** (not-null, uniqueness, ran
                  └───────────┬───────────┘
                              ▼
                  ┌───────────────────────┐
-                 │  4. SQL_EXECUTION     │  Execute handler SPs in PARALLEL
-                 │     (joblib threads)  │  Each SP returns: 200 / 300 / 400
+                 │  4. SQL_EXECUTION     │  Engine rules: one SP_DQ_CHECK_ENGINE
+                 │  (async, batched)     │  call per scope; other handlers in
+                 │                       │  parallel via async queries
                  └───────────┬───────────┘
                              ▼
               ┌──────────────┴──────────────┐
@@ -86,11 +92,13 @@ The framework ships with **45 pre-built check types** (not-null, uniqueness, ran
    └────────────────────┘       └────────────────────┘
 ```
 
-**Return codes:** `200` = SUCCESS, `300` = FAILURE (rule violations found), `400` = EXECUTION_ERROR
+**Return codes:** `200` = SUCCESS, `300` = FAILURE (rule violations found), `400` = EXECUTION_ERROR, `409` = SCHEMA_DRIFT (rules skipped or blocked)
 
 ---
 
-## What each Handler SP does (per rule)
+## What a standalone handler SP does (per rule)
+
+Applies to the 5 checks that keep their own procedure (and to the legacy handlers kept for rollback). The other 40 run in the check engine below.
 
 ```
   ┌─────────────────────────────────────────────────────────┐
@@ -113,7 +121,7 @@ The framework ships with **45 pre-built check types** (not-null, uniqueness, ran
 
 ## Check engine (V1.10)
 
-40 of the 45 checks no longer have a procedure each. They run in **`SP_DQ_CHECK_ENGINE`** (`procedures/R__sp_dq_check_engine.sql`).
+41 of the 46 checks no longer have a procedure each. They run in **`SP_DQ_CHECK_ENGINE`** (`procedures/R__sp_dq_check_engine.sql`).
 Five keep their own handler: the two uniqueness checks (`NEW_VS_ALL` scope), `unexpected_rows`, the source-file count and
 the other-table count (an SCD reconciliation, not a plain count).
 
@@ -124,16 +132,17 @@ the other-table count (an SCD reconciliation, not a plain count).
 | Aggregate + follow-up | most common value in set, distinct values in / contain / equal set | one small grouped query per rule |
 | Two-pass | z-score | mean / stddev from the scan, then one extra scan shared by all z-score rules |
 | Schema | column exists, column count between / equal, columns match set / ordered list | none: uses the zero-row `DESCRIBE` |
+| Referential integrity | value exists in parent table | one `LEFT JOIN` count per rule against the parent (a subquery is not allowed inside the shared `COUNT_IF` scan); orphan rows are captured like row checks |
 
 - **One call, one scan:** the main procedure sends all of a dataset's engine rules in one call per scope (full / incremental window). Groups above 50 rules are split.
 - **Same results:** each builder in `BUILDERS` reproduces the old handler's condition, metric and pass/fail rule (verified side by side on inline data). Results, failed keys (`DQ_FAILED_ROW_KEYS`), failed rows (`<DATASET>_DQ_FAILURE`, created once per call) and `mostly` / `ERROR_FLAG` / `failed_row_count` behave as before. Aggregate and schema checks capture no rows, as before.
 - **Fewer writes:** the audit steps for every rule in the call are written with one insert.
 - **Isolation:** a rule with bad arguments or a condition that does not compile is marked ERROR on its own; the others still run.
 - **Text columns in numeric checks** are parsed with `TRY_TO_DOUBLE` (the old handlers called the undefined `KANJI_TO_NUMERIC`, or `TRY_CAST(<number>)`, which Snowflake rejects).
-- **Adding a check:** write a builder (row: a failure condition; aggregate: metric expressions plus an `evaluate`; schema: an `evaluate` on the column list), add it to `BUILDERS` and map the expectation to `SP_DQ_CHECK_ENGINE` in `V1.1.0__seed_metadata.sql`.
+- **Adding a check:** write a builder (row: a failure condition; aggregate: metric expressions plus an `evaluate`; schema: an `evaluate` on the column list; ref: a failure condition plus the parent query), add it to `BUILDERS` and map the expectation to `SP_DQ_CHECK_ENGINE` in `V1.1.0__seed_metadata.sql`.
 - **Rollback:** the old handler procedures are still deployed. Point a mapping row back to its old `SP_NAME` (`HANDLER_VERSION` `v1.0`).
 
-## Available Check Types (45 handlers)
+## Available Check Types (46)
 
 | Category | Checks |
 |----------|--------|
@@ -148,7 +157,26 @@ the other-table count (an SCD reconciliation, not a plain count).
 | **Length** | value_length_between, value_length_equal |
 | **Distribution** | distinct_values_in_set, distinct_values_equal_set, distinct_values_to_contain_set, most_common_value_in_set, unique_value_count_between |
 | **Reconciliation** | scd_recon (SCD1/SCD2 source-target reconciliation) |
+| **Integrity** | exist_in_parent_table (referential integrity: every non-null value must exist in a key column of a parent table, see below) |
 | **Custom** | unexpected_rows (arbitrary SQL WHERE clause). Failing rows are not copied: the result stores the query that returns them (`RESULTS:failed_rows_sql`, shown on Results › Failures Only) |
+
+### Referential integrity (`expect_column_values_to_exist_in_parent_table`)
+
+Dimension **INTEGRITY**. A row fails when its value is not NULL and does not appear in the parent table's key column (an orphan).
+
+| Argument | Required | Meaning |
+|---|---|---|
+| `column` | yes | Foreign-key column of the dataset |
+| `parent_table` | yes | `TABLE`, `SCHEMA.TABLE` or `DB.SCHEMA.TABLE`; missing parts default to the dataset's database and schema. Unquoted names are upper-cased like Snowflake does; use `"Mixed"` for case-sensitive names |
+| `parent_field` | yes | Key column of the parent table |
+| `parent_filter` | no | SQL condition on parent rows, e.g. `IS_CURRENT = TRUE` for an SCD2 parent (trusted SQL, like `unexpected_rows`) |
+| `mostly`, `failed_row_count` | no | As for other row checks |
+
+- NULL values are counted as `MISSING_COUNT`, not failures; the percent is of non-null values. Use `expect_column_values_to_not_be_null` to fail on NULLs.
+- Single-column keys only. Duplicate parent keys are fine.
+- Incremental runs check new child rows (row-level default scope) against the whole parent.
+- The parent arguments avoid "column" / "key" in their names on purpose: schema-drift tracking treats such arguments as columns of the dataset.
+- The role running the checks needs SELECT on the parent table (in the Native App, the consumer grants it to the app). The AI recommender does not propose this check.
 
 ---
 
@@ -161,23 +189,35 @@ DQM/
 ├── ddl_dml/
 │   ├── V1.0.0__create_framework_tables.sql   # All table + sequence DDL (IF NOT EXISTS)
 │   ├── V1.1.0__seed_metadata.sql             # Reference data (DELETE + INSERT)
-│   └── V1.2.0 … V1.7.0__*.sql                # Retention, clustering, schedules, profiler, cost, library
+│   └── V1.2.0 … V1.9.1__*.sql                # Retention, clustering, schedules, profiler, cost,
+│                                              # library, incremental, schema drift (+ alerting)
 ├── procedures/
-│   ├── R__execute_dq_rules_master.sql         # Dataset orchestrator (Python SP, joblib)
+│   ├── R__execute_dq_rules_master.sql         # Dataset orchestrator (Python SP, async queries)
 │   ├── R__execute_dq_rules_project.sql        # Project orchestrator (batch all datasets)
+│   ├── R__sp_dq_check_engine.sql              # Check engine: 41 checks, one scan per dataset
+│   ├── R__sp_schema_drift.sql                 # Drift check, accept baseline, alerts, daily scan
+│   ├── R__sp_capture_failed_rows.sql          # Schema-safe failure-table writes
+│   ├── R__sp_data_profiler.sql                # Column profiler
+│   ├── R__sp_recommend_dq_rules.sql           # AI rule recommender (AI_COMPLETE)
+│   ├── R__sp_rule_library.sql                 # Rule templates / rule sets / reuse
 │   └── Handlers/
-│       ├── R__sp_not_null_check.sql           # One SQL SP per check type
-│       └── ... (45 handlers total)
+│       ├── R__sp_uniqueness_check.sql         # Standalone handlers (5 active)
+│       └── ... (legacy handlers, kept for rollback)
 ├── app/
 │   ├── streamlit_app.py                       # Admin UI (multipage)
 │   ├── snowflake.yml                          # Workspace / container-runtime config
 │   ├── pyproject.toml                         # Python dependencies
 │   └── .streamlit/config.toml                 # Theme config
+├── dq_native_app/                             # Native App package (built from the repo by build.py)
+├── dashboard/dq-cost.dash                     # Snowsight cost dashboard
+├── demo/                                      # 00–10 demo and end-to-end test scripts
+├── sample_data/test_data.csv                  # Sample data for demo/07–09
 ├── utility/
 │   ├── deploy.py                              # Automated deployer (workspace + CLI)
 │   └── gen_seed.py                            # Generates seed SQL from live tables
 ├── CI.sql                                     # Optional account setup (budgets, tags, cost views)
 ├── early_access_rollout.sql                   # Grant file: consumer roles + app access
+├── CHANGELOG.md                               # Per-account deploy and change history
 └── README.md                                  # This file
 ```
 
@@ -232,7 +272,7 @@ python utility/deploy.py --phase all
 python utility/deploy.py --phase infra        # role, warehouse, compute pool, DB, ownership   (ACCOUNTADMIN)
 python utility/deploy.py --phase tables       # ddl_dml/V*.sql except seed                     (DWHBI_DEVELOPER)
 python utility/deploy.py --phase seed         # ddl_dml/V*seed*.sql                            (DWHBI_DEVELOPER)
-python utility/deploy.py --phase procedures   # orchestrators + 45 handlers (non-destructive)  (DWHBI_DEVELOPER)
+python utility/deploy.py --phase procedures   # orchestrators, engine, handlers (non-destructive)  (DWHBI_DEVELOPER)
 python utility/deploy.py --phase streamlit    # upload app/ + CREATE OR REPLACE STREAMLIT      (DWHBI_DEVELOPER)
 python utility/deploy.py --phase grants       # early_access_rollout.sql                       (ACCOUNTADMIN)
 ```
@@ -445,6 +485,33 @@ Then enter the integration and recipients on **Schedules → Schema drift alerts
 
 ---
 
+## Native App
+
+`dq_native_app/` packages the framework as a Snowflake Native App (`DQ_NATIVE_APP_PKG`). It is generated from
+`ddl_dml/`, `procedures/` and `app/` by `python dq_native_app/build.py` — never edit its generated folders by
+hand. Inside the app, procedures run as owner, the retention and drift-scan tasks are not packaged, and
+cost views need `SNOWFLAKE.USAGE_VIEWER`. See `dq_native_app/README.md` for build, test and release steps.
+
+---
+
+## Demo & tests
+
+| Script | Covers |
+|---|---|
+| `demo/00`–`03` | Reset, demo data, framework config, run and results |
+| `demo/04a`, `04b` | Failure scenarios (extra rows, attribute mismatch) |
+| `demo/05` | Parity client template |
+| `demo/06` | AI recommendations |
+| `demo/07` | Sample data + rule library setup (datasets 8011 / 8012) |
+| `demo/08` | Incremental checks end to end |
+| `demo/09` | Schema drift end to end |
+| `demo/10` | Referential integrity end to end (orphans, NULL keys, parent filter, `mostly`, broken rule) |
+
+> Authoring rule: procedure bodies are single-quoted strings — never use an apostrophe inside them,
+> even in comments (write `do not`, or double it as `''`).
+
+---
+
 ## Streamlit Admin UI
 
 Deployed as `DQ_FRAMEWORK.APP.DQAPP_EA` on the container runtime (`DQM_COMPUTE_POOL_XS`,
@@ -471,22 +538,26 @@ link opens to a permission error.
 | **Projects** | CRUD with dialog-based creation, search, pagination |
 | **Datasets** | Register TABLE or QUERY type datasets, pick PKs from column list |
 | **Rules** | Select dataset → pick expectation by dimension → dynamic argument form → create with severity |
-| **Jobs** | Project-level (batch) and Dataset-level execution with pre-flight checks, scope selection (all/selected/retry-failed) |
-| **Rule Results** | Pass/fail metrics, dimension and severity breakdowns, rule-level detail |
+| **Jobs** | Project-level (batch) and Dataset-level execution with pre-flight checks (incl. schema drift), scope selection (all/selected/retry-failed), run mode (AUTO/FULL/INCREMENTAL) |
+| **Rules / Recommend** | Configure rules; profile a dataset and review AI-recommended rules |
+| **Library / Reuse** | Save rule sets as templates and apply them to other datasets with column mapping |
+| **Rule Results** | Pass/fail metrics, dimension and severity breakdowns, rule-level detail, failing-row query for `unexpected_rows` |
 | **Reconciliation** | SCD2 cross-layer validation display |
+| **Schedules** | Snowflake Task schedules and schema-drift email alerts |
 
 ---
 
 ## Key Design Decisions
 
 - **Metadata-driven** — All rules are config rows, not code
-- **Parallel execution** — Rules run concurrently via `joblib` (configurable parallelism)
+- **Parallel execution** — Handler calls run as batched Snowflake async queries; engine checks share one scan per dataset
 - **Two-level orchestration** — Dataset-level (`EXECUTE_DQ_RULES_MASTER`) and project-level (`EXECUTE_DQ_RULES_PROJECT`) with batch correlation
 - **Separation of concerns** — Metadata in `METADATA` schema, failures in `DQ_ERRORS` schema
-- **Incremental support** — Rules can filter by date columns for incremental loads
+- **Incremental support** — Watermark-based windows with per-rule scope (see *Incremental checks*)
+- **Schema-drift aware** — Drift is checked before every run; failure tables are written by column name
 - **ERROR_FLAG toggle** — Per-rule control to skip failed-record and key capture
 - **Full audit trail** — Every step of every rule logged with timestamps and errors
-- **Extensible** — Add a new check type by inserting one row in `DQ_EXPECTATION_MASTER` + one handler SP + one row in `DQ_EXPECTATION_HANDLER_MAPPING`
+- **Extensible** — Add a new check type with a builder in `SP_DQ_CHECK_ENGINE` (or a standalone handler SP), plus rows in `DQ_EXPECTATION_MASTER` and `DQ_EXPECTATION_HANDLER_MAPPING`
 - **Schemachange-compatible** — DDL uses `V` prefix (versioned), procedures use `R__` prefix (repeatable)
 - **Dual-mode deployer** — `deploy.py` works both in Snowflake Workspace (OAuth token) and locally (env vars / named connections)
 - **Single owner role** — `DWHBI_DEVELOPER` owns the database, warehouse, compute pool and app; `infra/V0.0.0__platform_setup.sql` creates them idempotently

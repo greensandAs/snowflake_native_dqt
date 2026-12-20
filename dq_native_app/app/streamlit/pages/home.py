@@ -147,7 +147,8 @@ def page():
             dim_pal = {"COMPLETENESS": "#3FB950", "UNIQUENESS": "#58A6FF", "VALIDITY": "#FFA657",
                        "CONSISTENCY": "#BC8CFF", "ACCURACY": "#FF7B72", "TIMELINESS": "#79C0FF",
                        "SCHEMA": "#D29922", "RECONCILIATION": "#F15A22", "VOLUME": "#39D353",
-                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72"}
+                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72",
+                       "INTEGRITY": "#DB61A2"}
             st.altair_chart(chart_donut(dim_df, "DIMENSION", "CNT", dim_pal, height=240),
                             use_container_width=True)
         else:

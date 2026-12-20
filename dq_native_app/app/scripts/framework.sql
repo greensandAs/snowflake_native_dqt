@@ -263,7 +263,7 @@ DELETE FROM METADATA.DQ_JOB_EXEC_CONFIG;
 INSERT INTO METADATA.DQ_JOB_EXEC_CONFIG (DQ_DB_NAME, DQ_SCHEMA_NAME, SAMPLE_ROWS_CNT, SUCCESS_CODE, FAILED_CODE, EXECUTION_ERROR, CREATED_AT, UPDATED_AT) VALUES
     ('DQ_FRAMEWORK', 'METADATA', 'ALL', '200', '300', '400', '2026-06-15 04:17:18.703000', '2026-06-15 04:46:43.105000');
 
--- DQ_EXPECTATION_MASTER (27 rows)
+-- DQ_EXPECTATION_MASTER (28 rows)
 DELETE FROM METADATA.DQ_EXPECTATION_MASTER;
 
 INSERT INTO METADATA.DQ_EXPECTATION_MASTER (EXPECTATION_ID, VALIDATION_NAME, DESCRIPTION, DIMENSION, IS_ACTIVE, CHECK_TYPE, SUB_DIMENSION, INSTRUCTION_TEXT, DQ_ENGINE, EXPECTED_DATATYPE, CHECK_LEVEL) VALUES
@@ -293,9 +293,10 @@ INSERT INTO METADATA.DQ_EXPECTATION_MASTER (EXPECTATION_ID, VALIDATION_NAME, DES
     (24, 'expect_column_values_to_be_unique', 'Expect each column value to be unique', 'UNIQUENESS', 'Y', 'UNIQUENESS_CHECK', 'Uniqueness Check', 'Please provide column name and optionally a value for "mostly" (float between 0 and 1) to specify the fraction of values expected to be unique.', 'SQL', 'ALL', 'ROW'),
     (25, 'unexpected_rows_expectation', 'Expectation will fail validation if the query returns one or more rows. The WHERE clause defines the fail criteria', 'SQL', 'Y', 'CUSTOM_RULE', 'Business Rule', 'Provide the full SQL query to identify failing rows.', 'SQL', NULL, 'ROW'),
     (26, 'expect_table_row_count_to_equal_source_file', 'Expect the CORE table row count to equal the source-file record count recorded in the audit-control table', 'VOLUME', 'Y', 'SOURCE_FILE_COUNT_MATCH', 'Source File Count Match', 'Optionally provide audit_control_table, sync_level, and target_table in KWARGS. Defaults to PRISM_META_PROD.META.AUDIT_CONTROL / SOURCE_TO_CORE.', 'SQL', NULL, 'TABLE'),
-    (27, 'expect_column_values_to_be_in_given_format', 'Expect non-blank column values to be dates or timestamps in the given format', 'VALIDITY', 'Y', 'DATE_FORMAT_CHECK', 'Format Check', 'Provide the column and a Snowflake date/time format, e.g. YYYY-MM-DD or DD/MM/YYYY HH24:MI:SS. Blank values are not checked.', 'SQL', 'ALL', 'ROW');
+    (27, 'expect_column_values_to_be_in_given_format', 'Expect non-blank column values to be dates or timestamps in the given format', 'VALIDITY', 'Y', 'DATE_FORMAT_CHECK', 'Format Check', 'Provide the column and a Snowflake date/time format, e.g. YYYY-MM-DD or DD/MM/YYYY HH24:MI:SS. Blank values are not checked.', 'SQL', 'ALL', 'ROW'),
+    (28, 'expect_column_values_to_exist_in_parent_table', 'Expect every non-null column value to exist in a key column of a parent table (referential integrity)', 'INTEGRITY', 'Y', 'REFERENTIAL_INTEGRITY_CHECK', 'Referential Integrity', 'Provide the foreign-key column, the parent table and its key column. Optionally a parent_filter (e.g. IS_CURRENT = TRUE). NULL values are counted as missing, not as failures. Example: customer_id, SALES_DB.CORE.CUSTOMER, customer_id', 'SQL', 'ALL', 'ROW');
 
--- DQ_EXPECTATION_HANDLER_MAPPING (45 rows). V1.10: 40 checks (HANDLER_VERSION v2.0) run in SP_DQ_CHECK_ENGINE;
+-- DQ_EXPECTATION_HANDLER_MAPPING (46 rows). V1.10: 41 checks (HANDLER_VERSION v2.0) run in SP_DQ_CHECK_ENGINE;
 -- rollback = set SP_NAME back to the per-check procedure (still deployed) and HANDLER_VERSION to v1.0
 DELETE FROM METADATA.DQ_EXPECTATION_HANDLER_MAPPING;
 
@@ -344,9 +345,10 @@ INSERT INTO METADATA.DQ_EXPECTATION_HANDLER_MAPPING (CHECK_TYPE, EXPECTATION_TYP
     ('VALUE_IN_SET_CHECK', 'expect_column_values_to_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
     ('VALUE_LENGTH_EQUAL_CHECK', 'expect_column_value_lengths_to_equal', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
     ('VALUE_LENGTH_RANGE_CHECK', 'expect_column_value_lengths_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('VALUE_NOT_IN_CHECK', 'expect_column_values_to_not_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000');
+    ('VALUE_NOT_IN_CHECK', 'expect_column_values_to_not_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('REFERENTIAL_INTEGRITY_CHECK', 'expect_column_values_to_exist_in_parent_table', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-12-20 00:00:00.000000', '2026-12-20 00:00:00.000000');
 
--- DQ_EXPECTATION_ARGUMENTS (100 rows)
+-- DQ_EXPECTATION_ARGUMENTS (106 rows)
 DELETE FROM METADATA.DQ_EXPECTATION_ARGUMENTS;
 
 INSERT INTO METADATA.DQ_EXPECTATION_ARGUMENTS (EXPECTATION_ARG_ID, EXPECTATION_ID, EXPECTATION_NAME, ARGUMENT_NAME, ARGUMENT_TYPE, ARGUMENT_DESC, IS_MANDATORY, DEFAULT_VALUE, HELP_TEXT) VALUES
@@ -453,7 +455,13 @@ INSERT INTO METADATA.DQ_EXPECTATION_ARGUMENTS (EXPECTATION_ARG_ID, EXPECTATION_I
     (223, 27, 'expect_column_values_to_be_in_given_format', 'column', 'str', 'The column name', TRUE, NULL, 'order_date'),
     (224, 27, 'expect_column_values_to_be_in_given_format', 'format', 'str', 'Snowflake date/time format the values must parse with (TRY_TO_TIMESTAMP)', TRUE, NULL, 'YYYY-MM-DD'),
     (225, 27, 'expect_column_values_to_be_in_given_format', 'mostly', 'number or None', 'Successful if at least `mostly` fraction of values match the Expectation. Default 1.', FALSE, NULL, '1.0'),
-    (226, 27, 'expect_column_values_to_be_in_given_format', 'failed_row_count', 'int or None', 'Maximum failed rows to store. Default all.', FALSE, NULL, '100');
+    (226, 27, 'expect_column_values_to_be_in_given_format', 'failed_row_count', 'int or None', 'Maximum failed rows to store. Default all.', FALSE, NULL, '100'),
+    (227, 28, 'expect_column_values_to_exist_in_parent_table', 'column', 'str', 'Foreign-key column in this dataset', TRUE, NULL, 'customer_id'),
+    (228, 28, 'expect_column_values_to_exist_in_parent_table', 'parent_table', 'str', 'Parent table: TABLE, SCHEMA.TABLE or DB.SCHEMA.TABLE (missing parts default to the dataset database and schema)', TRUE, NULL, 'SALES_DB.CORE.CUSTOMER'),
+    (229, 28, 'expect_column_values_to_exist_in_parent_table', 'parent_field', 'str', 'Key column in the parent table that the values must exist in', TRUE, NULL, 'customer_id'),
+    (230, 28, 'expect_column_values_to_exist_in_parent_table', 'parent_filter', 'str', 'Optional SQL condition on the parent rows, e.g. IS_CURRENT = TRUE for an SCD2 parent', FALSE, NULL, 'IS_CURRENT = TRUE'),
+    (231, 28, 'expect_column_values_to_exist_in_parent_table', 'mostly', 'number or None', 'Successful if at least `mostly` fraction of non-null values have a parent. Default 1.', FALSE, NULL, '1.0'),
+    (232, 28, 'expect_column_values_to_exist_in_parent_table', 'failed_row_count', 'int or None', 'Maximum orphan rows to store. Default all.', FALSE, NULL, '100');
 
 -- ===== ddl_dml/V1.2.0__data_retention_policies.sql
 
@@ -3070,6 +3078,47 @@ def b_in_given_format(rule, kw, types):
 
 
 # ----------------------------------------------------------------------------------------------------------------
+# Referential integrity (family E, kind "ref"). A subquery is not allowed inside COUNT_IF in the shared scan, so the
+# counts come from one LEFT JOIN per rule; the row condition (NOT IN subquery) is only used in WHERE clauses for
+# failed keys, failed rows and value counts, so capture works as for any row rule. NULL child values are missing,
+# not failures. Parent argument names avoid "column" / "key": the drift check treats those as child columns.
+# ----------------------------------------------------------------------------------------------------------------
+def ident(name):
+    """Typed-in identifier: double-quoted keeps its case, otherwise upper case (Snowflake resolution)."""
+    n = str(name).strip()
+    return n[1:-1] if len(n) > 1 and n.startswith('"') and n.endswith('"') else n.upper()
+
+
+def parent_table(rule, kw):
+    name = kw.get("parent_table")
+    if not name or not str(name).strip():
+        raise ValueError("parent_table is required")
+    parts = [ident(p) for p in str(name).split(".")]
+    if len(parts) > 3 or any(not p for p in parts):
+        raise ValueError(f"parent_table must be TABLE, SCHEMA.TABLE or DB.SCHEMA.TABLE, got {name!r}")
+    if len(parts) < 3:
+        defaults = [rule.get("DATABASE_NAME"), rule.get("SCHEMA_NAME")]
+        if any(not d for d in defaults[:3 - len(parts)]):
+            raise ValueError("parent_table must be fully qualified for QUERY datasets")
+        parts = defaults[:3 - len(parts)] + parts
+    return ".".join(q(p) for p in parts)
+
+
+def b_ref_integrity(rule, kw, types):
+    c = q(column_of(rule, kw))
+    field = kw.get("parent_field")
+    if not field:
+        raise ValueError("parent_field is required")
+    pf = q(ident(field))
+    where = f"{pf} IS NOT NULL"
+    if kw.get("parent_filter") and str(kw["parent_filter"]).strip():
+        where += f" AND ({kw['parent_filter']})"
+    parent = f"SELECT {pf} FROM {parent_table(rule, kw)} WHERE {where}"
+    return {"kind": "ref", "fail": f"({c} IS NOT NULL AND {c} NOT IN ({parent}))", "missing": f"({c} IS NULL)", "base": "nonmissing",
+            "value": c, "col": c, "parent_sql": parent, "parent_name": str(kw.get("parent_table"))}
+
+
+# ----------------------------------------------------------------------------------------------------------------
 # Aggregate, two-pass and schema builders (families B, C, D)
 #   aggregate: {"kind": "agg", "metrics": {key: sql}, "evaluate": fn(values) -> outcome}
 #   followup:  optional fn(session, src) -> extra values (grouped queries: mode, distinct sets)
@@ -3425,6 +3474,8 @@ BUILDERS = {
     "expect_table_column_count_to_equal": _schema(s_column_count_equal),
     "expect_table_columns_to_match_set": _schema(s_columns_match_set),
     "expect_table_columns_to_match_ordered_list": _schema(s_columns_match_list),
+    # referential integrity (family E)
+    "expect_column_values_to_exist_in_parent_table": b_ref_integrity,
 }
 
 
@@ -3544,7 +3595,7 @@ def _run(ctx, rules):
 
     # One scan for every row and aggregate rule (chunks of MAX_RULES_PER_SCAN); a broken rule is isolated
     scanned = []
-    data_specs = [s for s in specs if s["kind"] != "schema"]
+    data_specs = [s for s in specs if s["kind"] not in ("schema", "ref")]
     for i in range(0, len(data_specs), MAX_RULES_PER_SCAN):
         scanned += _scan(ctx, data_specs[i:i + MAX_RULES_PER_SCAN])
 
@@ -3568,13 +3619,17 @@ def _run(ctx, rules):
     for i in range(0, len(second), MAX_RULES_PER_SCAN):
         scanned += _scan(ctx, second[i:i + MAX_RULES_PER_SCAN])
 
+    # Referential integrity: one LEFT JOIN count per rule, then finished like a row rule
+    for s in [s for s in specs if s["kind"] == "ref"]:
+        scanned += _scan_ref(ctx, s)
+
     pk_cols = _primary_key(session, fw, first)
     done = set()
     for s in scanned:
         if id(s) in done:      # z-score specs appear in both scans; finish them once
             continue
         done.add(id(s))
-        if s["kind"] == "row" and "n_total" in s:
+        if s["kind"] in ("row", "ref") and "n_total" in s:
             _finish_row(ctx, s, pk_cols)
         elif s["kind"] == "agg":
             def outcome(s=s):
@@ -3624,6 +3679,26 @@ def _scan(ctx, specs):
         for s in specs:
             out += _scan(ctx, [s])
         return out
+
+
+def _scan_ref(ctx, s):
+    session, src, audit, run_id = ctx["session"], ctx["src"], ctx["audit"], ctx["run_id"]
+    t0 = datetime.datetime.now()
+    c = s["col"]
+    try:
+        row = session.sql(
+            f"SELECT COUNT(*) AS T, COUNT_IF(s.{c} IS NULL) AS M, COUNT_IF(s.{c} IS NOT NULL AND r.K IS NULL) AS U "
+            f"FROM (SELECT * FROM {src}) s LEFT JOIN (SELECT DISTINCT p.* FROM ({s['parent_sql']}) p) r (K) "
+            f"ON s.{c} = r.K").collect()[0]
+        s["n_total"], s["missing_count"], s["unexpected"] = int(row["T"] or 0), int(row["M"] or 0), int(row["U"] or 0)
+        audit.add(run_id, s["rid"], "MAIN_QUERY", "COMPLETED",
+                  f"{s['unexpected']} of {s['n_total']} rows have no match in {s['parent_name']} "
+                  f"({s['missing_count']} NULL)", start=t0)
+        return [s]
+    except Exception as e:
+        ctx["codes"][str(s["rid"])] = ctx["err"]
+        audit.add(run_id, s["rid"], "MAIN_QUERY", "FAILED", error=f"Referential integrity query failed: {e}", start=t0)
+        return []
 
 
 def _primary_key(session, fw, rule):
@@ -3775,7 +3850,8 @@ import re
 import uuid
 
 # Expectations the recommender may propose (recon/source-file/custom SQL are configured explicitly)
-AI_EXCLUDED = {"expect_table_row_count_to_equal_source_file", "unexpected_rows_expectation"}
+AI_EXCLUDED = {"expect_table_row_count_to_equal_source_file", "unexpected_rows_expectation",
+               "expect_column_values_to_exist_in_parent_table"}  # parent table is not in the profile
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 PASS_RATE_WARN = 90.0
 DRY_RUN_SAMPLE = 100000

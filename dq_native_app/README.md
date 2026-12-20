@@ -78,4 +78,5 @@ Snowflake security scan, which must pass before you can create a listing.
 - The app has no USD/INR cost (no `ORGANIZATION_USAGE` access); cost views report credits.
 - Seed tables (`DQ_EXPECTATION_*`) are reloaded on every upgrade, like the repo's V1.1 script.
 - Procedures live in the non-versioned `METADATA` schema (same as the repo) and are replaced on upgrade.
+- Referential integrity rules read a second (parent) table: the consumer must grant the app SELECT on it, the same way as on the dataset itself (database role granted to the application).
 - The Streamlit UI hasn't been tested inside the app yet; open `DQ_NATIVE_APP` in Snowsight to check it.

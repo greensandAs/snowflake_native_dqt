@@ -10,7 +10,7 @@ DELETE FROM DQ_FRAMEWORK.METADATA.DQ_JOB_EXEC_CONFIG;
 INSERT INTO DQ_FRAMEWORK.METADATA.DQ_JOB_EXEC_CONFIG (DQ_DB_NAME, DQ_SCHEMA_NAME, SAMPLE_ROWS_CNT, SUCCESS_CODE, FAILED_CODE, EXECUTION_ERROR, CREATED_AT, UPDATED_AT) VALUES
     ('DQ_FRAMEWORK', 'METADATA', 'ALL', '200', '300', '400', '2026-06-15 04:17:18.703000', '2026-06-15 04:46:43.105000');
 
--- DQ_EXPECTATION_MASTER (27 rows)
+-- DQ_EXPECTATION_MASTER (28 rows)
 DELETE FROM DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_MASTER;
 INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_MASTER (EXPECTATION_ID, VALIDATION_NAME, DESCRIPTION, DIMENSION, IS_ACTIVE, CHECK_TYPE, SUB_DIMENSION, INSTRUCTION_TEXT, DQ_ENGINE, EXPECTED_DATATYPE, CHECK_LEVEL) VALUES
     (1, 'expect_column_values_to_be_null', 'Expect the column values to be null.', 'COMPLETENESS', 'Y', 'NULL_CHECK', 'Completeness', 'Please provide the column name and      optionally a value for "mostly" (a float between 0 and 1) to specify the fraction of values expected to be null.', 'SQL', 'ALL', 'ROW'),
@@ -39,9 +39,10 @@ INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_MASTER (EXPECTATION_ID, VALIDAT
     (24, 'expect_column_values_to_be_unique', 'Expect each column value to be unique', 'UNIQUENESS', 'Y', 'UNIQUENESS_CHECK', 'Uniqueness Check', 'Please provide column name and optionally a value for "mostly" (float between 0 and 1) to specify the fraction of values expected to be unique.', 'SQL', 'ALL', 'ROW'),
     (25, 'unexpected_rows_expectation', 'Expectation will fail validation if the query returns one or more rows. The WHERE clause defines the fail criteria', 'SQL', 'Y', 'CUSTOM_RULE', 'Business Rule', 'Provide the full SQL query to identify failing rows.', 'SQL', NULL, 'ROW'),
     (26, 'expect_table_row_count_to_equal_source_file', 'Expect the CORE table row count to equal the source-file record count recorded in the audit-control table', 'VOLUME', 'Y', 'SOURCE_FILE_COUNT_MATCH', 'Source File Count Match', 'Optionally provide audit_control_table, sync_level, and target_table in KWARGS. Defaults to PRISM_META_PROD.META.AUDIT_CONTROL / SOURCE_TO_CORE.', 'SQL', NULL, 'TABLE'),
-    (27, 'expect_column_values_to_be_in_given_format', 'Expect non-blank column values to be dates or timestamps in the given format', 'VALIDITY', 'Y', 'DATE_FORMAT_CHECK', 'Format Check', 'Provide the column and a Snowflake date/time format, e.g. YYYY-MM-DD or DD/MM/YYYY HH24:MI:SS. Blank values are not checked.', 'SQL', 'ALL', 'ROW');
+    (27, 'expect_column_values_to_be_in_given_format', 'Expect non-blank column values to be dates or timestamps in the given format', 'VALIDITY', 'Y', 'DATE_FORMAT_CHECK', 'Format Check', 'Provide the column and a Snowflake date/time format, e.g. YYYY-MM-DD or DD/MM/YYYY HH24:MI:SS. Blank values are not checked.', 'SQL', 'ALL', 'ROW'),
+    (28, 'expect_column_values_to_exist_in_parent_table', 'Expect every non-null column value to exist in a key column of a parent table (referential integrity)', 'INTEGRITY', 'Y', 'REFERENTIAL_INTEGRITY_CHECK', 'Referential Integrity', 'Provide the foreign-key column, the parent table and its key column. Optionally a parent_filter (e.g. IS_CURRENT = TRUE). NULL values are counted as missing, not as failures. Example: customer_id, SALES_DB.CORE.CUSTOMER, customer_id', 'SQL', 'ALL', 'ROW');
 
--- DQ_EXPECTATION_HANDLER_MAPPING (45 rows). V1.10: 40 checks (HANDLER_VERSION v2.0) run in SP_DQ_CHECK_ENGINE;
+-- DQ_EXPECTATION_HANDLER_MAPPING (46 rows). V1.10: 41 checks (HANDLER_VERSION v2.0) run in SP_DQ_CHECK_ENGINE;
 -- rollback = set SP_NAME back to the per-check procedure (still deployed) and HANDLER_VERSION to v1.0
 DELETE FROM DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_HANDLER_MAPPING;
 INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_HANDLER_MAPPING (CHECK_TYPE, EXPECTATION_TYPE, SP_NAME, HANDLER_VERSION, IS_ACTIVE, CREATED_AT, UPDATED_AT) VALUES
@@ -89,9 +90,10 @@ INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_HANDLER_MAPPING (CHECK_TYPE, EX
     ('VALUE_IN_SET_CHECK', 'expect_column_values_to_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
     ('VALUE_LENGTH_EQUAL_CHECK', 'expect_column_value_lengths_to_equal', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
     ('VALUE_LENGTH_RANGE_CHECK', 'expect_column_value_lengths_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('VALUE_NOT_IN_CHECK', 'expect_column_values_to_not_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000');
+    ('VALUE_NOT_IN_CHECK', 'expect_column_values_to_not_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('REFERENTIAL_INTEGRITY_CHECK', 'expect_column_values_to_exist_in_parent_table', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-12-20 00:00:00.000000', '2026-12-20 00:00:00.000000');
 
--- DQ_EXPECTATION_ARGUMENTS (100 rows)
+-- DQ_EXPECTATION_ARGUMENTS (106 rows)
 DELETE FROM DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_ARGUMENTS;
 INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_ARGUMENTS (EXPECTATION_ARG_ID, EXPECTATION_ID, EXPECTATION_NAME, ARGUMENT_NAME, ARGUMENT_TYPE, ARGUMENT_DESC, IS_MANDATORY, DEFAULT_VALUE, HELP_TEXT) VALUES
     (101, 1, 'expect_column_values_to_be_null', 'column', 'str', 'The column name', TRUE, NULL, 'email'),
@@ -197,4 +199,10 @@ INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_ARGUMENTS (EXPECTATION_ARG_ID, 
     (223, 27, 'expect_column_values_to_be_in_given_format', 'column', 'str', 'The column name', TRUE, NULL, 'order_date'),
     (224, 27, 'expect_column_values_to_be_in_given_format', 'format', 'str', 'Snowflake date/time format the values must parse with (TRY_TO_TIMESTAMP)', TRUE, NULL, 'YYYY-MM-DD'),
     (225, 27, 'expect_column_values_to_be_in_given_format', 'mostly', 'number or None', 'Successful if at least `mostly` fraction of values match the Expectation. Default 1.', FALSE, NULL, '1.0'),
-    (226, 27, 'expect_column_values_to_be_in_given_format', 'failed_row_count', 'int or None', 'Maximum failed rows to store. Default all.', FALSE, NULL, '100');
+    (226, 27, 'expect_column_values_to_be_in_given_format', 'failed_row_count', 'int or None', 'Maximum failed rows to store. Default all.', FALSE, NULL, '100'),
+    (227, 28, 'expect_column_values_to_exist_in_parent_table', 'column', 'str', 'Foreign-key column in this dataset', TRUE, NULL, 'customer_id'),
+    (228, 28, 'expect_column_values_to_exist_in_parent_table', 'parent_table', 'str', 'Parent table: TABLE, SCHEMA.TABLE or DB.SCHEMA.TABLE (missing parts default to the dataset database and schema)', TRUE, NULL, 'SALES_DB.CORE.CUSTOMER'),
+    (229, 28, 'expect_column_values_to_exist_in_parent_table', 'parent_field', 'str', 'Key column in the parent table that the values must exist in', TRUE, NULL, 'customer_id'),
+    (230, 28, 'expect_column_values_to_exist_in_parent_table', 'parent_filter', 'str', 'Optional SQL condition on the parent rows, e.g. IS_CURRENT = TRUE for an SCD2 parent', FALSE, NULL, 'IS_CURRENT = TRUE'),
+    (231, 28, 'expect_column_values_to_exist_in_parent_table', 'mostly', 'number or None', 'Successful if at least `mostly` fraction of non-null values have a parent. Default 1.', FALSE, NULL, '1.0'),
+    (232, 28, 'expect_column_values_to_exist_in_parent_table', 'failed_row_count', 'int or None', 'Maximum orphan rows to store. Default all.', FALSE, NULL, '100');
