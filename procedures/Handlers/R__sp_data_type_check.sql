@@ -204,9 +204,9 @@ BEGIN
 
     -- Dynamically build the FROM clause based on dataset_type
     IF (v_dataset_type = ''QUERY'') THEN
-        v_from_clause := ''('' || v_sql_query || '') AS custom_query_source'';
+        v_from_clause := FN_DQ_WINDOW_SOURCE(''('' || v_sql_query || '') AS custom_query_source'', RULE);
     ELSE
-        v_from_clause := ''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'';
+        v_from_clause := FN_DQ_WINDOW_SOURCE(''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'', RULE);
     END IF;
 
     -- Check if column type matches expected type (to avoid TRY_CAST same-type error)

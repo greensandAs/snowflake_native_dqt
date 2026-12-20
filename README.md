@@ -272,6 +272,68 @@ SELECT * FROM DQ_FRAMEWORK.METADATA.DQ_RULE_AUDIT_LOG WHERE DATASET_RUN_ID = <ru
 
 ---
 
+## Incremental checks
+
+A dataset marked incremental checks only new rows on each run instead of the whole table
+(`ddl_dml/V1.8.0__incremental_dq.sql`).
+
+**Turn it on:** go to **Datasets → Incremental**, then:
+- pick a DATE or TIMESTAMP column that increases as rows load (e.g. `UPDATED_AT`)
+- optionally set a look-back (minutes) to re-check late-arriving rows
+- optionally set a "full run every N days" cadence
+
+Equivalent SQL: `UPDATE DQ_DATASET SET IS_INCREMENTAL = TRUE, INCR_DATE_COLUMN_1 = 'UPDATED_AT', INCR_LOOKBACK_MINUTES = 120 WHERE DATASET_ID = <id>`.
+
+**How a run works:**
+1. The **window** is fixed once at the start: `(watermark − look-back, MAX(date column)]`.
+   - The upper bound is capped at the current time, so a future-dated row (e.g. a `9999-12-31` sentinel) can't become the watermark.
+   - Every rule in the run sees the same window, even while data is still loading.
+2. Each rule gets a **scope** (`DQ_RULE_CONFIG.INCR_SCOPE`, editable on the Rules page):
+
+   | Rule type | Default scope |
+   |---|---|
+   | Row-level (not null, range, regex, in-set, length, …) | New rows only |
+   | Uniqueness / compound uniqueness | Whole table (a new row can duplicate an old one) |
+   | Table-level and aggregates (row count, mean/sum/…, freshness) | Whole table |
+   | Schema checks, row-count recon, source-file count, custom SQL | Always whole table |
+
+   `INCR_SCOPE = 'INCREMENTAL'` or `'FULL'` overrides the default. The last row of the table above can't be overridden.
+3. Handlers apply the window through `FN_DQ_WINDOW_SOURCE`, which wraps their FROM clause. Failed-row capture uses the same filter, so `DQ_ERRORS` only receives rows from the window.
+4. **Watermark** (`DQ_DATASET_WATERMARK`):
+   - moves to the window end when the run finishes as SUCCESS or FAILURE; rule failures count as "checked"
+   - stays put when the run ends in ERROR
+   - is set by the first run, which is a full run because no watermark exists yet
+
+**Run modes** (`P_MODE`, the run-mode choice on the Jobs page):
+
+| Mode | Behaviour |
+|---|---|
+| `AUTO` (default) | Incremental if a watermark exists and no periodic full run is due; otherwise full |
+| `FULL` | Whole table; sets the watermark to the table maximum |
+| `INCREMENTAL` | New rows only, even if a periodic full run is due |
+
+```sql
+CALL DQ_FRAMEWORK.METADATA.EXECUTE_DQ_RULES_MASTER(<dataset_id>, 2);                -- AUTO
+CALL DQ_FRAMEWORK.METADATA.EXECUTE_DQ_RULES_MASTER(<dataset_id>, 2, NULL, 'FULL');  -- force full
+CALL DQ_FRAMEWORK.METADATA.EXECUTE_DQ_RULES_PROJECT(<project_id>, 2, 'AUTO');
+```
+
+Selective and retry runs (`P_RULE_CONFIG_IDS`) re-check the window of the last full-scope run and never move the watermark.
+
+**How results are stored:**
+- **`DQ_RULE_RESULTS`:** one row per rule per run, as before.
+  - `ELEMENT_COUNT`, `UNEXPECTED_COUNT` and `UNEXPECTED_PERCENT` cover the rule's scope: the window for incremental rules, the whole table for full ones.
+  - New columns `RUN_MODE`, `WINDOW_START` and `WINDOW_END` record that scope.
+- **No new rows:** when the window is empty, incremental rules don't call their handler. Each gets a result row with `NO_NEW_ROWS = TRUE`, `ELEMENT_COUNT = 0` and `IS_SUCCESS = TRUE`. The Home and Results pass rates leave these out.
+- **`DQ_DATASET_RUN_LOG`:** gains `RUN_MODE`, `WINDOW_START`, `WINDOW_END`, `ROWS_IN_WINDOW` and `RULES_SKIPPED`. `MAX_VALIDATED_TIMESTAMP` now holds the window end.
+- **`VW_DQ_RULE_RESULTS_CUMULATIVE`:** per rule, the totals of incremental results since that rule's last whole-table result. The look-back can count some rows twice.
+
+**Performance:** on large tables, cluster the source table on the incremental column. Snowflake then prunes micro-partitions on the window's range filter.
+
+**Test:** `demo/08_incremental_test.sql` covers new rows, no new rows, late rows, an errored run, selective, full and project runs.
+
+---
+
 ## Streamlit Admin UI
 
 Deployed as `DQ_FRAMEWORK.APP.DQAPP_EA` on the container runtime (`DQM_COMPUTE_POOL_XS`,

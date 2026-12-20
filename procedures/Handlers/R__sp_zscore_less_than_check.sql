@@ -183,9 +183,9 @@ BEGIN
 
         -- Define the source for the query (v_from_clause)
         IF (UPPER(v_dataset_type) = 'QUERY') THEN
-            v_from_clause := '(' || v_sql_query || ') AS custom_query_source';
+            v_from_clause := FN_DQ_WINDOW_SOURCE('(' || v_sql_query || ') AS custom_query_source', RULE);
         ELSE
-            v_from_clause := '"' || v_database_name || '"."' || v_schema_name || '"."' || v_table_name || '"';
+            v_from_clause := FN_DQ_WINDOW_SOURCE('"' || v_database_name || '"."' || v_schema_name || '"."' || v_table_name || '"', RULE);
         END IF;
         
         -- Define the Z-score SQL expression template (will be filled with mean/stddev later)

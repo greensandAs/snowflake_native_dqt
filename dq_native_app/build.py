@@ -96,7 +96,7 @@ def rewrite(text: str) -> str:
 # Setup scripts can't run USE, so every object a statement creates or changes gets METADATA.
 QUALIFY = re.compile(
     r"(?is)^(\s*(?:--[^\n]*\n\s*)*)"
-    r"(CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|SEQUENCE|PROCEDURE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(CREATE\s+(?:OR\s+REPLACE\s+)?(?:TABLE|SEQUENCE|PROCEDURE|FUNCTION|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?"
     r"|ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?|DROP\s+PROCEDURE\s+(?:IF\s+EXISTS\s+)?"
     r"|MERGE\s+INTO\s+|INSERT\s+INTO\s+|DELETE\s+FROM\s+)"
     r"(?!METADATA\.|DQ_ERRORS\.)(?=[A-Za-z_\"])")
@@ -134,7 +134,8 @@ def build_sql() -> tuple[list[str], list[str], list[str]]:
                 notes.append(f"{name}: dropped task (needs a consumer warehouse): {h[:90]}")
                 continue
             body = qualify(rewrite(stmt.strip().rstrip(";")), h)
-            if re.match(r"CREATE (OR REPLACE )?VIEW\b", h):
+            if re.match(r"CREATE (OR REPLACE )?VIEW\b", h) and (
+                    "ACCOUNT_USAGE" in h or re.search(r"\bV_DQ_(COST|AI)_", h)):
                 # Views over SNOWFLAKE.ACCOUNT_USAGE need USAGE_VIEWER, granted only after install
                 views.append(body)
                 continue

@@ -194,7 +194,7 @@ BEGIN
             v_log_message := ''Incremental enabled, but no INCR_DATE_COLUMN found. Executing full load for DQ.'';
         END IF;
     ELSE
-        v_log_message := ''Not an incremental run. Executing full load for DQ.'';
+        v_log_message := IFF(COALESCE(TRY_TO_BOOLEAN(RULE:INCR_ACTIVE::STRING), FALSE), ''Incremental window applied to source: '' || RULE:INCR_COL::STRING || '' > '' || COALESCE(RULE:WINDOW_START::STRING, ''-'') || '' and <= '' || RULE:WINDOW_END::STRING, ''Full scope: no incremental window for this rule.'');
     END IF;
     
     UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
@@ -207,9 +207,9 @@ BEGIN
 
     -- Dynamically build the FROM clause based on dataset_type
     IF (UPPER(v_dataset_type) = ''QUERY'') THEN
-        v_from_clause := ''('' || v_sql_query || '') AS custom_query_source'';
+        v_from_clause := FN_DQ_WINDOW_SOURCE(''('' || v_sql_query || '') AS custom_query_source'', RULE);
     ELSE
-        v_from_clause := ''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'';
+        v_from_clause := FN_DQ_WINDOW_SOURCE(''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'', RULE);
     END IF;
 
     v_where_clause_condition := ''"'' || v_column_nm || ''" IS NOT NULL AND TRIM(COALESCE("'' || v_column_nm || ''", '''''''')) != '''''''''';

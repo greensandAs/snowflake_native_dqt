@@ -3,6 +3,36 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — Incremental DQ checks (code only; not yet deployed or tested)
+
+Before this change, every run checked the whole table. The orchestrator never passed `IS_INCREMENTAL`, the date column or a watermark to the handlers, `MAX_VALIDATED_TIMESTAMP` was never written, and only 17 of the 44 handler files had a filter step. See README → *Incremental checks*.
+
+| File | Change |
+|---|---|
+| `ddl_dml/V1.8.0__incremental_dq.sql` | **New**, additive. Table `DQ_DATASET_WATERMARK`. New columns: `DQ_DATASET.INCR_LOOKBACK_MINUTES` / `FULL_RUN_EVERY_DAYS`, `DQ_RULE_CONFIG.INCR_SCOPE`, `DQ_DATASET_RUN_LOG.RUN_MODE` / `WINDOW_START` / `WINDOW_END` / `ROWS_IN_WINDOW` / `RULES_SKIPPED`, `DQ_RULE_RESULTS.RUN_MODE` / `WINDOW_START` / `WINDOW_END` / `NO_NEW_ROWS`. New function `FN_DQ_WINDOW_SOURCE(SRC, RULE)` and view `VW_DQ_RULE_RESULTS_CUMULATIVE` |
+| `procedures/R__execute_dq_rules_master.sql` | New parameter `P_MODE` (`AUTO` / `FULL` / `INCREMENTAL`, default `AUTO`); the old 3-argument overload is dropped. Fixes the window once per run (end capped at the current time) and gives each rule a scope based on `CHECK_LEVEL` and `INCR_SCOPE`. Empty windows are recorded as `NO_NEW_ROWS` instead of calling the handler. Tags results with their scope, writes run mode and window to the run log, and MERGEs the watermark unless the run ended in ERROR. Selective runs re-check the last window and don't move the watermark |
+| `procedures/R__execute_dq_rules_project.sql` | New `P_MODE`, passed to each dataset run; the old 2-argument overload is dropped |
+| `procedures/Handlers/*` (36 of 44) | Every `v_from_clause :=` goes through `FN_DQ_WINDOW_SOURCE(…, RULE)`, so the main query and failed-row capture both use the window. "Full load" log message now says whether the window was applied. Not changed: the 4 schema handlers, other-table recon, source-file count, unexpected_rows (always full), and the column-count-equal handler (its source is a schema, not a table) |
+| `app/pages/datasets.py` | New **Incremental** view: toggle, date column (DATE/TIMESTAMP only), look-back, full-run cadence, watermark display and reset with confirmation |
+| `app/pages/rules.py` | Scope selector on Add Rule and a per-rule scope editor, both shown only for incremental datasets |
+| `app/pages/jobs.py` | Run-mode choice for dataset and project runs; shows the watermark, the window checked, and mode in run history |
+| `app/pages/results.py` | Run mode and window banner, Scope column, `NO NEW ROWS` status. Pass rate and charts leave out rules with no new rows. New "Since the last full run" section from the cumulative view |
+| `app/pages/home.py` | Recent Executions labels incremental runs and hides runs where every rule had no new rows |
+| `dq_native_app/build.py` | Qualifies `CREATE FUNCTION`. Only `ACCOUNT_USAGE` cost views go into `SP_ENABLE_COST_VIEWS`; before, every view did. Rebuilt `app/scripts/framework.sql` and `app/streamlit/` |
+| `demo/08_incremental_test.sql` | **New** end-to-end test on dataset 8011. Covers: first full run, new rows, no new rows, late row within the look-back, ERROR run keeps the watermark, selective run, forced full run, project run, cumulative view |
+
+**Deploy in the target account** (as `DWHBI_DEVELOPER`):
+1. `python utility/deploy.py --phase tables`, which includes V1.8.0
+2. `--phase procedures`
+3. `--phase streamlit`, then `--phase grants`
+4. Run `demo/07_sample_library_setup.sql` if it hasn't been run yet, then `demo/08_incremental_test.sql`
+
+If you deploy with schemachange instead, V1.8.0 must run before the procedures, because the handlers call `FN_DQ_WINDOW_SOURCE`.
+
+**Not verified:** nothing has been deployed or executed. Account `cj85942` has no `DQ_FRAMEWORK`. The window expression was checked with a plain SELECT; the Python bodies compile; `build.py` passes its checks.
+
+Found while writing the test: `sample_data/test_data.csv` has a `CREATED_AT` of `9999-12-31`. Uncapped, it would have become the watermark and stopped all later incremental checks, which is why the window end is capped at the current time.
+
 ## 2026-12-15 — Native App package `dq_native_app/` (account `hpa63785`)
 
 **New** `dq_native_app/`: packages the framework as a Snowflake Native App. The repo stays the

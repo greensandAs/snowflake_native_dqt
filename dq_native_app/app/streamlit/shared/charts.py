@@ -1,18 +1,19 @@
-# Altair chart helpers for DQ Framework dashboard (dark theme)
+# Altair chart helpers for DQ Framework dashboard (colours follow the active light/dark theme)
 # Co-authored with CoCo
 
 import altair as alt
 import pandas as pd
 
-_AXIS = dict(labelColor="#8B949E", titleColor="#8B949E",
-             gridColor="#21262D", domainColor="#30363D")
+from shared.style import palette
 
 
 def _alt_base(chart):
+    p = palette()
     return (chart.properties(background="transparent")
                  .configure_view(strokeWidth=0)
-                 .configure_axis(**_AXIS)
-                 .configure_legend(labelColor="#8B949E", titleColor="#8B949E"))
+                 .configure_axis(labelColor=p["c-text-sub"], titleColor=p["c-text-sub"],
+                                 gridColor=p["c-border-sub"], domainColor=p["c-border"])
+                 .configure_legend(labelColor=p["c-text-sub"], titleColor=p["c-text-sub"]))
 
 
 def chart_passfail(df: pd.DataFrame, cat_col: str, height: int = 260):
@@ -24,11 +25,11 @@ def chart_passfail(df: pd.DataFrame, cat_col: str, height: int = 260):
         .encode(
             x=alt.X("Count:Q", title=None, stack=None),
             y=alt.Y(f"{cat_col}:N", sort="-x", title=None,
-                    axis=alt.Axis(labelColor="#E6EDF3", labelFontSize=12, labelLimit=180)),
+                    axis=alt.Axis(labelColor=palette()["c-text"], labelFontSize=12, labelLimit=180)),
             yOffset="Result:N",
             color=alt.Color("Result:N",
                             scale=alt.Scale(domain=["Passed", "Failed"],
-                                            range=["#3FB950", "#F85149"]),
+                                            range=[palette()["c-green"], palette()["c-red"]]),
                             legend=alt.Legend(orient="top", title=None)),
             tooltip=[alt.Tooltip(f"{cat_col}:N"), "Result:N", "Count:Q"],
         )
@@ -51,7 +52,7 @@ def chart_donut(df: pd.DataFrame, cat_col: str, val_col: str,
             if not col:
                 while ci < len(_cycle) and _cycle[ci] in used:
                     ci += 1
-                col = _cycle[ci] if ci < len(_cycle) else "#8B949E"
+                col = _cycle[ci] if ci < len(_cycle) else palette()["c-text-sub"]
                 used.add(col)
                 ci += 1
             rng.append(col)
@@ -81,7 +82,7 @@ def chart_grouped(df: pd.DataFrame, cat_col: str, series_cols: list,
         .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
         .encode(
             x=alt.X(f"{cat_col}:N", title=x_title,
-                    axis=alt.Axis(labelColor="#E6EDF3", labelAngle=0, labelFontSize=12)),
+                    axis=alt.Axis(labelColor=palette()["c-text"], labelAngle=0, labelFontSize=12)),
             xOffset="Series:N",
             y=alt.Y("Value:Q", title=None),
             color=alt.Color("Series:N",

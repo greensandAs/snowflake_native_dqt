@@ -228,9 +228,9 @@ BEGIN
     VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Starting validation query'');
 
     IF (UPPER(v_dataset_type) = ''QUERY'') THEN
-        v_from_clause := ''('' || v_sql_query || '') AS custom_query_source'';
+        v_from_clause := FN_DQ_WINDOW_SOURCE(''('' || v_sql_query || '') AS custom_query_source'', RULE);
     ELSE
-        v_from_clause := ''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'';
+        v_from_clause := FN_DQ_WINDOW_SOURCE(''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'', RULE);
     END IF;
 
     v_sql := ''SELECT

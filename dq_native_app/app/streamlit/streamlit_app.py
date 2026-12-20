@@ -15,9 +15,10 @@ st.set_page_config(
 )
 
 # ── Inject fonts + CSS ──
-from shared.style import inject_fonts, inject_css
+from shared.style import inject_fonts, inject_css, theme_type, watch_theme
 inject_fonts()
 inject_css()
+watch_theme()
 
 # ── Import pages ──
 from pages.home import page as home_page
@@ -57,17 +58,23 @@ NAV_GROUPS = [
 
 # ── Sidebar ──
 with st.sidebar:
-    # Gradient logo badge
-    st.markdown("""
-    <div class="sidebar-logo">
-      <div class="logo-badge">
-        <div class="logo-icon">\U0001f6e1</div>
-        <div>
-          <div class="logo-text">DATA QUALITY APP</div>
-          <div class="logo-sub">Tiger Analytics</div>
-        </div>
-      </div>
-    </div>""", unsafe_allow_html=True)
+    # Brand logo above the app badge: white-text SVG on dark, dark-text SVG on light
+    # (copies of assest/logos/). Rendered via <img> so the SVG's own <style> block can't
+    # leak into the page; falls back to text.
+    _logo_file = "tiger_analytics_logo_dark.svg" if theme_type() == "light" else "tiger_analytics_logo.svg"
+    _logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", _logo_file)
+    _logo_html = '<div class="logo-sub">Tiger Analytics</div>'
+    if os.path.exists(_logo_path):
+        import base64
+        with open(_logo_path, "rb") as _fh:
+            _logo_b64 = base64.b64encode(_fh.read()).decode()
+        _logo_html = ""
+        st.markdown(f'<div class="brand-logo"><img src="data:image/svg+xml;base64,{_logo_b64}" '
+                    f'alt="Tiger Analytics"></div>', unsafe_allow_html=True)
+    # Single-line HTML: indented multi-line HTML with an empty slot renders as a markdown code block
+    st.markdown(f'<div class="sidebar-logo"><div class="logo-badge"><div>'
+                f'<div class="logo-text">DATA QUALITY APP</div>{_logo_html}'
+                f'</div></div></div>', unsafe_allow_html=True)
 
     # Initialize page state
     if "page" not in st.session_state:
@@ -100,10 +107,10 @@ with st.sidebar:
             f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
         ).to_pandas()["C"][0])
         st.markdown(f"""
-        <div style="padding:.75rem 1rem;border-top:1px solid rgba(255,255,255,.07);margin-top:1rem">
-          <div class="stat-row"><span class="stat-dot" style="background:#F15A22"></span> {p} Projects</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#00E5A0"></span> {d} Datasets</div>
-          <div class="stat-row"><span class="stat-dot" style="background:#7C6DF0"></span> {ra} Active Rules</div>
+        <div style="padding:.75rem 1rem;border-top:1px solid var(--c-divider);margin-top:1rem">
+          <div class="stat-row"><span class="stat-dot" style="background:var(--ta-orange)"></span> {p} Projects</div>
+          <div class="stat-row"><span class="stat-dot" style="background:var(--c-green)"></span> {d} Datasets</div>
+          <div class="stat-row"><span class="stat-dot" style="background:var(--c-purple)"></span> {ra} Active Rules</div>
         </div>""", unsafe_allow_html=True)
     except Exception:
         pass
@@ -142,7 +149,7 @@ st.markdown(
     '<div style="margin-top:3rem;padding-top:1rem;border-top:1px solid var(--c-border);'
     'text-align:center;font-size:0.75rem;color:var(--c-text-muted);letter-spacing:.03em;">'
     'Snowflake Native App &middot; Powered by '
-    '<span style="color:#F15A22;font-weight:700">Tiger Analytics</span>'
+    '<span style="color:var(--ta-orange);font-weight:700">Tiger Analytics</span>'
     '</div>',
     unsafe_allow_html=True,
 )

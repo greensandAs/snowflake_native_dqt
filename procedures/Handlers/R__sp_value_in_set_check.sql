@@ -249,9 +249,9 @@ BEGIN
     FROM TABLE(FLATTEN(input => :v_value_set_list)) AS f;
 
     IF (UPPER(v_dataset_type) = ''QUERY'') THEN
-        v_from_clause := ''('' || v_sql_query || '') AS custom_query_source'';
+        v_from_clause := FN_DQ_WINDOW_SOURCE(''('' || v_sql_query || '') AS custom_query_source'', RULE);
     ELSE
-        v_from_clause := ''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'';
+        v_from_clause := FN_DQ_WINDOW_SOURCE(''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'', RULE);
     END IF;
 
     -- Conditions for Failures and Matches (NULL/blanks tracked separately in missing_count)

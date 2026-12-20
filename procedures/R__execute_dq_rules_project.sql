@@ -2,7 +2,9 @@
 -- Co-authored with CoCo
 USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
-CREATE OR REPLACE PROCEDURE EXECUTE_DQ_RULES_PROJECT("P_PROJECT_ID" NUMBER(38, 0), "P_PARALLEL_JOBS" NUMBER(38, 0) DEFAULT 2)
+-- V1.8.0 adds P_MODE (AUTO | FULL | INCREMENTAL), passed to every dataset run; drop the old overload
+DROP PROCEDURE IF EXISTS EXECUTE_DQ_RULES_PROJECT(NUMBER, NUMBER);
+CREATE OR REPLACE PROCEDURE EXECUTE_DQ_RULES_PROJECT("P_PROJECT_ID" NUMBER(38, 0), "P_PARALLEL_JOBS" NUMBER(38, 0) DEFAULT 2, "P_MODE" VARCHAR DEFAULT 'AUTO')
 RETURNS VARIANT
 LANGUAGE PYTHON
 RUNTIME_VERSION = '3.11'
@@ -14,7 +16,7 @@ import json
 import datetime
 
 
-def main(session, P_PROJECT_ID, P_PARALLEL_JOBS):
+def main(session, P_PROJECT_ID, P_PARALLEL_JOBS, P_MODE="AUTO"):
     # Default framework location — must be fully qualified since EXECUTE AS CALLER
     # means the session context is the caller's, not the procedure's home schema.
     _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
@@ -80,7 +82,7 @@ def main(session, P_PROJECT_ID, P_PARALLEL_JOBS):
 
         # Run the dataset (rules parallelized inside the master)
         try:
-            code = int(session.call(f"{fw}.EXECUTE_DQ_RULES_MASTER", ds_id, int(P_PARALLEL_JOBS)))
+            code = int(session.call(f"{fw}.EXECUTE_DQ_RULES_MASTER", ds_id, int(P_PARALLEL_JOBS), None, (P_MODE or "AUTO")))
         except Exception as e:
             code = error_code
             summary["details"].append({"dataset_id": ds_id, "dataset_name": ds_name,

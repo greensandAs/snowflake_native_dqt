@@ -149,7 +149,7 @@ BEGIN
                  v_status_code := v_execution_error;
                  RETURN v_status_code;
              END IF;
-             v_from_clause := ''('' || v_sql_query || '') AS custom_query_source'';
+             v_from_clause := FN_DQ_WINDOW_SOURCE(''('' || v_sql_query || '') AS custom_query_source'', RULE);
              v_column_expr := ''"'' || v_column_nm || ''"'';
         ELSE
              IF (v_database_name IS NULL OR v_table_name IS NULL) THEN
@@ -157,7 +157,7 @@ BEGIN
                  v_status_code := v_execution_error;
                  RETURN v_status_code;
              END IF;
-             v_from_clause := ''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'';
+             v_from_clause := FN_DQ_WINDOW_SOURCE(''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'', RULE);
              v_column_expr := ''"'' || v_column_nm || ''"'';
         END IF;
     EXCEPTION

@@ -11,6 +11,13 @@ from pages.recommend import render_recommend_tab
 from pages.reuse import render_reuse_tab
 
 
+# Incremental scope (V1.8.0). DEFAULT: row-level rules check new rows, table-level rules the whole table.
+SCOPE_OPTIONS = {"Default (by rule type)": "DEFAULT", "New rows only": "INCREMENTAL", "Whole table": "FULL"}
+SCOPE_HELP = ("Used when the dataset runs incrementally. Default: row-level rules check only new rows; "
+              "row count, aggregates, freshness and uniqueness check the whole table. Schema checks and "
+              "reconciliation always use the whole table.")
+
+
 def _safe_columns(db, sch, tbl):
     """Column list for a table, or [] with a warning if it doesn't exist / isn't accessible."""
     try:
@@ -27,7 +34,8 @@ def page():
     def load_datasets_for_rules():
         return session.sql(
             f"SELECT d.DATASET_ID,d.DATASET_NAME,d.DATABASE_NAME,d.SCHEMA_NAME,"
-            f"d.TABLE_NAME,d.DATASET_TYPE,COALESCE(p.PROJECT_NAME,'\u2014') AS PROJECT_NAME "
+            f"d.TABLE_NAME,d.DATASET_TYPE,COALESCE(p.PROJECT_NAME,'\u2014') AS PROJECT_NAME,"
+            f"COALESCE(d.IS_INCREMENTAL, FALSE) AS IS_INCREMENTAL,d.INCR_DATE_COLUMN_1 "
             f"FROM {FQN}.DQ_DATASET d "
             f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
             f"ORDER BY d.DATASET_NAME"
@@ -53,7 +61,7 @@ def page():
     def load_rules(dsid):
         return session.sql(
             f"SELECT RULE_CONFIG_ID,EXPECTATION_NAME,COLUMN_NAME,KWARGS,"
-            f"DIMENSION,SEVERITY,IS_ACTIVE FROM {FQN}.DQ_RULE_CONFIG "
+            f"DIMENSION,SEVERITY,IS_ACTIVE,COALESCE(INCR_SCOPE,'DEFAULT') AS INCR_SCOPE FROM {FQN}.DQ_RULE_CONFIG "
             f"WHERE DATASET_ID=? ORDER BY RULE_CONFIG_ID", params=[int(dsid)]
         ).to_pandas()
 
@@ -118,7 +126,28 @@ def page():
                     "SEVERITY":         st.column_config.TextColumn("Severity", width=90),
                     "IS_ACTIVE":        st.column_config.CheckboxColumn("Active", width=65),
                     "KWARGS":           st.column_config.TextColumn("Config", width=200),
+                    "INCR_SCOPE":       (st.column_config.TextColumn("Scope", width=95)
+                                         if bool(ds_row["IS_INCREMENTAL"]) else None),
                 })
+            if bool(ds_row["IS_INCREMENTAL"]):
+                with st.expander("\u23f1\ufe0f  Incremental scope per rule"):
+                    st.caption(SCOPE_HELP)
+                    e1, e2, e3 = st.columns([2, 2, 1])
+                    with e1:
+                        sc_rule = st.selectbox("Rule", rules_df["RULE_CONFIG_ID"].tolist(), key="sc_rule",
+                            format_func=lambda i: f"{i} \u00b7 " + str(rules_df.loc[
+                                rules_df["RULE_CONFIG_ID"] == i, "EXPECTATION_NAME"].iloc[0]))
+                    with e2:
+                        cur = rules_df.loc[rules_df["RULE_CONFIG_ID"] == sc_rule, "INCR_SCOPE"].iloc[0]
+                        sc_val = st.selectbox("Scope", list(SCOPE_OPTIONS.keys()), key="sc_val",
+                            index=list(SCOPE_OPTIONS.values()).index(cur) if cur in SCOPE_OPTIONS.values() else 0)
+                    with e3:
+                        st.write("")
+                        if st.button("Save", key="sc_save", use_container_width=True):
+                            session.sql(f"UPDATE {FQN}.DQ_RULE_CONFIG SET INCR_SCOPE = ? WHERE RULE_CONFIG_ID = ?",
+                                        params=[SCOPE_OPTIONS[sc_val], int(sc_rule)]).collect()
+                            load_rules.clear()
+                            st.rerun()
 
     with tab_add:
         exp_df = load_expectations()
@@ -179,6 +208,10 @@ def page():
         s1, s2 = st.columns(2)
         with s1: r_sev = st.selectbox("Severity *", ["CRITICAL", "HIGH", "MEDIUM", "LOW"])
         with s2: r_act = st.checkbox("Enable Immediately", value=True)
+        r_scope = "DEFAULT"
+        if bool(ds_row["IS_INCREMENTAL"]):
+            r_scope = SCOPE_OPTIONS[st.selectbox("Incremental scope", list(SCOPE_OPTIONS.keys()),
+                                                 help=SCOPE_HELP, key="r_scope")]
         r_desc = st.text_area("Rule Description",
                               placeholder="Why this validation matters\u2026", height=80)
         st.markdown('</div>', unsafe_allow_html=True)
@@ -213,15 +246,16 @@ def page():
                         f"INSERT INTO {FQN}.DQ_RULE_CONFIG "
                         f"(RULE_CONFIG_ID,EXPECTATION_ID,DATASET_ID,EXPECTATION_NAME,"
                         f"EXPECTATION_TYPE,CHECK_TYPE,KWARGS,DIMENSION,COLUMN_NAME,"
-                        f"RULE_DESCRIPTION,SEVERITY,IS_ACTIVE,CREATED_BY,CREATED_TIMESTAMP) "
-                        f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
+                        f"RULE_DESCRIPTION,SEVERITY,IS_ACTIVE,INCR_SCOPE,CREATED_BY,CREATED_TIMESTAMP) "
+                        f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
                         params=[nid, eid, ds_id, r_exp.upper(),
                                 str(exp_row["CHECK_TYPE"]).upper(),
                                 str(exp_row["CHECK_TYPE"]).upper(),
                                 kw_json, r_dim.upper(),
                                 col_name.upper() if col_name else None,
                                 r_desc.strip().capitalize() or None,
-                                r_sev.upper(), r_act],
+                                r_sev.upper(), r_act,
+                                None if r_scope == "DEFAULT" else r_scope],
                     ).collect()
                     st.success(f"\u2705  Rule **{r_exp.upper()}** created \u2014 ID {nid}")
                     load_rules.clear()

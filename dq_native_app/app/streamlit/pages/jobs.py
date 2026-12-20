@@ -5,7 +5,13 @@ import streamlit as st
 import json as json_lib
 import pandas as pd
 from shared.db import session, FQN
-from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header
+from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header, SEV_CSS
+
+# Passed as P_MODE (V1.8.0). Only affects datasets marked incremental.
+RUN_MODES = {"Auto": "AUTO", "Full (ignore watermark)": "FULL", "Incremental": "INCREMENTAL"}
+RUN_MODE_HELP = ("Auto: incremental when the dataset has a watermark and no periodic full run is due. "
+                 "Full: checks the whole table and resets the watermark to its latest value. "
+                 "Incremental: new rows only, even if a periodic full run is due.")
 
 
 def page():
@@ -15,7 +21,8 @@ def page():
     @st.cache_data(ttl=60)
     def load_exec_datasets():
         return session.sql(
-            f"SELECT DATASET_ID,DATASET_NAME,DATABASE_NAME,SCHEMA_NAME,TABLE_NAME "
+            f"SELECT DATASET_ID,DATASET_NAME,DATABASE_NAME,SCHEMA_NAME,TABLE_NAME,"
+            f"COALESCE(IS_INCREMENTAL, FALSE) AS IS_INCREMENTAL "
             f"FROM {FQN}.DQ_DATASET ORDER BY DATASET_NAME"
         ).to_pandas()
 
@@ -38,7 +45,8 @@ def page():
         return session.sql(
             f"SELECT DATASET_RUN_ID,RUN_STATUS,EVALUATED_EXPECTATIONS,"
             f"SUCCESSFULL_EXPECTATIONS,UNSUCCESSFULL_EXPECTATIONS,"
-            f"SUCCESS_PERCENT,RUN_TIME,CREATED_TIMESTAMP "
+            f"SUCCESS_PERCENT,RUN_TIME,CREATED_TIMESTAMP,COALESCE(RUN_MODE,'FULL') AS RUN_MODE,"
+            f"WINDOW_START,WINDOW_END,ROWS_IN_WINDOW "
             f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID=? "
             f"ORDER BY CREATED_TIMESTAMP DESC LIMIT 10",
             params=[int(dsid)],
@@ -58,11 +66,13 @@ def page():
         else:
             _popts = dict(zip(_pj["PROJECT_NAME"], _pj["PROJECT_ID"]))
             _psel = st.selectbox("Project", list(_popts.keys()), key="jobs_proj_sel")
+            _pmode = RUN_MODES[st.radio("Run mode", list(RUN_MODES.keys()), horizontal=True,
+                                        key="jobs_proj_mode", help=RUN_MODE_HELP)]
             if _psel and st.button("\U0001f680  Run All Datasets", type="primary", key="jobs_proj_btn"):
                 _pid = int(_popts[_psel])
                 with st.status(f"Running all datasets in {_psel}\u2026", expanded=True) as _ps:
                     try:
-                        _raw = session.call(f"{FQN}.EXECUTE_DQ_RULES_PROJECT", _pid)
+                        _raw = session.call(f"{FQN}.EXECUTE_DQ_RULES_PROJECT", _pid, 2, _pmode)
                         _su = json_lib.loads(_raw) if isinstance(_raw, str) else _raw
                         st.write(f"\U0001f4e6  Batch ID: **{_su.get('batch_id')}**")
                         st.write(f"\U0001f4ca  {_su.get('datasets_run',0)} run \u00b7 "
@@ -136,9 +146,9 @@ def page():
                 unsafe_allow_html=True)
 
         if not sev_dist.empty:
-            sev_colors = {"CRITICAL": "#F85149", "HIGH": "#FFA657", "MEDIUM": "#D29922", "LOW": "#3FB950"}
+            sev_colors = SEV_CSS
             parts = "  ".join(
-                f'<span style="color:{sev_colors.get(str(r["SEVERITY"]).upper(),"#8B949E")};'
+                f'<span style="color:{sev_colors.get(str(r["SEVERITY"]).upper(),"var(--c-text-sub)")};'
                 f'font-weight:700">{r["SEVERITY"]}: {int(r["C"])}</span>'
                 for _, r in sev_dist.iterrows()
             )
@@ -151,6 +161,16 @@ def page():
         with col_ctrl:
             st.markdown("## Execution Settings")
             parallel = st.slider("Parallel Jobs", 1, 10, 2, key="exec_parallel")
+            run_mode = "AUTO"
+            if bool(exec_ds.loc[exec_ds["DATASET_ID"] == sel_id, "IS_INCREMENTAL"].iloc[0]):
+                run_mode = RUN_MODES[st.radio("Run mode", list(RUN_MODES.keys()), horizontal=True,
+                                              key="exec_mode", help=RUN_MODE_HELP)]
+                _wm = session.sql(f"SELECT INCR_COLUMN, WATERMARK_VALUE FROM {FQN}.DQ_DATASET_WATERMARK "
+                                  f"WHERE DATASET_ID = ?", params=[sel_id]).to_pandas()
+                if _wm.empty or pd.isna(_wm["WATERMARK_VALUE"].iloc[0]):
+                    st.caption("\u23f1\ufe0f  No watermark yet \u2014 the next run checks the whole table.")
+                else:
+                    st.caption(f"\u23f1\ufe0f  Watermark: {_wm['INCR_COLUMN'].iloc[0]} = {_wm['WATERMARK_VALUE'].iloc[0]}")
             scope_choice = st.radio(
                 "Run Scope", ["All active rules", "Selected rules", "Retry last failed"],
                 horizontal=True, key="exec_scope")
@@ -195,10 +215,18 @@ def page():
                             if rule_ids_param:
                                 st.write(f"\U0001f3af  Scope: selective ({rule_ids_param})")
                                 result = int(session.call(
-                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel, rule_ids_param))
+                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel, rule_ids_param, run_mode))
                             else:
                                 result = int(session.call(
-                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel))
+                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel, None, run_mode))
+                            _last = session.sql(
+                                f"SELECT RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW, RULES_SKIPPED "
+                                f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID = ? "
+                                f"ORDER BY DATASET_RUN_ID DESC LIMIT 1", params=[sel_id]).collect()
+                            if _last and _last[0]["RUN_MODE"] == "INCREMENTAL":
+                                st.write(f"\u23f1\ufe0f  Incremental window ({_last[0]['WINDOW_START']}, "
+                                         f"{_last[0]['WINDOW_END']}]: {_last[0]['ROWS_IN_WINDOW']} row(s); "
+                                         f"{_last[0]['RULES_SKIPPED'] or 0} rule(s) had no new rows")
                             run_history.clear(); rule_counts.clear()
                             if result == 200:
                                 st.write("\u2705  All rules passed.")
@@ -234,14 +262,18 @@ def page():
                     lambda x: f"{float(x):.1f}%" if pd.notna(x) else "\u2014")
                 hist_df["RUN TIME"] = hist_df["RUN_TIME"].apply(
                     lambda x: f"{float(x):.1f}s" if pd.notna(x) else "\u2014")
+                hist_df["MODE"] = hist_df.apply(
+                    lambda r: (f"INCR \u00b7 {int(r['ROWS_IN_WINDOW'])} rows" if r["RUN_MODE"] == "INCREMENTAL"
+                               and pd.notna(r["ROWS_IN_WINDOW"]) else r["RUN_MODE"]), axis=1)
                 st.dataframe(
-                    style_table(hist_df[["DATASET_RUN_ID", "STATUS", "EVALUATED_EXPECTATIONS",
+                    style_table(hist_df[["DATASET_RUN_ID", "STATUS", "MODE", "EVALUATED_EXPECTATIONS",
                               "SUCCESSFULL_EXPECTATIONS", "UNSUCCESSFULL_EXPECTATIONS",
                               "PASS %", "RUN TIME", "CREATED_TIMESTAMP"]]),
                     use_container_width=True, hide_index=True,
                     column_config={
                         "DATASET_RUN_ID":              st.column_config.NumberColumn("Run ID", width=70),
                         "STATUS":                      st.column_config.TextColumn("Status", width=120),
+                        "MODE":                        st.column_config.TextColumn("Mode", width=110),
                         "EVALUATED_EXPECTATIONS":      st.column_config.NumberColumn("Total", width=60),
                         "SUCCESSFULL_EXPECTATIONS":    st.column_config.NumberColumn("Passed", width=65),
                         "UNSUCCESSFULL_EXPECTATIONS":  st.column_config.NumberColumn("Failed", width=65),

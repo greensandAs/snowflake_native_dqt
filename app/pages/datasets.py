@@ -3,7 +3,8 @@
 
 import streamlit as st
 import json as json_lib
-from shared.db import session, FQN, get_databases, get_schemas, get_tables, get_columns
+from shared.db import (session, FQN, get_databases, get_schemas, get_tables, get_columns,
+                       get_columns_with_types)
 from shared.helpers import empty_state, search_df, paginate, sticky_header
 
 
@@ -37,7 +38,7 @@ def page():
     if "ds_view" not in st.session_state:
         st.session_state.ds_view = "list"
 
-    col_list, col_new = st.columns([1, 1])
+    col_list, col_new, col_incr = st.columns([1, 1, 1])
     with col_list:
         if st.button("\U0001f4cb  All Datasets", use_container_width=True,
                      type="primary" if st.session_state.ds_view == "list" else "secondary"):
@@ -47,6 +48,11 @@ def page():
         if st.button("\u2795  Create New", use_container_width=True,
                      type="primary" if st.session_state.ds_view == "create" else "secondary"):
             st.session_state.ds_view = "create"
+            st.rerun()
+    with col_incr:
+        if st.button("\u23f1\ufe0f  Incremental", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "incremental" else "secondary"):
+            st.session_state.ds_view = "incremental"
             st.rerun()
 
     st.divider()
@@ -184,3 +190,82 @@ def page():
                             st.rerun()
                     except Exception as e:
                         st.error(f"\u274c  {e}")
+
+    elif st.session_state.ds_view == "incremental":
+        _incremental_settings(datasets_df)
+
+
+DATE_TYPES = ("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ")
+
+
+def _incremental_settings(datasets_df):
+    """Incremental settings for an existing dataset, plus its watermark (V1.8.0)."""
+    if datasets_df.empty:
+        empty_state("\u23f1\ufe0f", "No datasets yet", "Create a dataset first.")
+        return
+    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
+    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="incr_ds")]
+    ds = session.sql(
+        f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, IS_INCREMENTAL, INCR_DATE_COLUMN_1, "
+        f"INCR_LOOKBACK_MINUTES, FULL_RUN_EVERY_DAYS FROM {FQN}.DQ_DATASET WHERE DATASET_ID = ?",
+        params=[ds_id]).collect()[0].as_dict()
+    wm = session.sql(
+        f"SELECT INCR_COLUMN, WATERMARK_VALUE, LAST_RUN_ID, LAST_RUN_MODE, LAST_FULL_RUN_AT, UPDATED_AT "
+        f"FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).to_pandas()
+
+    st.markdown('<div class="card"><div class="card-title">\u23f1\ufe0f  Incremental checks</div>',
+                unsafe_allow_html=True)
+    st.caption("Row-level rules check only rows newer than the watermark (minus the look-back). "
+               "Table-level rules (row count, schema, aggregates) keep checking the whole table.")
+    enabled = st.toggle("Incremental", value=bool(ds["IS_INCREMENTAL"]), key=f"incr_on_{ds_id}")
+    current_col = ds["INCR_DATE_COLUMN_1"] or ""
+    if ds["DATASET_TYPE"] == "TABLE" and ds["TABLE_NAME"]:
+        try:
+            types = get_columns_with_types(ds["DATABASE_NAME"], ds["SCHEMA_NAME"], ds["TABLE_NAME"])
+            date_cols = [c for c, t in types.items() if t in DATE_TYPES]
+        except Exception:
+            date_cols = []
+        if current_col and current_col not in date_cols:
+            date_cols.insert(0, current_col)
+        if not date_cols:
+            st.warning("\u26a0\ufe0f  This table has no DATE or TIMESTAMP column, so it can't be checked incrementally.")
+            incr_col = None
+        else:
+            incr_col = st.selectbox("Date / timestamp column *", date_cols,
+                                    index=date_cols.index(current_col) if current_col in date_cols else 0,
+                                    key=f"incr_col_{ds_id}",
+                                    help="Must increase as rows are loaded or updated, e.g. UPDATED_AT or LOAD_TS.")
+    else:
+        incr_col = st.text_input("Date / timestamp column of the query result *", value=current_col,
+                                 key=f"incr_col_{ds_id}").strip() or None
+    c1, c2 = st.columns(2)
+    with c1:
+        lookback = st.number_input("Look-back (minutes)", min_value=0, step=60,
+                                   value=int(ds["INCR_LOOKBACK_MINUTES"] or 0), key=f"incr_lb_{ds_id}",
+                                   help="Re-check this much before the watermark to catch late-arriving rows.")
+    with c2:
+        full_every = st.number_input("Force a full run every N days (0 = never)", min_value=0, step=1,
+                                     value=int(ds["FULL_RUN_EVERY_DAYS"] or 0), key=f"incr_full_{ds_id}")
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    if st.button("\U0001f4be  Save incremental settings", type="primary", use_container_width=True):
+        if enabled and not incr_col:
+            st.error("\u274c  Pick the date / timestamp column.")
+        else:
+            session.sql(
+                f"UPDATE {FQN}.DQ_DATASET SET IS_INCREMENTAL = ?, INCR_DATE_COLUMN_1 = ?, "
+                f"INCR_LOOKBACK_MINUTES = ?, FULL_RUN_EVERY_DAYS = ? WHERE DATASET_ID = ?",
+                params=[enabled, incr_col,
+                        int(lookback), int(full_every) or None, ds_id]).collect()
+            st.success("\u2705  Saved. The next run with no watermark checks the whole table and sets it.")
+
+    st.markdown("**Watermark**")
+    if wm.empty or wm["WATERMARK_VALUE"].isna().all():
+        st.caption("No watermark yet \u2014 the first run will check the whole table and set it.")
+    else:
+        st.dataframe(wm, use_container_width=True, hide_index=True)
+        confirm = st.checkbox("I understand the next run will re-check the whole table", key=f"incr_rst_ok_{ds_id}")
+        if st.button("\u267b\ufe0f  Reset watermark", disabled=not confirm):
+            session.sql(f"DELETE FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).collect()
+            st.success("\u2705  Watermark reset.")
+            st.rerun()

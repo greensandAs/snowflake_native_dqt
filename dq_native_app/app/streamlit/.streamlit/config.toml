@@ -1,9 +1,30 @@
 # Streamlit theme for DQ Framework (Tiger Analytics)
-# Pin to dark so the app (incl. native st.dataframe grid) stays dark
-# regardless of the Snowsight Light/Dark appearance setting.
+# Light + dark variants: viewers pick Light / Dark / "Use system setting" in Settings.
+# Custom CSS colours follow the active mode via shared/style.py (LIGHT / DARK palettes).
 [theme]
-base = "dark"
+primaryColor = "#F15A22"
+linkColor = "#F15A22"
+
+[theme.dark]
 primaryColor = "#F15A22"
 backgroundColor = "#0D0F14"
 secondaryBackgroundColor = "#13161E"
 textColor = "#E8ECF4"
+borderColor = "#2A2F3F"
+
+[theme.dark.sidebar]
+backgroundColor = "#13161E"
+secondaryBackgroundColor = "#1A1E29"
+textColor = "#E8ECF4"
+
+[theme.light]
+primaryColor = "#D94E1C"
+backgroundColor = "#F7F8FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1B2230"
+borderColor = "#DDE1E8"
+
+[theme.light.sidebar]
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F1F3F6"
+textColor = "#1B2230"

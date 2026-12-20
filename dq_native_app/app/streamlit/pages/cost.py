@@ -185,7 +185,8 @@ def page():
     days = pd.date_range(start, end, freq="D")
 
     # ── Scorecards: credits, then cost ──
-    cards = [(c, label, h, comp_scoped[comp_scoped["COMPONENT"] == c] if c != "APP" else comp[comp["COMPONENT"] == "APP"])
+    app_rows = comp[comp["COMPONENT"] == "APP"]
+    cards = [(c, label, h, app_rows if c == "APP" else comp_scoped[comp_scoped["COMPONENT"] == c])
              for c, label, h in COMPONENTS]
     credit_cols, cost_cols = st.columns(5), st.columns(5)
     for i, (c, label, h, df) in enumerate(cards):

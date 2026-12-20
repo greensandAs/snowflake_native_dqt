@@ -44,9 +44,12 @@ def page():
         return session.sql(f"""
             SELECT d.DATASET_NAME, l.RUN_STATUS,
                    l.SUCCESSFULL_EXPECTATIONS, l.UNSUCCESSFULL_EXPECTATIONS,
-                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP
+                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP,
+                   COALESCE(l.RUN_MODE, 'FULL') AS RUN_MODE, l.ROWS_IN_WINDOW
             FROM {FQN}.DQ_DATASET_RUN_LOG l
             LEFT JOIN {FQN}.DQ_DATASET d ON l.DATASET_ID = d.DATASET_ID
+            -- Incremental runs where every rule had no new rows say nothing about health
+            WHERE NOT (COALESCE(l.EVALUATED_EXPECTATIONS, 0) = 0 AND COALESCE(l.RULES_SKIPPED, 0) > 0)
             ORDER BY l.CREATED_TIMESTAMP DESC LIMIT 8
         """).to_pandas()
 
@@ -166,11 +169,16 @@ def page():
                     color = "var(--c-green)" if sp >= 100 else "var(--c-amber)" if sp >= 80 else "var(--c-red)"
                     ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
                           if pd.notna(r["CREATED_TIMESTAMP"]) else "")
+                    mode_tag = ""
+                    if r.get("RUN_MODE") == "INCREMENTAL":
+                        _rows = int(r["ROWS_IN_WINDOW"]) if pd.notna(r.get("ROWS_IN_WINDOW")) else "?"
+                        mode_tag = (f' <span style="font-size:.7rem;color:var(--c-text-muted);font-weight:500">'
+                                    f'\u00b7 incremental, {_rows} new rows</span>')
                     st.markdown(f"""
                     <div style="background:var(--c-surface2);border:1px solid var(--c-border);
                                 border-radius:var(--r-md);padding:.875rem 1rem;margin-bottom:.5rem">
                       <div style="display:flex;justify-content:space-between;align-items:center">
-                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}</span>
+                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}{mode_tag}</span>
                         <span style="font-size:.75rem;color:var(--c-text-sub)">{ts}</span>
                       </div>
                       <div style="display:flex;gap:.75rem;margin-top:.375rem;

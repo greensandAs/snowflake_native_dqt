@@ -31,6 +31,8 @@ def page():
             SELECT r.RULE_CONFIG_ID, r.DATASET_RUN_ID, r.EXPECTATION_NAME,
                    r.IS_SUCCESS, r.ELEMENT_COUNT, r.UNEXPECTED_COUNT,
                    r.UNEXPECTED_PERCENT, r.RUN_TIMESTAMP,
+                   COALESCE(r.RUN_MODE, 'FULL') AS RUN_MODE, r.WINDOW_START, r.WINDOW_END,
+                   COALESCE(r.NO_NEW_ROWS, FALSE) AS NO_NEW_ROWS,
                    rc.COLUMN_NAME, rc.SEVERITY, rc.DIMENSION
             FROM {FQN}.DQ_RULE_RESULTS r
             LEFT JOIN {FQN}.DQ_RULE_CONFIG rc ON r.RULE_CONFIG_ID = rc.RULE_CONFIG_ID
@@ -41,7 +43,8 @@ def page():
     @st.cache_data(ttl=60)
     def load_runs_for_dataset(dsid):
         return session.sql(
-            f"SELECT DATASET_RUN_ID, RUN_STATUS, SUCCESS_PERCENT, CREATED_TIMESTAMP "
+            f"SELECT DATASET_RUN_ID, RUN_STATUS, SUCCESS_PERCENT, CREATED_TIMESTAMP, "
+            f"COALESCE(RUN_MODE, 'FULL') AS RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW "
             f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID = {int(dsid)} "
             f"ORDER BY CREATED_TIMESTAMP DESC LIMIT 30"
         ).to_pandas()
@@ -59,11 +62,17 @@ def page():
     run_labels = {}
     for _, r in runs_df.iterrows():
         ts = pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M") if pd.notna(r["CREATED_TIMESTAMP"]) else "?"
-        label = f"#{int(r['DATASET_RUN_ID'])} \u2014 {r['RUN_STATUS']} \u2014 {ts}"
+        label = f"#{int(r['DATASET_RUN_ID'])} \u2014 {r['RUN_STATUS']} \u2014 {r['RUN_MODE']} \u2014 {ts}"
         run_labels[label] = int(r["DATASET_RUN_ID"])
 
     sel_run_label = st.selectbox("Run", list(run_labels.keys()), key="res_run_sel")
     sel_run_id = run_labels[sel_run_label]
+    run_row = runs_df[runs_df["DATASET_RUN_ID"] == sel_run_id].iloc[0]
+    if run_row["RUN_MODE"] == "INCREMENTAL":
+        rows_txt = int(run_row["ROWS_IN_WINDOW"]) if pd.notna(run_row["ROWS_IN_WINDOW"]) else "?"
+        st.info(f"\u23f1\ufe0f  Incremental run \u2014 window ({run_row['WINDOW_START']}, {run_row['WINDOW_END']}], "
+                f"{rows_txt} row(s). Row-level rule counts cover this window only; rules marked FULL "
+                f"checked the whole table.")
 
     results_df = load_results(sel_id, sel_run_id)
 
@@ -71,16 +80,19 @@ def page():
         empty_state("\U0001f4cb", "No rule results for this run")
         return
 
-    total = len(results_df)
-    passed = int(results_df["IS_SUCCESS"].sum())
+    # Rules with no new rows in the window are shown but kept out of the pass rate
+    no_new = int(results_df["NO_NEW_ROWS"].sum())
+    checked_df = results_df[~results_df["NO_NEW_ROWS"].astype(bool)]
+    total = len(checked_df)
+    passed = int(checked_df["IS_SUCCESS"].sum())
     failed = total - passed
     pass_pct = round(100 * passed / total) if total else 0
 
     k1, k2, k3, k4 = st.columns(4)
-    with k1: st.metric("Total Rules", total)
+    with k1: st.metric("Rules Checked", total, help=f"{no_new} rule(s) had no new rows" if no_new else None)
     with k2: st.metric("Passed", passed)
     with k3: st.metric("Failed", failed)
-    with k4: st.metric("Pass Rate", f"{pass_pct}%")
+    with k4: st.metric("Pass Rate", f"{pass_pct}%" if total else "\u2014")
 
     div()
 
@@ -88,7 +100,8 @@ def page():
 
     with tab_all:
         disp = results_df.copy()
-        disp["STATUS"] = disp["IS_SUCCESS"].apply(lambda x: "PASS" if x else "FAIL")
+        disp["STATUS"] = disp.apply(lambda r: "NO NEW ROWS" if r["NO_NEW_ROWS"]
+                                    else ("PASS" if r["IS_SUCCESS"] else "FAIL"), axis=1)
         disp["UNEXPECTED_%"] = disp["UNEXPECTED_PERCENT"].apply(
             lambda x: f"{float(x):.2f}%" if pd.notna(x) else "\u2014")
         srch = st.text_input("\U0001f50d  Search\u2026", key="res_search", label_visibility="collapsed")
@@ -96,7 +109,7 @@ def page():
         st.caption(f"{len(show_df)} results")
         page_df = paginate(show_df, "results_all")
         st.dataframe(style_table(page_df[["RULE_CONFIG_ID", "EXPECTATION_NAME", "COLUMN_NAME",
-                                          "DIMENSION", "SEVERITY", "STATUS",
+                                          "DIMENSION", "SEVERITY", "STATUS", "RUN_MODE",
                                           "ELEMENT_COUNT", "UNEXPECTED_COUNT", "UNEXPECTED_%"]]),
                      use_container_width=True, hide_index=True,
                      column_config={
@@ -105,7 +118,8 @@ def page():
                          "COLUMN_NAME":     st.column_config.TextColumn("Column", width=120),
                          "DIMENSION":       st.column_config.TextColumn("Dim", width=100),
                          "SEVERITY":        st.column_config.TextColumn("Sev", width=85),
-                         "STATUS":          st.column_config.TextColumn("Result", width=70),
+                         "STATUS":          st.column_config.TextColumn("Result", width=90),
+                         "RUN_MODE":        st.column_config.TextColumn("Scope", width=95),
                          "ELEMENT_COUNT":   st.column_config.NumberColumn("Rows", width=80),
                          "UNEXPECTED_COUNT": st.column_config.NumberColumn("Unexpected", width=95),
                          "UNEXPECTED_%":    st.column_config.TextColumn("Unexp %", width=75),
@@ -136,8 +150,8 @@ def page():
                 </div>""", unsafe_allow_html=True)
 
     with tab_chart:
-        if "DIMENSION" in results_df.columns:
-            by_dim = results_df.groupby("DIMENSION").agg(
+        if "DIMENSION" in checked_df.columns:
+            by_dim = checked_df.groupby("DIMENSION").agg(
                 Passed=("IS_SUCCESS", "sum"),
                 Total=("IS_SUCCESS", "count")
             ).reset_index()
@@ -146,8 +160,8 @@ def page():
                 st.markdown("### Pass / Fail by Dimension")
                 st.altair_chart(chart_passfail(by_dim, "DIMENSION"), use_container_width=True)
 
-        if "SEVERITY" in results_df.columns:
-            by_sev = results_df.groupby("SEVERITY").agg(
+        if "SEVERITY" in checked_df.columns:
+            by_sev = checked_df.groupby("SEVERITY").agg(
                 Passed=("IS_SUCCESS", "sum"),
                 Total=("IS_SUCCESS", "count")
             ).reset_index()
@@ -155,3 +169,20 @@ def page():
             if not by_sev.empty:
                 st.markdown("### Pass / Fail by Severity")
                 st.altair_chart(chart_passfail(by_sev, "SEVERITY", height=200), use_container_width=True)
+
+        if run_row["RUN_MODE"] == "INCREMENTAL" or (results_df["RUN_MODE"] == "INCREMENTAL").any():
+            st.markdown("### Since the last full run")
+            st.caption("Totals of incremental results per rule since that rule's last whole-table check "
+                       "(VW_DQ_RULE_RESULTS_CUMULATIVE). The look-back can count a few rows twice.")
+            cum = session.sql(
+                f"SELECT c.RULE_CONFIG_ID, rc.EXPECTATION_NAME, rc.COLUMN_NAME, c.LAST_FULL_RUN_AT, "
+                f"c.INCREMENTAL_RUNS, c.INCREMENTAL_ELEMENT_COUNT, c.INCREMENTAL_UNEXPECTED_COUNT, "
+                f"c.INCREMENTAL_UNEXPECTED_PERCENT, c.LAST_WINDOW_END "
+                f"FROM {FQN}.VW_DQ_RULE_RESULTS_CUMULATIVE c "
+                f"LEFT JOIN {FQN}.DQ_RULE_CONFIG rc ON rc.RULE_CONFIG_ID = c.RULE_CONFIG_ID "
+                f"WHERE c.DATASET_ID = ? AND c.INCREMENTAL_RUNS > 0 ORDER BY c.RULE_CONFIG_ID",
+                params=[sel_id]).to_pandas()
+            if cum.empty:
+                st.caption("No incremental results yet.")
+            else:
+                st.dataframe(cum, use_container_width=True, hide_index=True)

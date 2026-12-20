@@ -1,8 +1,11 @@
 -- DQ rules master orchestrator: full + selective (Option B) rule execution with RUN_SCOPE tracking
+-- V1.8.0: P_MODE (AUTO | FULL | INCREMENTAL) - incremental window, per-rule scope and dataset watermark
 -- Co-authored with CoCo
 USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
-CREATE OR REPLACE PROCEDURE EXECUTE_DQ_RULES_MASTER("P_DATASET_ID" NUMBER(38, 0), "P_PARALLEL_JOBS" NUMBER(38, 0) DEFAULT 2, "P_RULE_CONFIG_IDS" VARCHAR DEFAULT NULL)
+-- The 3-argument version would stay as an ambiguous overload next to the new signature
+DROP PROCEDURE IF EXISTS EXECUTE_DQ_RULES_MASTER(NUMBER, NUMBER, VARCHAR);
+CREATE OR REPLACE PROCEDURE EXECUTE_DQ_RULES_MASTER("P_DATASET_ID" NUMBER(38, 0), "P_PARALLEL_JOBS" NUMBER(38, 0) DEFAULT 2, "P_RULE_CONFIG_IDS" VARCHAR DEFAULT NULL, "P_MODE" VARCHAR DEFAULT 'AUTO')
 RETURNS NUMBER(38, 0)
 LANGUAGE PYTHON
 RUNTIME_VERSION = '3.11'
@@ -16,7 +19,7 @@ import json
 import re
 from json.decoder import JSONDecodeError
 
-def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG_IDS=None):
+def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG_IDS=None, P_MODE="AUTO"):
 
     # --- Helper to quote SQL identifiers ---
     def q_ident(name: str) -> str:
@@ -320,7 +323,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     step_start_time = datetime.datetime.now()
     try:
         dataset_table_path = f"{FRAMEWORK_PATH}.DQ_DATASET"
-        data_asset_df = session.sql(f"SELECT DATASET_ID, DATASET_NAME, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, DATASET_TYPE, CUSTOM_SQL FROM {dataset_table_path} WHERE DATASET_ID = {P_DATASET_ID}").collect()
+        data_asset_df = session.sql(f"SELECT DATASET_ID, DATASET_NAME, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, DATASET_TYPE, CUSTOM_SQL, IS_INCREMENTAL, INCR_DATE_COLUMN_1, INCR_DATE_COLUMN_2, INCR_LOOKBACK_MINUTES, FULL_RUN_EVERY_DAYS FROM {dataset_table_path} WHERE DATASET_ID = {P_DATASET_ID}").collect()
         step_end_time = datetime.datetime.now()
         if not data_asset_df:
             master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "VALIDATE DATASET", f"Dataset ID {P_DATASET_ID} not found.", step_start_time, step_end_time, "FAILED", f"Dataset ID {P_DATASET_ID} not found."))
@@ -356,7 +359,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
 
         # Updated SQL to remove GE specific checks, assuming SQL engine is the default or filtering explicitly for SQL
         rules_sql = f"""
-            SELECT cc.RULE_CONFIG_ID, cc.CHECK_TYPE, COALESCE(cc.COLUMN_NAME, '''') AS COLUMN_NAME, COALESCE(cc.EXPECTATION_ID, ''0'') AS EXPECTATION_ID, cc.EXPECTATION_NAME, cc.KWARGS, cc.DQ_ENGINE, cc.DIMENSION, COALESCE(cc.ERROR_FLAG, TRUE) AS ERROR_FLAG, ehm.SP_NAME 
+            SELECT cc.RULE_CONFIG_ID, cc.CHECK_TYPE, COALESCE(cc.COLUMN_NAME, '''') AS COLUMN_NAME, COALESCE(cc.EXPECTATION_ID, ''0'') AS EXPECTATION_ID, cc.EXPECTATION_NAME, cc.KWARGS, cc.DQ_ENGINE, cc.DIMENSION, COALESCE(cc.ERROR_FLAG, TRUE) AS ERROR_FLAG, ehm.SP_NAME, cc.INCR_SCOPE, em.CHECK_LEVEL, em.VALIDATION_NAME
             FROM {rules_config_path} cc 
             LEFT JOIN {exp_master_path} em ON cc.expectation_id = em.expectation_id 
             LEFT JOIN {handler_map_path} ehm ON UPPER(em.VALIDATION_NAME) = UPPER(ehm.EXPECTATION_TYPE) AND ehm.IS_ACTIVE = TRUE 
@@ -376,12 +379,121 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
 
     success_count, failure_count, error_count, total_rules = 0, 0, 0, 0
     error_rule_ids = []
+
+    # =========================================================================
+    # INCREMENTAL WINDOW (V1.8.0)
+    # The window is fixed once per run: (watermark - look-back, MAX(date column) at run start].
+    # Rules with an incremental scope get it in their payload; FN_DQ_WINDOW_SOURCE wraps their FROM clause.
+    # =========================================================================
+    def _txt(v):
+        return v.strip() if isinstance(v, str) else ""
+
+    def _fmt_ts(v):
+        return v.strftime("%Y-%m-%d %H:%M:%S.%f") if v is not None else None
+
+    mode_req = _txt(P_MODE).upper() or "AUTO"
+    if mode_req not in ("AUTO", "FULL", "INCREMENTAL"):
+        mode_req = "AUTO"
+    incr_col = _txt(data_asset.get("INCR_DATE_COLUMN_1")) or _txt(data_asset.get("INCR_DATE_COLUMN_2")) or None
+    dataset_incremental = bool(data_asset.get("IS_INCREMENTAL")) and incr_col is not None
+    run_mode, window_start, window_end, rows_in_window = "FULL", None, None, None
+    update_watermark = False
+    incr_payload = {}
+
+    if dataset_incremental:
+        step_start_time = datetime.datetime.now()
+        try:
+            if str(dataset_type).upper() == "QUERY":
+                window_src = f"({custom_sql}) AS dq_src"
+            else:
+                window_src = f"{q_ident(db_name)}.{q_ident(schema_name)}.{q_ident(table_name)}"
+            # Window end = latest value, capped at now: a future-dated row (e.g. a 9999-12-31 sentinel) would
+            # otherwise become the watermark and hide every later row. Future rows are checked by FULL runs.
+            _mx = session.sql(
+                f"SELECT MAX(IFF(c <= CURRENT_TIMESTAMP()::TIMESTAMP_NTZ, c, NULL)) AS M, "
+                f"COUNT_IF(c > CURRENT_TIMESTAMP()::TIMESTAMP_NTZ) AS FUTURE_ROWS "
+                f"FROM (SELECT {q_ident(incr_col)}::TIMESTAMP_NTZ AS c FROM {window_src})").collect()[0]
+            max_value = _mx["M"]
+            if int(_mx["FUTURE_ROWS"] or 0) > 0:
+                master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "INCREMENTAL_WINDOW", f"{int(_mx[''FUTURE_ROWS''])} row(s) have {incr_col} in the future; window end capped at the current time (FULL runs still check them)", step_start_time, datetime.datetime.now(), "WARNING", None))
+            wm_rows = session.sql(
+                f"SELECT INCR_COLUMN, WATERMARK_VALUE, "
+                f"DATEDIFF(''minute'', LAST_FULL_RUN_AT, CURRENT_TIMESTAMP()::TIMESTAMP_NTZ) AS MINS_SINCE_FULL "
+                f"FROM {FRAMEWORK_PATH}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[int(P_DATASET_ID)]).collect()
+            wm = wm_rows[0].as_dict() if wm_rows else {}
+            # A watermark taken on a different date column is not valid for this one
+            watermark = wm.get("WATERMARK_VALUE") if _txt(wm.get("INCR_COLUMN")).upper() == incr_col.upper() else None
+            lookback = int(data_asset.get("INCR_LOOKBACK_MINUTES") or 0)
+            full_every = int(data_asset.get("FULL_RUN_EVERY_DAYS") or 0)
+            full_due = full_every > 0 and (wm.get("MINS_SINCE_FULL") is None or int(wm["MINS_SINCE_FULL"]) >= full_every * 1440)
+
+            if selected_rule_ids:
+                # Selective / retry runs re-check the window of the last full-scope run and never move the watermark
+                last = session.sql(
+                    f"SELECT DATASET_RUN_ID, RUN_MODE, WINDOW_START, WINDOW_END FROM {FRAMEWORK_PATH}.DQ_DATASET_RUN_LOG "
+                    f"WHERE DATASET_ID = ? AND COALESCE(RUN_SCOPE, ''FULL'') = ''FULL'' ORDER BY DATASET_RUN_ID DESC LIMIT 1",
+                    params=[int(P_DATASET_ID)]).collect()
+                if mode_req != "FULL" and last and last[0]["RUN_MODE"] == "INCREMENTAL" and last[0]["WINDOW_END"] is not None:
+                    run_mode, window_start, window_end = "INCREMENTAL", last[0]["WINDOW_START"], last[0]["WINDOW_END"]
+                    incr_msg = f"Selective run re-checks the window of run {last[0][''DATASET_RUN_ID'']}"
+                else:
+                    incr_msg = "Selective run: full scope (last run was not incremental, or FULL requested)"
+            else:
+                window_end = max_value
+                update_watermark = max_value is not None
+                if mode_req == "FULL":
+                    incr_msg = "Full run requested"
+                elif max_value is None:
+                    incr_msg = f"No values in {incr_col}: full run"
+                elif watermark is None:
+                    incr_msg = "No watermark yet: first run checks the whole table and sets it"
+                elif mode_req == "AUTO" and full_due:
+                    incr_msg = f"Periodic full run (every {full_every} day(s)) is due"
+                else:
+                    run_mode = "INCREMENTAL"
+                    window_start = watermark - datetime.timedelta(minutes=lookback)
+                    incr_msg = f"Incremental from watermark {_fmt_ts(watermark)} with {lookback} min look-back"
+
+            if run_mode == "INCREMENTAL":
+                incr_payload = {"INCR_ACTIVE": True, "INCR_COL": incr_col,
+                                "WINDOW_START": _fmt_ts(window_start), "WINDOW_END": _fmt_ts(window_end)}
+                windowed = session.sql(f"SELECT {FRAMEWORK_PATH}.FN_DQ_WINDOW_SOURCE(?, PARSE_JSON(?)) AS S",
+                                       params=[window_src, json.dumps(incr_payload)]).collect()[0]["S"]
+                rows_in_window = int(session.sql(f"SELECT COUNT(*) AS C FROM {windowed}").collect()[0]["C"])
+                incr_msg += f"; window ({_fmt_ts(window_start)}, {_fmt_ts(window_end)}] on {incr_col} has {rows_in_window} row(s)"
+            master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "INCREMENTAL_WINDOW", f"Run mode {run_mode}: {incr_msg}", step_start_time, datetime.datetime.now(), "COMPLETED", None))
+        except Exception as e:
+            run_mode, window_start, window_end, rows_in_window, incr_payload = "FULL", None, None, None, {}
+            update_watermark = False
+            master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "INCREMENTAL_WINDOW", f"Window calculation failed, falling back to full run: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
+
+    # Rule scope inside an incremental run. Schema checks and whole-table comparisons always use the full table;
+    # uniqueness defaults to the full table because a new row can duplicate an older one.
+    ALWAYS_FULL = {"expect_table_row_count_to_equal_other_table", "expect_table_row_count_to_equal_source_file",
+                   "unexpected_rows_expectation"}
+    DEFAULT_FULL = {"expect_column_values_to_be_unique", "expect_compound_columns_to_be_unique"}
+
+    def _rule_scope(rule):
+        if run_mode != "INCREMENTAL":
+            return "FULL"
+        vname = _txt(rule["VALIDATION_NAME"]).lower()
+        level = _txt(rule["CHECK_LEVEL"]).upper() or "ROW"
+        scope = _txt(rule["INCR_SCOPE"]).upper() or "DEFAULT"
+        if vname in ALWAYS_FULL or level == "SCHEMA":
+            return "FULL"
+        if scope in ("INCREMENTAL", "FULL"):
+            return scope
+        if vname in DEFAULT_FULL:
+            return "FULL"
+        return "INCREMENTAL" if level == "ROW" else "FULL"
+
+    rule_configs = []
+    skipped_rules = []
     
     sql_rules_to_run = rules_df
     
     if not sql_rules_to_run.empty:
         step_start_time = datetime.datetime.now()
-        rule_configs = []
         for _, rule in sql_rules_to_run.iterrows():
             kwargs_str, kwargs_obj = rule["KWARGS"], {}
             if kwargs_str:
@@ -390,9 +502,17 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                     master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "KWARGS_PARSING", f"JSON parsing failed for rule {rule[''RULE_CONFIG_ID'']}: {str(e)}", datetime.datetime.now(), datetime.datetime.now(), "FAILED", f"JSON parsing failed for rule {rule[''RULE_CONFIG_ID'']}: {str(e)}"))
                     error_count += 1
                     continue
-            rule_configs.append({
-                "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"])
-            })
+            rule_scope = _rule_scope(rule)
+            rule_entry = {
+                "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": rule_scope
+            }
+            if rule_scope == "INCREMENTAL":
+                if rows_in_window == 0:
+                    # Nothing new to check: recorded as a NO_NEW_ROWS result instead of calling the handler
+                    skipped_rules.append(rule_entry)
+                    continue
+                rule_entry.update(incr_payload)
+            rule_configs.append(rule_entry)
 
         if rule_configs:
             if P_PARALLEL_JOBS is None or P_PARALLEL_JOBS <= 0:
@@ -441,7 +561,11 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         
         step_end_time = datetime.datetime.now()
         
-        if error_count > 0:
+        if not rule_configs and error_count == 0:
+            log_message = f"No new rows in the window; {len(skipped_rules)} incremental rule(s) recorded as NO_NEW_ROWS."
+            log_status = "SKIPPED"
+            error_message = None
+        elif error_count > 0:
             error_ids_str = ", ".join(map(str, error_rule_ids))
             log_message = f"Rule have Execution error, Please check step of invidulal Rules"
             log_status = "ERROR"
@@ -462,6 +586,38 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
             error_message = None
         
         master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SQL_EXECUTION", log_message, step_start_time, step_end_time, log_status, error_message))
+
+    # =========================================================================
+    # TAG RESULTS WITH THEIR SCOPE (V1.8.0)
+    # Handlers write the counts; the orchestrator records which scope those counts cover.
+    # =========================================================================
+    step_start_time = datetime.datetime.now()
+    try:
+        results_path = f"{FRAMEWORK_PATH}.DQ_RULE_RESULTS"
+        incr_ids = [int(rc["RULE_CONFIG_ID"]) for rc in rule_configs if rc.get("RUN_MODE") == "INCREMENTAL"]
+        full_ids = [int(rc["RULE_CONFIG_ID"]) for rc in rule_configs if rc.get("RUN_MODE") != "INCREMENTAL"]
+        if full_ids:
+            session.sql(f"UPDATE {results_path} SET RUN_MODE = ''FULL'' WHERE DATASET_RUN_ID = ? AND RULE_CONFIG_ID IN ({'', ''.join(map(str, full_ids))})",
+                        params=[int(run_id)]).collect()
+        if incr_ids:
+            session.sql(f"UPDATE {results_path} SET RUN_MODE = ''INCREMENTAL'', WINDOW_START = TRY_TO_TIMESTAMP_NTZ(?), WINDOW_END = TRY_TO_TIMESTAMP_NTZ(?), NO_NEW_ROWS = FALSE "
+                        f"WHERE DATASET_RUN_ID = ? AND RULE_CONFIG_ID IN ({'', ''.join(map(str, incr_ids))})",
+                        params=[_fmt_ts(window_start), _fmt_ts(window_end), int(run_id)]).collect()
+        for rc in skipped_rules:
+            session.sql(
+                f"INSERT INTO {results_path} (DATASET_RUN_ID, DATASET_ID, RULE_CONFIG_ID, EXPECTATION_ID, RUN_NAME, RUN_TIMESTAMP, "
+                f"DATASET_NAME, EXPECTATION_NAME, IS_SUCCESS, DIMENSION, ELEMENT_COUNT, MISSING_COUNT, UNEXPECTED_COUNT, "
+                f"UNEXPECTED_PERCENT, DETAILS, RUN_MODE, WINDOW_START, WINDOW_END, NO_NEW_ROWS) "
+                f"SELECT ?, ?, ?, TRY_TO_NUMBER(?), ?, CURRENT_TIMESTAMP(), ?, ?, TRUE, ?, 0, 0, 0, 0, PARSE_JSON(?), "
+                f"''INCREMENTAL'', TRY_TO_TIMESTAMP_NTZ(?), TRY_TO_TIMESTAMP_NTZ(?), TRUE",
+                params=[int(run_id), int(rc["DATASET_ID"]), int(rc["RULE_CONFIG_ID"]), str(rc["EXPECTATION_ID"]), rc["RUN_NAME"],
+                        rc["DATASET_NAME"], rc["EXPECTATION_NAME"], rc["DIMENSION"],
+                        json.dumps({"no_new_rows": True, "incr_col": incr_col}),
+                        _fmt_ts(window_start), _fmt_ts(window_end)]).collect()
+        if incr_ids or full_ids or skipped_rules:
+            master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagged {len(incr_ids)} incremental, {len(full_ids)} full and {len(skipped_rules)} no-new-rows result(s)", step_start_time, datetime.datetime.now(), "COMPLETED", None))
+    except Exception as e:
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagging results with run scope failed: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
 
     # =========================================================================
     # DATASET-LEVEL CONSOLIDATED FILE GENERATION 
@@ -595,7 +751,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     else:
         final_status = "SUCCESS"
         
-    success_percent = (success_count * 100.0) / total_rules if total_rules > 0 else 0
+    success_percent = (success_count * 100.0) / total_rules if total_rules > 0 else (100 if skipped_rules else 0)
     
     try:
         log_and_return(session, config, master_audit_logs, 0)
@@ -607,8 +763,9 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         
         final_insert_sql = f"""
             INSERT INTO {run_log_table_path} 
-            (DATASET_RUN_ID, DATASET_ID, RUN_TIME, EVALUATED_EXPECTATIONS, SUCCESSFULL_EXPECTATIONS, UNSUCCESSFULL_EXPECTATIONS, ERROR_EXPECTATIONS, RUN_STATUS, CREATED_BY, SUCCESS_PERCENT, CREATED_TIMESTAMP, FAILURE_FILE, SOURCE_SQL, FAILURE_VIEW, RUN_SCOPE) 
-            VALUES ({run_id}, {P_DATASET_ID}, {run_time_seconds}, {total_rules}, {success_count}, {failure_count}, {error_count}, ''{final_status}'', ''{session.get_current_user()}'', {success_percent}, ''{master_start_time}'',{final_file_name},{format_for_sql(source_sql_text, is_string=True)},{format_for_sql(failure_view_name, is_string=True)},''{run_scope}'')
+            (DATASET_RUN_ID, DATASET_ID, RUN_TIME, EVALUATED_EXPECTATIONS, SUCCESSFULL_EXPECTATIONS, UNSUCCESSFULL_EXPECTATIONS, ERROR_EXPECTATIONS, RUN_STATUS, CREATED_BY, SUCCESS_PERCENT, CREATED_TIMESTAMP, FAILURE_FILE, SOURCE_SQL, FAILURE_VIEW, RUN_SCOPE, RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW, RULES_SKIPPED, MAX_VALIDATED_TIMESTAMP) 
+            VALUES ({run_id}, {P_DATASET_ID}, {run_time_seconds}, {total_rules}, {success_count}, {failure_count}, {error_count}, ''{final_status}'', ''{session.get_current_user()}'', {success_percent}, ''{master_start_time}'',{final_file_name},{format_for_sql(source_sql_text, is_string=True)},{format_for_sql(failure_view_name, is_string=True)},''{run_scope}'',
+                    {format_for_sql(run_mode, is_string=True)}, {format_for_sql(window_start)}, {format_for_sql(window_end)}, {format_for_sql(rows_in_window)}, {len(skipped_rules)}, {format_for_sql(window_end if dataset_incremental else None)})
         """
         session.sql(final_insert_sql).collect()
     except Exception as e:
@@ -617,6 +774,43 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
             log_and_return(session, config, master_audit_logs, 0)
         except Exception as retry_err:
             session.sql(f"INSERT INTO {FRAMEWORK_PATH}.DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, STEP_NAME, SUB_STEP, STEP_DESCRIPTION, STEP_START_TIMESTAMP, STEP_END_TIMESTAMP, STEP_STATUS, ERROR_MESSAGE) VALUES ({run_id}, ''EXECUTE_DQ_RULES_MASTER'', ''FINAL_LOG_RETRY'', ''Audit log flush failed on retry'', CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), ''FAILED'', ''{str(retry_err)[:200]}'')").collect()
+
+    # =========================================================================
+    # WATERMARK (V1.8.0): advance only when the run completed without execution errors.
+    # Rule failures still advance it - their rows are already in DQ_ERRORS; a FULL run re-checks everything.
+    # =========================================================================
+    if update_watermark:
+        wm_logs = []
+        step_start_time = datetime.datetime.now()
+        if final_status == "ERROR":
+            wm_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "WATERMARK_UPDATE", "Run ended in ERROR: watermark not moved", step_start_time, datetime.datetime.now(), "SKIPPED", None))
+        else:
+            try:
+                session.sql(f"""
+                    MERGE INTO {FRAMEWORK_PATH}.DQ_DATASET_WATERMARK t
+                    USING (SELECT ?::NUMBER AS DATASET_ID, ?::VARCHAR AS INCR_COLUMN, TRY_TO_TIMESTAMP_NTZ(?) AS WM,
+                                  ?::NUMBER AS RUN_ID, ?::VARCHAR AS MODE) s
+                    ON t.DATASET_ID = s.DATASET_ID
+                    WHEN MATCHED THEN UPDATE SET
+                        WATERMARK_VALUE  = IFF(s.MODE = ''INCREMENTAL'' AND UPPER(t.INCR_COLUMN) = UPPER(s.INCR_COLUMN),
+                                               GREATEST(COALESCE(t.WATERMARK_VALUE, s.WM), s.WM), s.WM),
+                        INCR_COLUMN      = s.INCR_COLUMN,
+                        LAST_RUN_ID      = s.RUN_ID,
+                        LAST_RUN_MODE    = s.MODE,
+                        LAST_FULL_RUN_AT = IFF(s.MODE = ''FULL'', CURRENT_TIMESTAMP()::TIMESTAMP_NTZ, t.LAST_FULL_RUN_AT),
+                        UPDATED_BY       = CURRENT_USER(),
+                        UPDATED_AT       = CURRENT_TIMESTAMP()
+                    WHEN NOT MATCHED THEN INSERT (DATASET_ID, INCR_COLUMN, WATERMARK_VALUE, LAST_RUN_ID, LAST_RUN_MODE, LAST_FULL_RUN_AT)
+                        VALUES (s.DATASET_ID, s.INCR_COLUMN, s.WM, s.RUN_ID, s.MODE,
+                                IFF(s.MODE = ''FULL'', CURRENT_TIMESTAMP()::TIMESTAMP_NTZ, NULL))
+                """, params=[int(P_DATASET_ID), incr_col, _fmt_ts(window_end), int(run_id), run_mode]).collect()
+                wm_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "WATERMARK_UPDATE", f"Watermark on {incr_col} set to {_fmt_ts(window_end)} ({run_mode} run)", step_start_time, datetime.datetime.now(), "COMPLETED", None))
+            except Exception as e:
+                wm_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "WATERMARK_UPDATE", f"Watermark update failed: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "FAILED", str(e)[:500]))
+        try:
+            log_and_return(session, config, wm_logs, 0)
+        except Exception:
+            pass
 
     # Final Return Code Logic
     if error_count > 0 or file_generation_error: 
