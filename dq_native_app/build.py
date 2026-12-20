@@ -61,8 +61,8 @@ STREAMLIT_PATCHES = [
      "from pages.schedules import page as schedules_page\nfrom pages.cost import page as cost_page\n"),
     ("streamlit_app.py", r'    "\u23f0 Schedules": schedules_page,' + "\n}",
      r'    "\u23f0 Schedules": schedules_page,' + "\n" + r'    "\U0001f4b0 Cost": cost_page,' + "\n}"),
-    ("streamlit_app.py", r'    ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),' + "\n]",
-     r'    ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),' + "\n"
+    ("streamlit_app.py", r'    ("Results", ["\U0001f4ca Results", "\U0001f9fe Error Records", "\U0001f504 Reconciliation"]),' + "\n]",
+     r'    ("Results", ["\U0001f4ca Results", "\U0001f9fe Error Records", "\U0001f504 Reconciliation"]),' + "\n"
      + r'    ("Observability", ["\U0001f4b0 Cost"]),' + "\n]"),
 ]
 

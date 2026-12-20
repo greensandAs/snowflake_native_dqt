@@ -127,8 +127,28 @@ def load_error_records(dataset_name, run_id, rule_id, limit=ERROR_RECORD_LIMIT):
         df = session.sql(sql, params=[int(run_id), int(rule_id)]).to_pandas()
     except Exception as e:
         return pd.DataFrame(), str(e).splitlines()[0][:300]
+    return _clean_records(df, keep_rule=False), None
+
+
+@st.cache_data(ttl=30)
+def load_run_error_records(dataset_name, run_id, limit=ERROR_RECORD_LIMIT):
+    """Stored failed rows of every rule in one run -> (DataFrame with RULE_CONFIG_ID first, error or None)."""
+    import pandas as pd
+    sql = (f"SELECT * FROM {failure_table(dataset_name)} WHERE DATASET_RUN_ID = ? "
+           f"ORDER BY RULE_CONFIG_ID, DQ_LOAD_TIMESTAMP LIMIT {int(limit)}")
+    try:
+        df = session.sql(sql, params=[int(run_id)]).to_pandas()
+    except Exception as e:
+        return pd.DataFrame(), str(e).splitlines()[0][:300]
+    return _clean_records(df, keep_rule=True), None
+
+
+def _clean_records(df, keep_rule):
+    """Hide audit columns; rows written only as DQ_RECORD (fallback capture after a schema change) are
+    expanded from the JSON."""
+    import pandas as pd
     if df.empty:
-        return df, None
+        return df
     src_cols = [c for c in df.columns if c not in _FAILURE_META and c != "DQ_RECORD"]
     if "DQ_RECORD" in df.columns:
         fallback = (df[src_cols].isna().all(axis=1) if src_cols else True) & df["DQ_RECORD"].notna()
@@ -142,7 +162,11 @@ def load_error_records(dataset_name, run_id, rule_id, limit=ERROR_RECORD_LIMIT):
                     df[c] = None
                 df.loc[fallback, c] = parsed[c]
         df = df.drop(columns=["DQ_RECORD"])
-    return df.drop(columns=[c for c in _FAILURE_META if c in df.columns]), None
+    drop = [c for c in _FAILURE_META if c in df.columns and not (keep_rule and c == "RULE_CONFIG_ID")]
+    df = df.drop(columns=drop)
+    if keep_rule:
+        df = df[["RULE_CONFIG_ID"] + [c for c in df.columns if c != "RULE_CONFIG_ID"]]
+    return df
 
 
 def error_records_sql(dataset_name, run_id, rule_id):

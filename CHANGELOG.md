@@ -3,6 +3,23 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — Error Records page (code only; not yet deployed)
+
+The error-records drill-down moved from Results (inline panel / dialog) to its own sidebar page, **Results › Error Records**.
+
+| File | Change |
+|---|---|
+| `app/pages/error_records.py` | **New.** Dataset, run and rule filters (rules that failed in the run, with captured counts, plus **All failed rules**). Single rule: the records panel from the previous entry. All failed rules: every stored record of the run with Rule / Expectation columns, KPIs, search, paging, CSV. Preselected from `st.session_state["er_ctx"]`; **Back to Results** returns to the same dataset and run |
+| `app/pages/results.py` | Panel and dialog removed. Selecting a rule, a card button, or **Open error records for all N failed rules** switches to Error Records with the context. Restores dataset / run on Back |
+| `app/shared/db.py` | `load_run_error_records()` for all rules of a run; shared `_clean_records()` |
+| `app/streamlit_app.py`, `app/snowflake.yml` | Page registered in `PAGE_MAP` and the Results nav group; `pages/error_records.py` added to `artifacts` |
+| `dq_native_app/build.py` | Results nav-line patch updated for the new entry (the build matches that line exactly); rebuilt |
+| `README.md` | App pages table |
+
+**Verified locally (Streamlit `AppTest`, stubbed session):** preselected rule 80311 shows its 2 rows with `CUSTOMER_ID` first; All failed rules shows 3 rows from 2 rules; Back sets Results with dataset 8031 / run 7. No exceptions. Files parse; `build.py` passes.
+
+**Not verified:** the app was not opened in Snowflake. Deploy with `deploy.py --phase streamlit` then `--phase grants`.
+
 ## 2026-12-20 — Results: drill down from a rule to its error records (code only; not yet deployed)
 
 Results showed only counts; the failed rows stored in `DQ_ERRORS.<DATASET>_DQ_FAILURE` were not visible in the app. App change only, no DDL or procedure change.

@@ -541,13 +541,14 @@ link opens to a permission error.
 | **Jobs** | Project-level (batch) and Dataset-level execution with pre-flight checks (incl. schema drift), scope selection (all/selected/retry-failed), run mode (AUTO/FULL/INCREMENTAL) |
 | **Rules / Recommend** | Configure rules; profile a dataset and review AI-recommended rules |
 | **Library / Reuse** | Save rule sets as templates and apply them to other datasets with column mapping |
-| **Rule Results** | Pass/fail metrics, dimension and severity breakdowns, rule-level detail with a **Captured** count. Select a rule (or **View N error records** on Failures Only) to see its stored error records for that run, with the rule column highlighted, search, CSV download and the SQL used; `unexpected_rows` shows and can run its stored query |
+| **Rule Results** | Pass/fail metrics, dimension and severity breakdowns, rule-level detail with a **Captured** count. Selecting a rule (or **View N error records** on Failures Only) opens **Error Records** |
+| **Error Records** | Failed rows stored for a dataset / run / rule, or for **All failed rules** of a run: rule column highlighted, search, CSV download, the SQL used, and why a rule has no rows; `unexpected_rows` shows and can run its stored query. **Back to Results** keeps the run |
 | **Reconciliation** | SCD2 cross-layer validation display |
 | **Schedules** | Snowflake Task schedules and schema-drift email alerts |
 
 ### Error records drill-down
 
-Results reads the failed rows straight from `DQ_ERRORS.<DATASET>_DQ_FAILURE` (filtered by `DATASET_RUN_ID` and `RULE_CONFIG_ID`); nothing extra is stored.
+The **Error Records** page (opened from Results or the sidebar) reads the failed rows straight from `DQ_ERRORS.<DATASET>_DQ_FAILURE` (filtered by `DATASET_RUN_ID` and `RULE_CONFIG_ID`); nothing extra is stored.
 
 - **Captured** may be lower than **Unexpected** when `failed_row_count` caps capture; the panel says so. At most 1,000 rows are loaded per view (the CSV has the same rows).
 - Rows stored only as `DQ_RECORD` (fallback capture after a schema change) are expanded from the JSON.

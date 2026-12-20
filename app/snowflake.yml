@@ -31,6 +31,7 @@ mixins:
       - pages/rules.py
       - pages/jobs.py
       - pages/results.py
+      - pages/error_records.py
       - pages/reconciliation.py
       - pages/schedules.py
       - pages/recommend.py
