@@ -10,7 +10,7 @@ DELETE FROM DQ_FRAMEWORK.METADATA.DQ_JOB_EXEC_CONFIG;
 INSERT INTO DQ_FRAMEWORK.METADATA.DQ_JOB_EXEC_CONFIG (DQ_DB_NAME, DQ_SCHEMA_NAME, SAMPLE_ROWS_CNT, SUCCESS_CODE, FAILED_CODE, EXECUTION_ERROR, CREATED_AT, UPDATED_AT) VALUES
     ('DQ_FRAMEWORK', 'METADATA', 'ALL', '200', '300', '400', '2026-06-15 04:17:18.703000', '2026-06-15 04:46:43.105000');
 
--- DQ_EXPECTATION_MASTER (26 rows)
+-- DQ_EXPECTATION_MASTER (27 rows)
 DELETE FROM DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_MASTER;
 INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_MASTER (EXPECTATION_ID, VALIDATION_NAME, DESCRIPTION, DIMENSION, IS_ACTIVE, CHECK_TYPE, SUB_DIMENSION, INSTRUCTION_TEXT, DQ_ENGINE, EXPECTED_DATATYPE, CHECK_LEVEL) VALUES
     (1, 'expect_column_values_to_be_null', 'Expect the column values to be null.', 'COMPLETENESS', 'Y', 'NULL_CHECK', 'Completeness', 'Please provide the column name and      optionally a value for "mostly" (a float between 0 and 1) to specify the fraction of values expected to be null.', 'SQL', 'ALL', 'ROW'),
@@ -38,56 +38,58 @@ INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_MASTER (EXPECTATION_ID, VALIDAT
     (23, 'expect_column_unique_value_count_to_be_between', 'Expect the number of unique values to be between a minimum value and a maximum value.', 'UNIQUENESS', 'Y', 'UNIQUE_COUNT_RANGE', 'Uniqueness Distribution', 'Provide min and max count for unique values. Example: 10, 100', 'SQL', 'ALL', 'AGGREGATE'),
     (24, 'expect_column_values_to_be_unique', 'Expect each column value to be unique', 'UNIQUENESS', 'Y', 'UNIQUENESS_CHECK', 'Uniqueness Check', 'Please provide column name and optionally a value for "mostly" (float between 0 and 1) to specify the fraction of values expected to be unique.', 'SQL', 'ALL', 'ROW'),
     (25, 'unexpected_rows_expectation', 'Expectation will fail validation if the query returns one or more rows. The WHERE clause defines the fail criteria', 'SQL', 'Y', 'CUSTOM_RULE', 'Business Rule', 'Provide the full SQL query to identify failing rows.', 'SQL', NULL, 'ROW'),
-    (26, 'expect_table_row_count_to_equal_source_file', 'Expect the CORE table row count to equal the source-file record count recorded in the audit-control table', 'VOLUME', 'Y', 'SOURCE_FILE_COUNT_MATCH', 'Source File Count Match', 'Optionally provide audit_control_table, sync_level, and target_table in KWARGS. Defaults to PRISM_META_PROD.META.AUDIT_CONTROL / SOURCE_TO_CORE.', 'SQL', NULL, 'TABLE');
+    (26, 'expect_table_row_count_to_equal_source_file', 'Expect the CORE table row count to equal the source-file record count recorded in the audit-control table', 'VOLUME', 'Y', 'SOURCE_FILE_COUNT_MATCH', 'Source File Count Match', 'Optionally provide audit_control_table, sync_level, and target_table in KWARGS. Defaults to PRISM_META_PROD.META.AUDIT_CONTROL / SOURCE_TO_CORE.', 'SQL', NULL, 'TABLE'),
+    (27, 'expect_column_values_to_be_in_given_format', 'Expect non-blank column values to be dates or timestamps in the given format', 'VALIDITY', 'Y', 'DATE_FORMAT_CHECK', 'Format Check', 'Provide the column and a Snowflake date/time format, e.g. YYYY-MM-DD or DD/MM/YYYY HH24:MI:SS. Blank values are not checked.', 'SQL', 'ALL', 'ROW');
 
--- DQ_EXPECTATION_HANDLER_MAPPING (45 rows)
+-- DQ_EXPECTATION_HANDLER_MAPPING (45 rows). V1.10: 40 checks (HANDLER_VERSION v2.0) run in SP_DQ_CHECK_ENGINE;
+-- rollback = set SP_NAME back to the per-check procedure (still deployed) and HANDLER_VERSION to v1.0
 DELETE FROM DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_HANDLER_MAPPING;
 INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_HANDLER_MAPPING (CHECK_TYPE, EXPECTATION_TYPE, SP_NAME, HANDLER_VERSION, IS_ACTIVE, CREATED_AT, UPDATED_AT) VALUES
-    ('COLUMN_COUNT_EQUAL_CHECK', 'expect_table_column_count_to_equal', 'SP_TABLE_COLUMN_COUNT_EQUAL_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('COLUMN_COUNT_RANGE_CHECK', 'expect_table_column_count_to_be_between', 'SP_TABLE_COLUMN_COUNT_BETWEEN_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('COLUMN_DISTINCT_VALUES_TO_CONTAIN_SET', 'expect_column_distinct_values_to_contain_set', 'SP_COLUMN_DISTINCT_VALUES_TO_CONTAIN_SET', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('COLUMN_EXISTS_CHECK', 'expect_column_to_exist', 'SP_COLUMN_TO_EXIST_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('COLUMN_PAIR_EQUAL_CHECK', 'expect_column_pair_values_to_be_equal', 'SP_COLUMN_PAIR_EQUAL_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('COLUMN_PAIR_IN_SET_CHECK', 'expect_column_pair_values_to_be_in_set', 'SP_COLUMN_PAIR_IN_SET_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('COLUMN_VALUE_Z_SCORES_TO_BE_LESS_THAN', 'expect_column_value_z_scores_to_be_less_than', 'SP_ZSCORE_LESS_THAN_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('COMMON_VALUE_IN_SET', 'expect_column_most_common_value_to_be_in_set', 'SP_MOST_COMMON_VALUE_IN_SET_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('COLUMN_COUNT_EQUAL_CHECK', 'expect_table_column_count_to_equal', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('COLUMN_COUNT_RANGE_CHECK', 'expect_table_column_count_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('COLUMN_DISTINCT_VALUES_TO_CONTAIN_SET', 'expect_column_distinct_values_to_contain_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('COLUMN_EXISTS_CHECK', 'expect_column_to_exist', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('COLUMN_PAIR_EQUAL_CHECK', 'expect_column_pair_values_to_be_equal', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('COLUMN_PAIR_IN_SET_CHECK', 'expect_column_pair_values_to_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('COLUMN_VALUE_Z_SCORES_TO_BE_LESS_THAN', 'expect_column_value_z_scores_to_be_less_than', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('COMMON_VALUE_IN_SET', 'expect_column_most_common_value_to_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
     ('COMPOUND_COLUMNS_TO_BE_UNIQUE', 'expect_compound_columns_to_be_unique', 'SP_COMPOUND_COLUMNS_UNIQUE_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
     ('CUSTOM_SQL_CHECK', 'unexpected_rows_expectation', 'SP_UNEXPECTED_ROWS_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('DATA_TYPE_CHECK', 'expect_column_values_to_be_of_type', 'SP_DATA_TYPE_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('DATE_FORMAT_CHECK', 'expect_column_values_to_be_in_given_format', 'SP_DATE_FORMAT_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('DISTINCT_IN_SET_CHECK', 'expect_column_distinct_values_to_be_in_set', 'SP_DISTINCT_VALUES_IN_SET_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('DISTINCT_VALUES_EQUAL_SET_CHECK', 'expect_column_distinct_values_to_equal_set', 'SP_DISTINCT_VALUES_EQUAL_SET_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('FRESHNESS_CHECK', 'expect_column_values_to_be_recent', 'SP_FRESHNESS_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('MAX_RANGE_CHECK', 'expect_column_max_to_be_between', 'SP_MAX_VALUE_BETWEEN_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('MEAN_RANGE_CHECK', 'expect_column_mean_to_be_between', 'SP_MEAN_RANGE_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('MEDIAN_RANGE_CHECK', 'expect_column_median_to_be_between', 'SP_MEDIAN_RANGE_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('MIN_RANGE_CHECK', 'expect_column_min_to_be_between', 'SP_MIN_VALUE_BETWEEN_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('MULTI_COL_SUM_CHECK', 'expect_multicolumn_sum_to_equal', 'SP_MULTICOLUMN_SUM_EQUAL_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('NOT_NULL_CHECK', 'expect_column_values_to_not_be_null', 'SP_NOT_NULL_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('NULL_ONLY_CHECK', 'expect_column_values_to_be_null', 'SP_NULL_ONLY_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('PAIR_VALUES_A_GREATER_THAN_B', 'expect_column_pair_values_a_to_be_greater_than_b', 'SP_COLUMN_PAIR_A_GREATER_THAN_B', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('PROPORTIONAL_NULL_CHECK', 'expect_column_proportion_of_non_null_value_to_be_between', 'SP_PROPORTION_NON_NULL_BETWEEN_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('PROPORTION_UNIQUE_VALUE_BETWEEN_CHECK', 'expect_column_proportion_of_unique_values_to_be_between', 'SP_PROPORTION_UNIQUE_VALUE_BETWEEN_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('RANGE_VALUE_CHECK', 'expect_column_values_to_be_between', 'SP_RANGE_VALUE_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('REGEX_MATCH_CHECK', 'expect_column_values_to_match_regex', 'SP_REGEX_MATCH_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('REGEX_MATCH_LIST_CHECK', 'expect_column_values_to_match_like_pattern_list', 'SP_REGEX_MATCH_LIST_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('REGEX_NOT_MATCH_CHECK', 'expect_column_values_to_not_match_regex', 'SP_REGEX_NOT_MATCH_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('REGEX_NOT_MATCH_LIST_CHECK', 'expect_column_values_to_not_match_regex_list', 'SP_REGEX_NOT_MATCH_LIST_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('DATA_TYPE_CHECK', 'expect_column_values_to_be_of_type', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('DATE_FORMAT_CHECK', 'expect_column_values_to_be_in_given_format', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('DISTINCT_IN_SET_CHECK', 'expect_column_distinct_values_to_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('DISTINCT_VALUES_EQUAL_SET_CHECK', 'expect_column_distinct_values_to_equal_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('FRESHNESS_CHECK', 'expect_column_values_to_be_recent', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('MAX_RANGE_CHECK', 'expect_column_max_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('MEAN_RANGE_CHECK', 'expect_column_mean_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('MEDIAN_RANGE_CHECK', 'expect_column_median_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('MIN_RANGE_CHECK', 'expect_column_min_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('MULTI_COL_SUM_CHECK', 'expect_multicolumn_sum_to_equal', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('NOT_NULL_CHECK', 'expect_column_values_to_not_be_null', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('NULL_ONLY_CHECK', 'expect_column_values_to_be_null', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('PAIR_VALUES_A_GREATER_THAN_B', 'expect_column_pair_values_a_to_be_greater_than_b', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('PROPORTIONAL_NULL_CHECK', 'expect_column_proportion_of_non_null_value_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('PROPORTION_UNIQUE_VALUE_BETWEEN_CHECK', 'expect_column_proportion_of_unique_values_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('RANGE_VALUE_CHECK', 'expect_column_values_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('REGEX_MATCH_CHECK', 'expect_column_values_to_match_regex', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('REGEX_MATCH_LIST_CHECK', 'expect_column_values_to_match_like_pattern_list', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('REGEX_NOT_MATCH_CHECK', 'expect_column_values_to_not_match_regex', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('REGEX_NOT_MATCH_LIST_CHECK', 'expect_column_values_to_not_match_regex_list', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
     ('SOURCE_FILE_COUNT_MATCH', 'expect_table_row_count_to_equal_source_file', 'SP_TABLE_ROW_COUNT_EQUAL_SOURCE_FILE_CHECK', 'v1.0', TRUE, '2026-06-21 01:48:56.521000', '2026-06-21 01:48:56.521000'),
-    ('STDEV_RANGE_CHECK', 'expect_column_stdev_to_be_between', 'SP_STDEV_VALUE_BETWEEN_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('SUM_RANGE_CHECK', 'expect_column_sum_to_be_between', 'SP_SUM_RANGE_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('TABLE_COLUMNS_MATCH_ORDERED_LIST_CHECK', 'expect_table_columns_to_match_ordered_list', 'SP_TABLE_COLUMNS_MATCH_ORDERED_LIST_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('TABLE_COLUMNS_MATCH_SET_CHECK', 'expect_table_columns_to_match_set', 'SP_TABLE_COLUMNS_MATCH_SET_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('TABLE_ROW_COUNT_CHECK', 'expect_table_row_count_to_be_between', 'SP_TABLE_ROW_COUNT_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('STDEV_RANGE_CHECK', 'expect_column_stdev_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('SUM_RANGE_CHECK', 'expect_column_sum_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('TABLE_COLUMNS_MATCH_ORDERED_LIST_CHECK', 'expect_table_columns_to_match_ordered_list', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('TABLE_COLUMNS_MATCH_SET_CHECK', 'expect_table_columns_to_match_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('TABLE_ROW_COUNT_CHECK', 'expect_table_row_count_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
     ('TABLE_ROW_COUNT_CMP_CHECK', 'expect_table_row_count_to_equal_other_table', 'SP_TABLE_ROW_COUNT_EQUAL_OTHER_TABLE_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('TABLE_ROW_COUNT_EQUAL_CHECK', 'expect_table_row_count_to_equal', 'SP_TABLE_ROW_COUNT_EQUAL_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('TABLE_ROW_COUNT_EQUAL_CHECK', 'expect_table_row_count_to_equal', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
     ('UNIQUENESS_CHECK', 'expect_column_values_to_be_unique', 'SP_UNIQUENESS_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('UNIQUE_VALUES_WITHIN_RECORD_CHECK', 'expect_select_column_values_to_be_unique_within_record', 'SP_UNIQUE_VALUES_WITHIN_RECORD_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('UNIQUE_VALUE_COUNT_BETWEEN_CHECK', 'expect_column_unique_value_count_to_be_between', 'SP_UNIQUE_VALUE_COUNT_BETWEEN_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('VALUE_IN_SET_CHECK', 'expect_column_values_to_be_in_set', 'SP_VALUE_IN_SET_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('VALUE_LENGTH_EQUAL_CHECK', 'expect_column_value_lengths_to_equal', 'SP_VALUE_LENGTH_EQUAL_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('VALUE_LENGTH_RANGE_CHECK', 'expect_column_value_lengths_to_be_between', 'SP_VALUE_LENGTH_BETWEEN_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
-    ('VALUE_NOT_IN_CHECK', 'expect_column_values_to_not_be_in_set', 'SP_VALUE_NOT_IN_SET_CHECK', 'v1.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000');
+    ('UNIQUE_VALUES_WITHIN_RECORD_CHECK', 'expect_select_column_values_to_be_unique_within_record', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('UNIQUE_VALUE_COUNT_BETWEEN_CHECK', 'expect_column_unique_value_count_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('VALUE_IN_SET_CHECK', 'expect_column_values_to_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('VALUE_LENGTH_EQUAL_CHECK', 'expect_column_value_lengths_to_equal', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('VALUE_LENGTH_RANGE_CHECK', 'expect_column_value_lengths_to_be_between', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000'),
+    ('VALUE_NOT_IN_CHECK', 'expect_column_values_to_not_be_in_set', 'SP_DQ_CHECK_ENGINE', 'v2.0', TRUE, '2026-06-15 04:17:20.862000', '2026-06-15 04:17:20.862000');
 
 -- DQ_EXPECTATION_ARGUMENTS (100 rows)
 DELETE FROM DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_ARGUMENTS;
@@ -191,4 +193,8 @@ INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_ARGUMENTS (EXPECTATION_ARG_ID, 
     (219, 4, 'expect_table_row_count_to_equal_other_table', 'source_table', 'str', 'SOURCE (core) table (exclude the rule''s own table)', TRUE, NULL, 'e.g. MDM_PRODUCT'),
     (220, 26, 'expect_table_row_count_to_equal_source_file', 'audit_control_table', 'str', 'Fully qualified audit control table', FALSE, 'PRISM_META_PROD.META.AUDIT_CONTROL', 'PRISM_META_PROD.META.AUDIT_CONTROL'),
     (221, 26, 'expect_table_row_count_to_equal_source_file', 'sync_level', 'str', 'Sync level filter value', FALSE, 'SOURCE_TO_CORE', 'SOURCE_TO_CORE'),
-    (222, 26, 'expect_table_row_count_to_equal_source_file', 'target_table', 'str', 'Target table override (defaults to dataset table)', FALSE, 'None', 'MY_DB.MY_SCHEMA.MY_TABLE');
+    (222, 26, 'expect_table_row_count_to_equal_source_file', 'target_table', 'str', 'Target table override (defaults to dataset table)', FALSE, 'None', 'MY_DB.MY_SCHEMA.MY_TABLE'),
+    (223, 27, 'expect_column_values_to_be_in_given_format', 'column', 'str', 'The column name', TRUE, NULL, 'order_date'),
+    (224, 27, 'expect_column_values_to_be_in_given_format', 'format', 'str', 'Snowflake date/time format the values must parse with (TRY_TO_TIMESTAMP)', TRUE, NULL, 'YYYY-MM-DD'),
+    (225, 27, 'expect_column_values_to_be_in_given_format', 'mostly', 'number or None', 'Successful if at least `mostly` fraction of values match the Expectation. Default 1.', FALSE, NULL, '1.0'),
+    (226, 27, 'expect_column_values_to_be_in_given_format', 'failed_row_count', 'int or None', 'Maximum failed rows to store. Default all.', FALSE, NULL, '100');

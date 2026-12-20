@@ -3,6 +3,58 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — Check engine covers families B–D: 40 of 45 checks in one procedure (code only; not yet deployed)
+
+Extends the row-check engine (entry below) and renames it **`SP_DQ_ROW_CHECK` → `SP_DQ_CHECK_ENGINE`** (`procedures/R__sp_dq_check_engine.sql`; the old name was never deployed, so there is no wrapper).
+
+| Change | Detail |
+|---|---|
+| Builder kinds | Row (failure condition), aggregate (metric expressions in the same scan, evaluated in Python), aggregate with follow-up query (mode, distinct sets), two-pass (z-score), schema (evaluated from the zero-row `DESCRIBE`, no data scan) |
+| Moved to the engine (23) | min, max, mean, median, stdev, sum, unique value count, proportion non-null, proportion unique, most common value in set, distinct values in / contain / equal set, z-score, values recent, values of type, row count between / equal, column exists, column count between / equal, columns to match set / ordered list |
+| Kept as handlers (5) | uniqueness, compound uniqueness, `unexpected_rows`, row count = source file, row count = other table (an SCD reconciliation, ~400 lines) |
+| `R__sp_unexpected_rows_check.sql` | Dataset names are replaced only after `FROM` / `JOIN`, so a column or string literal with the same name as a dataset is no longer rewritten |
+| `R__execute_dq_rules_master.sql` | Engine name constant only |
+| `V1.1.0__seed_metadata.sql` | 40 mapping rows → `SP_DQ_CHECK_ENGINE` / `v2.0` |
+| `README.md` | *Check engine* section replaces *Row-check engine* |
+| `dq_native_app/` | Rebuilt |
+
+**Fixes that come with it** (old behaviour confirmed in Snowflake where noted):
+- Ordered-list check counted no mismatch when the table had extra or missing trailing columns (`IF (NULL != 'X')` is not true in Snowflake Scripting; confirmed). Now each such position is a mismatch.
+- Z-score and data-type checks on NUMBER columns used `TRY_CAST(<number> AS FLOAT)` / `TRY_CAST(<number> AS <type>)`, which Snowflake rejects (confirmed earlier); the engine parses the text form.
+- Aggregate checks on text columns called the undefined `KANJI_TO_NUMERIC`; now `TRY_TO_DOUBLE`.
+- `unexpected_rows` substitution, above.
+
+**Verified in `db06592`** (inline data, no objects created):
+- Metrics: min, max, mean, median, stdev, sum, distinct count, non-null count, row count and freshness (UTC and Asia/Kolkata) are identical to the old handlers' SQL; 14 pass/fail decisions, including strict bounds at the boundary, match the old rules.
+- Follow-up queries: modes and observed distinct values match the old queries; ties_okay and missing / extra value sets behave as before.
+- Z-score: pass 1 (mean 22, stddev 43.6) and pass 2 counts (double-sided and one-sided, non-numeric values) match.
+- Data type: row condition counts match for NUMBER, DATE, FLOAT; the type-compatibility matrix gives the old outcomes.
+- Schema: 15 of 17 cases match; the 2 differences are the ordered-list fix.
+- A mixed scan (row + 2 aggregates + row count) and the new `unexpected_rows` pattern ran and returned the expected values.
+- Python bodies parse, quotes balanced, `build.py` passes.
+
+**Not verified:** the procedures were not deployed or called. Deploy with `--phase seed` and `--phase procedures`, then run `demo/03`, `demo/07`, `demo/08` and `demo/09`.
+
+## 2026-12-20 — Row-check engine: 17 row-level checks in one procedure, one scan per dataset (code only; not yet deployed)
+
+**Problem:** 44 handlers repeated the same config load, rule parsing, ~22 single-row audit writes, result insert, failure-table create (the parallel race) and capture code; 62% of handler lines were duplicated. Each row rule scanned the source on its own. `expect_column_values_to_be_in_given_format` was mapped to `SP_DATE_FORMAT_CHECK`, which never existed.
+
+| File | Change |
+|---|---|
+| `procedures/R__sp_dq_row_check.sql` | **New** `SP_DQ_ROW_CHECK(RULES ARRAY)` (Python). Builders for 17 expectations reproduce the old failure conditions. One `COUNT_IF` scan for all rules in a call (chunks of 50); per-rule result rows with bound parameters; failed keys and rows as before; failure table created once per call; audit buffered into one insert; a broken rule is retried alone and marked ERROR without failing the others. Fills `MISSING_COUNT`, `OBSERVED_VALUE` and the top 20 failing values (`PARTIAL_UNEXPECTED_COUNTS`) consistently for every check |
+| `procedures/R__execute_dq_rules_master.sql` | Rules whose `SP_NAME` is `SP_DQ_ROW_CHECK` are sent as one call per scope group (full / incremental); results are counted like any handler. Other handlers unchanged. The rule payload now includes `VALIDATION_NAME` |
+| `ddl_dml/V1.1.0__seed_metadata.sql` | 17 mapping rows now `SP_DQ_ROW_CHECK` / `v2.0`. New expectation 27 `expect_column_values_to_be_in_given_format` (arguments `column`, `format`, `mostly`, `failed_row_count`), so it appears on the Rules page |
+| `README.md` | *Row-check engine* section |
+| `dq_native_app/` | Rebuilt |
+
+Old handler procedures are kept and still deployed (rollback = mapping row back to the old `SP_NAME`). No change to how rules are configured in the app.
+
+**Fixes that come with it:** numeric checks on text columns use `TRY_TO_DOUBLE` instead of the undefined `KANJI_TO_NUMERIC`; multicolumn sum on NUMBER columns no longer uses `TRY_CAST` (which Snowflake rejects for numbers); `expect_column_values_to_be_null` on numeric columns no longer fails on `COALESCE(<number>, '')`; date-format check works.
+
+**Verified in `db06592`** (inline data, no objects created): for 27 cases covering all 16 migrated checks (NULL/blank, strict bounds, quotes in set values, regex backslashes, match_on any/all, every ignore_row_if variant, JSON-string value_set), the engine's conditions give the same counts as the old handlers' conditions, including missing counts. The batched 5-rule scan, failing-value summary and failed-key queries the engine builds ran and returned the expected values. The engine and main procedure Python parse; no unpaired quotes; `build.py` passes.
+
+**Not verified:** the procedures were not deployed or called (no framework in this account). Run `demo/03`, `demo/07` and `demo/08` after deploying.
+
 ## 2026-12-20 — unexpected_rows: store the query for the failing rows instead of copying them (code only; not yet deployed)
 
 **Problem:** `SP_UNEXPECTED_ROWS_CHECK` copied whatever columns the custom query returned into the dataset's shared `DQ_ERRORS.<DATASET>_DQ_FAILURE` table. Join or aggregate queries added unrelated columns to the table the other rules use, and the handler's own `CREATE TABLE IF NOT EXISTS` raced with parallel rules.

@@ -111,6 +111,28 @@ The framework ships with **45 pre-built check types** (not-null, uniqueness, ran
 
 ---
 
+## Check engine (V1.10)
+
+40 of the 45 checks no longer have a procedure each. They run in **`SP_DQ_CHECK_ENGINE`** (`procedures/R__sp_dq_check_engine.sql`).
+Five keep their own handler: the two uniqueness checks (`NEW_VS_ALL` scope), `unexpected_rows`, the source-file count and
+the other-table count (an SCD reconciliation, not a plain count).
+
+| Kind | Checks | Cost per dataset |
+|---|---|---|
+| Row | not null, null, in / not in set, between, length between / equal, regex (4), pair equal / A > B / in set, multicolumn sum, unique within record, in given format, of type | `COUNT_IF(<fail>)` in the shared scan |
+| Aggregate | min, max, mean, median, stdev, sum, unique count, proportion non-null / unique, freshness, row count between / equal | metric expressions in the **same** scan |
+| Aggregate + follow-up | most common value in set, distinct values in / contain / equal set | one small grouped query per rule |
+| Two-pass | z-score | mean / stddev from the scan, then one extra scan shared by all z-score rules |
+| Schema | column exists, column count between / equal, columns match set / ordered list | none: uses the zero-row `DESCRIBE` |
+
+- **One call, one scan:** the main procedure sends all of a dataset's engine rules in one call per scope (full / incremental window). Groups above 50 rules are split.
+- **Same results:** each builder in `BUILDERS` reproduces the old handler's condition, metric and pass/fail rule (verified side by side on inline data). Results, failed keys (`DQ_FAILED_ROW_KEYS`), failed rows (`<DATASET>_DQ_FAILURE`, created once per call) and `mostly` / `ERROR_FLAG` / `failed_row_count` behave as before. Aggregate and schema checks capture no rows, as before.
+- **Fewer writes:** the audit steps for every rule in the call are written with one insert.
+- **Isolation:** a rule with bad arguments or a condition that does not compile is marked ERROR on its own; the others still run.
+- **Text columns in numeric checks** are parsed with `TRY_TO_DOUBLE` (the old handlers called the undefined `KANJI_TO_NUMERIC`, or `TRY_CAST(<number>)`, which Snowflake rejects).
+- **Adding a check:** write a builder (row: a failure condition; aggregate: metric expressions plus an `evaluate`; schema: an `evaluate` on the column list), add it to `BUILDERS` and map the expectation to `SP_DQ_CHECK_ENGINE` in `V1.1.0__seed_metadata.sql`.
+- **Rollback:** the old handler procedures are still deployed. Point a mapping row back to its old `SP_NAME` (`HANDLER_VERSION` `v1.0`).
+
 ## Available Check Types (45 handlers)
 
 | Category | Checks |

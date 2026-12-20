@@ -4,6 +4,7 @@
 --         when rules were skipped or the run was blocked by drift
 -- V1.9.1: a failed drift check blocks the run (409) unless DRIFT_POLICY = WARN
 -- V1.9.2: uniqueness rules default to scope NEW_VS_ALL in incremental runs (UNIQ_SCOPE in the rule payload)
+-- V1.10: rules mapped to SP_DQ_CHECK_ENGINE run as one engine call per scope group (one scan for row and aggregate rules)
 -- Co-authored with CoCo
 USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -121,6 +122,55 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                     "error_message": f"Error during call to {sp_name}: {str(e)}"
                 }
             }
+
+
+    # =========================================================================
+    # CHECK ENGINE (V1.10): rules mapped to SP_DQ_CHECK_ENGINE run as ONE call per scope group, so all row/aggregate
+    # rules on the dataset share one table scan (schema rules need none). Each rule gets its own code, counted like a handler result.
+    # =========================================================================
+    ROW_ENGINE = "SP_DQ_CHECK_ENGINE"
+
+    def run_row_engine(engine_rules):
+        groups = {}
+        for rc in engine_rules:
+            groups.setdefault(rc.get("RUN_MODE") or "FULL", []).append(rc)
+        jobs = []
+        for mode, grp in groups.items():
+            start_time = datetime.datetime.now()
+            rules_json = json.dumps(grp, default=str).replace("\\\\", "\\\\\\\\").replace("''", "\\\\''")
+            try:
+                job = session.sql(f"CALL {FRAMEWORK_PATH}.{ROW_ENGINE}(PARSE_JSON(''{rules_json}'')::ARRAY)").collect_nowait()
+                jobs.append((grp, job, start_time, None))
+            except Exception as e:
+                jobs.append((grp, None, start_time, str(e)[:500]))
+        out = []
+        for grp, job, start_time, err in jobs:
+            codes = {}
+            if job is not None:
+                try:
+                    rows = job.result()
+                    res = rows[0][0] if rows else None
+                    res = json.loads(res) if isinstance(res, str) else (res or {})
+                    codes = res.get("codes") or {}
+                    _cost_log("RULE", grp[0].get("DATASET_ID"), grp[0].get("DATASET_RUN_ID"), None, query_id=job.query_id)
+                except Exception as e:
+                    err = str(e)[:500]
+            end_time = datetime.datetime.now()
+            for rc in grp:
+                code = codes.get(str(rc.get("RULE_CONFIG_ID")), config.get("EXECUTION_ERROR", 400))
+                status = ("SUCCESS" if str(code) == str(config["SUCCESS_CODE"])
+                          else "FAILURE" if str(code) == str(config["FAILED_CODE"]) else "ERROR")
+                entry = {"rule_config_id": rc.get("RULE_CONFIG_ID"), "start_time": start_time, "end_time": end_time,
+                         "duration": (end_time - start_time).total_seconds()}
+                if status == "ERROR":
+                    entry["status"] = "ERROR"
+                    entry["error_message"] = err or f"{ROW_ENGINE} returned code {code}"
+                out.append({"status": status, "code": code, "audit_log": entry})
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "ROW_ENGINE",
+                                  f"{len(engine_rules)} row rule(s) in {len(groups)} engine call(s)",
+                                  jobs[0][2] if jobs else datetime.datetime.now(), datetime.datetime.now(),
+                                  "COMPLETED" if all(j[3] is None for j in jobs) else "WARNING", None))
+        return out
 
     def execute_rules_async(session, rule_configs, config, parallel_jobs):
         """
@@ -573,7 +623,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
             rule_scope = _rule_scope(rule)
             rule_entry = {
                 "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": "INCREMENTAL" if rule_scope == "NEW_VS_ALL" else rule_scope,
-                "UNIQ_SCOPE": rule_scope
+                "UNIQ_SCOPE": rule_scope, "VALIDATION_NAME": rule["VALIDATION_NAME"]
             }
             if int(rule["RULE_CONFIG_ID"]) in drift_skip_ids:
                 drift_skipped.append(rule_entry)
@@ -594,23 +644,33 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                 
             parallel_jobs = min(parallel_jobs, 30)
             
+            engine_rules = [rc for rc in rule_configs if str(rc.get("SP_NAME") or "").upper() == ROW_ENGINE]
+            handler_rules = [rc for rc in rule_configs if str(rc.get("SP_NAME") or "").upper() != ROW_ENGINE]
             try:
                 # Attempt async execution for true server-side parallelism.
                 # Each CALL runs in its own server-side execution context.
                 # Falls back to sequential if collect_nowait is unavailable.
-                results_from_parallel_execution = execute_rules_async(session, rule_configs, config, parallel_jobs)
+                results_from_parallel_execution = execute_rules_async(session, handler_rules, config, parallel_jobs)
             except (AttributeError, TypeError):
                 # Fallback: collect_nowait not available in this Snowpark version.
                 # Run sequentially — still safe and correct.
                 results_from_parallel_execution = []
-                for rc in rule_configs:
+                for rc in handler_rules:
                     results_from_parallel_execution.append(parallel_worker(session, rc, config))
             except Exception as e:
                 master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "PARALLEL_EXECUTION", f"Async execution failed, falling back to sequential: {str(e)}", step_start_time, datetime.datetime.now(), "WARNING", str(e)))
                 # Fallback to sequential on any unexpected error
                 results_from_parallel_execution = []
-                for rc in rule_configs:
+                for rc in handler_rules:
                     results_from_parallel_execution.append(parallel_worker(session, rc, config))
+            if engine_rules:
+                try:
+                    results_from_parallel_execution += run_row_engine(engine_rules)
+                except Exception as e:
+                    master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "ROW_ENGINE", f"Row engine failed: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "FAILED", str(e)[:500]))
+                    for rc in engine_rules:
+                        results_from_parallel_execution.append({"status": "ERROR", "code": config.get("EXECUTION_ERROR", 400),
+                            "audit_log": {"rule_config_id": rc.get("RULE_CONFIG_ID"), "status": "ERROR", "error_message": str(e)[:500]}})
 
             failed_rule_ids = []
             

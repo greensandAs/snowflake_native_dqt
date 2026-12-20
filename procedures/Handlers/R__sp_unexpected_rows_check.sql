@@ -1,5 +1,6 @@
 -- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- V1.9.3: failing rows are not copied; RESULTS:failed_rows_sql holds the query that returns them
+-- V1.10: dataset names are replaced only where they are a table reference (after FROM / JOIN)
 -- Co-authored with CoCo
 USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -161,10 +162,12 @@ BEGIN
             v_physical_source := REGEXP_SUBSTR(v_unexpected_rows_query, ''FROM\\\\s+([A-Za-z0-9_]+(\\\\.[A-Za-z0-9_]+)*)'', 1, 1, ''ie'', 1);
         ELSE
             FOR i IN 0 TO ARRAY_SIZE(v_mapping_array) - 1 DO
+                -- V1.10: only a table reference (right after FROM or JOIN) is replaced; columns and literals with the
+                -- same name as a dataset are left alone. The keyword is kept with the \\1 back-reference.
                 v_final_unexpected_query := REGEXP_REPLACE(
                     v_final_unexpected_query,
-                    ''\\\\b'' || v_mapping_array[i]:old::STRING || ''\\\\b'',
-                    v_mapping_array[i]:new::STRING,
+                    ''((FROM|JOIN)\\\\s+)'' || v_mapping_array[i]:old::STRING || ''\\\\b'',
+                    ''\\\\1'' || v_mapping_array[i]:new::STRING,
                     1, 0, ''i''
                 );
                 IF (UPPER(v_mapping_array[i]:old::STRING) = v_first_dataset_name) THEN
