@@ -2,6 +2,7 @@
 # Co-authored with CoCo
 
 import streamlit as st
+import html
 import json as json_lib
 import pandas as pd
 from shared.db import session, FQN
@@ -165,6 +166,11 @@ def page():
             elif _dr.get("status") in ("NO_DRIFT", "BASELINE_CREATED"):
                 st.markdown('<div class="preflight-item preflight-ok">\u2705  Source schema matches the baseline</div>',
                             unsafe_allow_html=True)
+            elif _dr.get("status") == "CHECK_FAILED":
+                _act = ("rules will still run (policy WARN)" if _dr.get("policy") == "WARN"
+                        else "the run will be blocked")
+                st.markdown(f'<div class="preflight-item preflight-fail">\U0001f6a8  Schema check failed: '
+                            f'{html.escape(str(_dr.get("error"))[:150])} \u2014 {_act}.</div>', unsafe_allow_html=True)
         except Exception as _e:
             st.markdown(f'<div class="preflight-item preflight-fail">\u2753  Schema check unavailable: '
                         f'{str(_e).splitlines()[0][:150]}</div>', unsafe_allow_html=True)

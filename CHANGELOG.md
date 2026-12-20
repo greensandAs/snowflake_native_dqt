@@ -3,6 +3,54 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — Uniqueness checks: one-pass aggregate and NEW_VS_ALL scope for incremental runs (code only; not yet deployed)
+
+**Problem:** both uniqueness handlers ran a window function (`COUNT() OVER` / `ROW_NUMBER() OVER (PARTITION BY key)`) over every row, repeated for counts, failed keys, failed rows and value counts. In incremental runs they defaulted to the whole table (cost of a full scan every run, old duplicates re-captured daily), and the `INCREMENTAL` scope missed a new row that duplicates an old one.
+
+| File | Change |
+|---|---|
+| `procedures/R__execute_dq_rules_master.sql` | New scope `NEW_VS_ALL`, the default for `expect_column_values_to_be_unique` and `expect_compound_columns_to_be_unique` in incremental runs (was FULL). Passed to handlers as `UNIQ_SCOPE`; results are tagged INCREMENTAL with the window; empty windows are `NO_NEW_ROWS`. `INCR_SCOPE = 'NEW_VS_ALL'` on another rule means INCREMENTAL |
+| `procedures/Handlers/R__sp_uniqueness_check.sql` | One key aggregate (`GROUP BY col`) for counts, value counts, failed keys and failed rows. `NEW_VS_ALL`: keys of the window counted across the whole table; reports window rows; captures the window rows and their older copies |
+| `procedures/Handlers/R__sp_compound_columns_unique_check.sql` | Same design with `GROUP BY cols`; `EQUAL_NULL` matching unless `ignore_row_if = ANY_VALUE_IS_MISSING`. The pre-V1.8 `IS_INCREMENTAL` / `LAST_VALIDATED_TIMESTAMP` filter removed. Failed rows/keys now include every copy of a duplicated key (before: copies after the first) |
+| `app/pages/rules.py` | Scope option "New rows vs whole table" and help text |
+| `demo/08_incremental_test.sql` | Step 10: rule 80117 (ROW_ID unique) with a new-vs-old duplicate, a new-vs-new pair and an old-only pair under NEW_VS_ALL, INCREMENTAL and FULL |
+| `README.md` | *Incremental checks*: uniqueness scopes, clustering / search optimization note |
+| `dq_native_app/` | Rebuilt |
+
+No DDL: `INCR_SCOPE` is VARCHAR(20). `DETAILS:uniqueness_scope` records the scope a result used.
+
+**Behaviour changes:** incremental runs no longer report duplicates whose copies are all old (full runs still do; set scope `FULL` to keep them on every run). Compound failure capture now stores every copy of a duplicated key.
+
+**Verified in `db06592`** (inline data, no objects created): the SQL the handlers now build was rebuilt in Python with the same concatenation and executed. FULL counts equal the old window-function logic (single: 11/5/3/6; compound: 9/0/4 for NEVER, 7/2/3 for ANY_VALUE_IS_MISSING). NEW_VS_ALL catches new-vs-old, new-vs-new and NULL-key duplicates and skips old-only ones; INCREMENTAL misses new-vs-old as expected. The procedures themselves were not deployed or called; the single-quoted bodies have no unpaired quotes and the main procedure Python parses.
+
+## 2026-12-20 — Schema drift: one alert per change, failing tasks, auto-accept INFO, fail-closed check (code only; not yet deployed or tested)
+
+Four gaps in the V1.9.0 drift handling of scheduled jobs:
+
+| Gap | Fix |
+|---|---|
+| A drift that stays open sent an email on every scheduled run | `DQ_SCHEMA_DRIFT_LOG.ALERTED_AT`. Scheduled runs and the daily scan only email changes with `ALERTED_AT` NULL and set it only when `SP_SEND_DQ_ALERT` returns `SENT` (DISABLED/FAILED are retried) |
+| A drift run showed as succeeded in task history | The scheduled-run wrapper logs the run and then raises when rules were skipped/blocked by drift (dataset 409, or a project with a `schema_drift` count) or the run errored. Rule failures and WARN drift stay green. Project runs with drift are logged as `SCHEMA_DRIFT`. Tasks get `SUSPEND_TASK_AFTER_NUM_FAILURES = 0` (Snowflake's default of 10 would otherwise suspend the schedule) |
+| INFO changes stayed OPEN forever | When a run or scan finds only INFO changes, the live schema becomes the baseline (`BASELINE_SOURCE = 'AUTO_INFO'`) and the changes are closed as `ACCEPTED` by `AUTO_INFO`. Per-dataset opt-out `DQ_DATASET.AUTO_ACCEPT_INFO_DRIFT` |
+| A failed drift check ran all rules as if there were no drift | `SP_CHECK_SCHEMA_DRIFT` returns `CHECK_FAILED` on any error instead of raising, and logs an OPEN `CHECK_FAILED` change (without resolving the other open changes). The main procedure blocks the run (409) unless the policy is `WARN`, also when the procedure call itself fails |
+
+| File | Change |
+|---|---|
+| `ddl_dml/V1.9.1__schema_drift_alerting.sql` | **New**, additive: `DQ_SCHEMA_DRIFT_LOG.ALERTED_AT`, `DQ_DATASET.AUTO_ACCEPT_INFO_DRIFT`. Named V1.9.1, not V1.10.0, because `deploy.py` sorts the scripts as text |
+| `procedures/R__sp_schema_drift.sql` | `SP_CHECK_SCHEMA_DRIFT`: fail-closed wrapper, auto-accept of INFO, an OPEN `CHECK_FAILED` row is closed by the next successful check. `SP_SCHEMA_DRIFT_SCAN`: de-duplicated by `ALERTED_AT` instead of "first seen in this scan", lists auto-accepted changes, counts `check_failed` |
+| `procedures/R__execute_dq_rules_master.sql` | Blocks on `CHECK_FAILED` unless WARN; logs `CHECK_FAILED` to the drift log when the check call fails; `check_error` in `DRIFT_SUMMARY` and the skipped-rule details |
+| `ddl_dml/V1.4.0__scheduled_tasks.sql` | Wrapper: de-duplicated email, raise after logging, project drift status. `SP_MANAGE_DQ_SCHEDULES`: `SUSPEND_TASK_AFTER_NUM_FAILURES = 0` |
+| `app/pages/datasets.py` | Schema view: CHECK_FAILED message (no Accept button), auto-accept toggle saved with the policy, `ALERTED_AT` in drift history, policy help text |
+| `app/pages/jobs.py`, `app/pages/results.py` | Pre-flight and run banner for `CHECK_FAILED` |
+| `README.md` | *Schema drift* section updated |
+| `dq_native_app/` | Rebuilt (`build.py` checks pass) |
+
+**Deploy in the target account** (as `DWHBI_DEVELOPER`): `deploy.py --phase tables` (V1.9.1 must run before the procedures: `SP_CHECK_SCHEMA_DRIFT` reads `AUTO_ACCEPT_INFO_DRIFT`, and without the column every check returns CHECK_FAILED and blocks runs), then `--phase procedures`, `--phase streamlit`, `--phase grants`. Then `CALL SP_MANAGE_DQ_SCHEDULES()` once so existing schedule tasks are recreated with `SUSPEND_TASK_AFTER_NUM_FAILURES = 0`.
+
+Behaviour changes to know: scheduled runs that **error** now also fail the task (before, every run was green). Drift changes that were already OPEN have `ALERTED_AT` NULL, so they are emailed one more time after deploy.
+
+**Not verified:** nothing deployed or executed. Checked: all edited Python bodies parse; the main procedure body has no unpaired apostrophes; the three app pages compile; `build.py` passes; `SUSPEND_TASK_AFTER_NUM_FAILURES = 0` confirmed in the Snowflake docs. `demo/09_schema_drift_test.sql` does not cover the new behaviour yet.
+
 ## 2026-12-20 — Fix: orchestrator failed to compile (deployed in `hpa63785`)
 
 **Problem:** `procedures/R__execute_dq_rules_master.sql` failed with `syntax error line 817 at position 25 unexpected 't'`. The procedure body is a single-quoted string, so the apostrophe in a Python comment (`PARSE_JSON isn't allowed …`) ended the string early.

@@ -78,6 +78,13 @@ DECLARE
     v_incr_date_col_2 STRING;
     v_last_validated_ts TIMESTAMP_NTZ;
     v_incremental_filter STRING DEFAULT '';
+    -- V1.9.2: one key aggregate (v_keys_sql) drives counts, failed rows and keys
+    v_uniq_scope STRING DEFAULT 'FULL';   -- FULL | INCREMENTAL | NEW_VS_ALL (set by the orchestrator)
+    v_full_src STRING;                    -- source without the incremental window
+    v_rows_src STRING;                    -- where failed rows are read: window, or whole table for NEW_VS_ALL
+    v_keys_sql STRING;                    -- <cols>, DQ_CNT per key over non-ignored rows
+    v_match_ks STRING;                    -- key match k <-> s (NULL-safe unless NULL keys are ignored)
+    v_dup_rows_sql STRING;                -- non-ignored rows of v_rows_src whose key is duplicated
 
 BEGIN
     v_input_rule_str := TO_VARCHAR(RULE);
@@ -218,10 +225,36 @@ BEGIN
 
     -- Dynamically build the FROM clause
     IF (UPPER(v_dataset_type) = 'QUERY') THEN
-        v_from_clause := FN_DQ_WINDOW_SOURCE('(' || v_sql_query || ') AS custom_query_source', RULE);
+        v_full_src := '(' || v_sql_query || ') AS custom_query_source';
     ELSE
-        v_from_clause := FN_DQ_WINDOW_SOURCE('"' || v_database_name || '"."' || v_schema_name || '"."' || v_table_name || '"', RULE);
+        v_full_src := '"' || v_database_name || '"."' || v_schema_name || '"."' || v_table_name || '"';
     END IF;
+    v_from_clause := FN_DQ_WINDOW_SOURCE(v_full_src, RULE);
+
+    -- NEW_VS_ALL only applies when the orchestrator also passed a window (otherwise v_from_clause = v_full_src)
+    v_uniq_scope := IFF(UPPER(COALESCE(RULE:UNIQ_SCOPE::STRING, '')) = 'NEW_VS_ALL' AND v_from_clause <> v_full_src,
+                        'NEW_VS_ALL', IFF(v_from_clause <> v_full_src, 'INCREMENTAL', 'FULL'));
+    -- Plain equality prunes better; NULL-safe matching is needed when NULL keys still take part (ignore_row_if NEVER / ALL)
+    v_match_ks := (
+        SELECT LISTAGG(IFF(:v_ignore_row_if = 'ANY_VALUE_IS_MISSING',
+                           'k."' || TRIM(value) || '" = s."' || TRIM(value) || '"',
+                           'EQUAL_NULL(k."' || TRIM(value) || '", s."' || TRIM(value) || '")'), ' AND ') WITHIN GROUP (ORDER BY SEQ)
+        FROM TABLE(FLATTEN(input => :v_column_list_array))
+    );
+    -- One row per key with its row count. NEW_VS_ALL: only keys present in the window, counted across the whole table
+    IF (v_uniq_scope = 'NEW_VS_ALL') THEN
+        v_keys_sql := 'SELECT ' || v_column_list_str || ', COUNT(*) AS DQ_CNT FROM ' ||
+                      '(SELECT * FROM ' || v_full_src || ' WHERE NOT (' || v_ignore_condition || ')) s ' ||
+                      'WHERE EXISTS (SELECT 1 FROM (SELECT * FROM ' || v_from_clause || ' WHERE NOT (' || v_ignore_condition || ')) k ' ||
+                      'WHERE ' || v_match_ks || ') GROUP BY ' || v_column_list_str;
+        v_rows_src := v_full_src;
+    ELSE
+        v_keys_sql := 'SELECT ' || v_column_list_str || ', COUNT(*) AS DQ_CNT FROM ' || v_from_clause ||
+                      ' WHERE NOT (' || v_ignore_condition || ') GROUP BY ' || v_column_list_str;
+        v_rows_src := v_from_clause;
+    END IF;
+    v_dup_rows_sql := '(SELECT * FROM ' || v_rows_src || ' WHERE NOT (' || v_ignore_condition || ')) s ' ||
+                      'WHERE EXISTS (SELECT 1 FROM (' || v_keys_sql || ') k WHERE k.DQ_CNT > 1 AND ' || v_match_ks || ')';
 
     UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Input rule parsing completed.' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
 
@@ -231,19 +264,11 @@ BEGIN
     INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
     VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Checking for incremental load logic');
 
-    IF (v_is_incremental = TRUE AND v_last_validated_ts IS NOT NULL) THEN
-        LET v_incr_col STRING := COALESCE(v_incr_date_col_1, v_incr_date_col_2);
+    -- V1.9.2: the pre-V1.8 IS_INCREMENTAL / LAST_VALIDATED_TIMESTAMP filter is gone; FN_DQ_WINDOW_SOURCE applies the window
+    v_log_message := 'Uniqueness scope ' || v_uniq_scope || IFF(v_uniq_scope = 'FULL', ': whole table.',
+                     ': window ' || RULE:INCR_COL::STRING || ' > ' || COALESCE(RULE:WINDOW_START::STRING, '-') || ' and <= ' || RULE:WINDOW_END::STRING ||
+                     IFF(v_uniq_scope = 'NEW_VS_ALL', ', keys counted across the whole table.', '.'));
 
-        IF (v_incr_col IS NOT NULL) THEN
-            v_incremental_filter := ' AND "' || v_incr_col || '" > ''' || v_last_validated_ts::STRING || '''';
-            v_log_message := 'Incremental filter applied on ' || v_incr_col || ' > ' || v_last_validated_ts::STRING;
-        ELSE
-            v_log_message := 'Incremental enabled, but no INCR_DATE_COLUMN found. Executing full load for DQ.';
-        END IF;
-    ELSE
-        v_log_message := IFF(COALESCE(TRY_TO_BOOLEAN(RULE:INCR_ACTIVE::STRING), FALSE), 'Incremental window applied to source: ' || RULE:INCR_COL::STRING || ' > ' || COALESCE(RULE:WINDOW_START::STRING, '-') || ' and <= ' || RULE:WINDOW_END::STRING, 'Full scope: no incremental window for this rule.');
-    END IF;
-    
     UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
 
     ----------------------------------------------------------------------------------------------------
@@ -252,20 +277,21 @@ BEGIN
     INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
     VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Starting uniqueness check query');
 
-    -- We use a CTE with a Window Function (COUNT OVER PARTITION) to efficiently find duplicates.
-    v_sql := 'WITH RowCheck AS (
-                  SELECT 
-                      *,
-                      -- ROW_NUMBER() will be > 1 for every duplicate row based on the compound key.
-                      ROW_NUMBER() OVER (PARTITION BY ' || v_unexpected_condition_base || ' ORDER BY 1) AS rn
-                  FROM ' || v_from_clause || ' 
-                  WHERE 1=1 ' || v_incremental_filter || '
-              )
-              SELECT
-                  ' || v_non_ignored_count_expr || ' AS total_count, -- Total non-ignored rows
-                  COUNT_IF(' || v_ignore_condition || ') AS missing_count, -- Ignored rows count
-                  COUNT_IF(RC.rn > 1 AND NOT (' || v_ignore_condition || ')) AS unexpected_count -- Duplicates, excluding ignored rows
-              FROM RowCheck RC';
+    -- V1.9.2: one GROUP BY pass instead of ROW_NUMBER over every row. unexpected = extra copies (count - 1 per key),
+    -- as before. NEW_VS_ALL reports the window rows, failing those whose key occurs more than once in the table.
+    IF (v_uniq_scope = 'NEW_VS_ALL') THEN
+        v_sql := 'WITH k AS (' || v_keys_sql || ') ' ||
+                 'SELECT COUNT_IF(NOT s.DQ_IGN) AS total_count, COUNT_IF(s.DQ_IGN) AS missing_count, ' ||
+                 'COUNT_IF(NOT s.DQ_IGN AND k.DQ_CNT > 1) AS unexpected_count ' ||
+                 'FROM (SELECT *, (' || v_ignore_condition || ') AS DQ_IGN FROM ' || v_from_clause || ') s ' ||
+                 'LEFT JOIN k ON ' || v_match_ks;
+    ELSE
+        v_sql := 'SELECT COALESCE(SUM(IFF(NOT DQ_IGN, DQ_CNT, 0)), 0) AS total_count, ' ||
+                 'COALESCE(SUM(IFF(DQ_IGN, DQ_CNT, 0)), 0) AS missing_count, ' ||
+                 'COALESCE(SUM(IFF(NOT DQ_IGN AND DQ_CNT > 1, DQ_CNT - 1, 0)), 0) AS unexpected_count ' ||
+                 'FROM (SELECT (' || v_ignore_condition || ') AS DQ_IGN, ' || v_column_list_str || ', COUNT(*) AS DQ_CNT ' ||
+                 'FROM ' || v_from_clause || ' GROUP BY ALL)';
+    END IF;
 
     IF (v_error_message IS NULL) THEN
         BEGIN
@@ -340,17 +366,9 @@ BEGIN
                 v_key_construct_expr := 'OBJECT_CONSTRUCT(' || v_key_parts_list || ')';
                 
                 v_sql := 'INSERT INTO DQ_FAILED_ROW_KEYS (DATASET_RUN_ID, RULE_CONFIG_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FAILED_KEY)
-                          WITH Duplicates AS (
-                              SELECT 
-                                  *,
-                                  ROW_NUMBER() OVER (PARTITION BY ' || v_unexpected_condition_base || ' ORDER BY 1) AS rn
-                              FROM ' || v_from_clause || '
-                              WHERE 1=1 ' || v_incremental_filter || '
-                          )
-                          SELECT ' || v_run_id || ', ' || v_check_config_id || ', ''' || v_database_name || ''', ''' || v_schema_name || ''', ''' || v_table_name || ''', 
+                          SELECT ' || v_run_id || ', ' || v_check_config_id || ', ''' || v_database_name || ''', ''' || v_schema_name || ''', ''' || v_table_name || ''',
                                  ' || v_key_construct_expr || '
-                          FROM Duplicates
-                          WHERE rn > 1 AND NOT (' || v_ignore_condition || ')' ||
+                          FROM ' || v_dup_rows_sql ||
                           CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
                 
                 EXECUTE IMMEDIATE v_sql;
@@ -397,23 +415,11 @@ BEGIN
 
             IF (v_unexpected < v_failed_rows_threshold OR (v_failed_rows_cnt_limit IS NOT NULL AND v_failed_rows_cnt_limit > 0)) THEN
                 -- Direct Insert Logic using CTE to identify duplicates
+                -- Every row of a duplicated key, so all copies are visible (NEW_VS_ALL: window rows and their older copies)
                 v_sql := 'INSERT INTO ' || v_full_target_table_name || ' ' ||
-                          'WITH Duplicates AS (
-                              SELECT 
-                                  *,
-                                  ROW_NUMBER() OVER (PARTITION BY ' || v_unexpected_condition_base || ' ORDER BY 1) AS rn
-                              FROM ' || v_from_clause || '
-                              WHERE 1=1 ' || v_incremental_filter || '
-                          )
-                          SELECT 
-                              ' || v_run_id || ', 
-                              ' || v_data_asset_id || ', 
-                              ' || v_check_config_id || ', 
-                              CURRENT_TIMESTAMP(),
-                              * EXCLUDE(rn)
-                          FROM Duplicates
-                          WHERE rn > 1 AND NOT (' || v_ignore_condition || ')' || 
-                          CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
+                         'SELECT ' || v_run_id || ', ' || v_data_asset_id || ', ' || v_check_config_id || ', CURRENT_TIMESTAMP(), s.* ' ||
+                         'FROM ' || v_dup_rows_sql ||
+                         CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
 
                 CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
                 v_rows_inserted := v_capture_rows;
@@ -450,7 +456,8 @@ BEGIN
             -- Construct JSONs safely using OBJECT_CONSTRUCT (Best Practice)
             LET v_details_obj VARIANT := OBJECT_CONSTRUCT(
                 'column_list', v_column_list_array,
-                'ignore_row_if', v_ignore_row_if
+                'ignore_row_if', v_ignore_row_if,
+                'uniqueness_scope', v_uniq_scope
             );
             LET v_results_obj VARIANT := OBJECT_CONSTRUCT(
                 'element_count', v_total,

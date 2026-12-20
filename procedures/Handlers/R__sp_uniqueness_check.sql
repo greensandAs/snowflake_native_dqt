@@ -1,4 +1,5 @@
 -- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
+-- V1.9.2: single GROUP BY key aggregate; scope NEW_VS_ALL checks window keys against the whole table
 -- Co-authored with CoCo
 USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -52,6 +53,13 @@ DECLARE
     v_sql_query STRING;
     v_from_clause STRING;
     v_column_expr STRING;
+    -- V1.9.2: one key aggregate (v_keys_sql) drives counts, failed rows, keys and value counts
+    v_uniq_scope STRING DEFAULT ''FULL'';   -- FULL | INCREMENTAL | NEW_VS_ALL (set by the orchestrator)
+    v_full_src STRING;                    -- source without the incremental window
+    v_rows_src STRING;                    -- where failed rows are read: window, or whole table for NEW_VS_ALL
+    v_not_blank STRING;
+    v_keys_sql STRING;
+    v_dup_filter STRING;
 
     v_unique_count INT DEFAULT 0;
     v_missing_count INT DEFAULT 0;
@@ -150,7 +158,8 @@ BEGIN
                  v_status_code := v_execution_error;
                  RETURN v_status_code;
              END IF;
-             v_from_clause := FN_DQ_WINDOW_SOURCE(''('' || v_sql_query || '') AS custom_query_source'', RULE);
+             v_full_src := ''('' || v_sql_query || '') AS custom_query_source'';
+             v_from_clause := FN_DQ_WINDOW_SOURCE(v_full_src, RULE);
              v_column_expr := ''"'' || v_column_nm || ''"'';
         ELSE
              IF (v_database_name IS NULL OR v_table_name IS NULL) THEN
@@ -158,9 +167,24 @@ BEGIN
                  v_status_code := v_execution_error;
                  RETURN v_status_code;
              END IF;
-             v_from_clause := FN_DQ_WINDOW_SOURCE(''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'', RULE);
+             v_full_src := ''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'';
+             v_from_clause := FN_DQ_WINDOW_SOURCE(v_full_src, RULE);
              v_column_expr := ''"'' || v_column_nm || ''"'';
         END IF;
+
+        -- NEW_VS_ALL only applies when the orchestrator also passed a window (otherwise v_from_clause = v_full_src)
+        v_uniq_scope := IFF(UPPER(COALESCE(RULE:UNIQ_SCOPE::STRING, '''')) = ''NEW_VS_ALL'' AND v_from_clause <> v_full_src,
+                            ''NEW_VS_ALL'', IFF(v_from_clause <> v_full_src, ''INCREMENTAL'', ''FULL''));
+        v_not_blank := v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''''';
+        -- One row per key with its row count. NEW_VS_ALL: only keys present in the window, counted across the whole table
+        v_keys_sql := ''SELECT '' || v_column_expr || '' AS col_val, COUNT(*) AS cnt FROM '' ||
+                      IFF(v_uniq_scope = ''NEW_VS_ALL'',
+                          v_full_src || '' WHERE '' || v_not_blank || '' AND '' || v_column_expr || '' IN (SELECT '' || v_column_expr ||
+                          '' FROM '' || v_from_clause || '' WHERE '' || v_not_blank || '')'',
+                          v_from_clause || '' WHERE '' || v_not_blank) || '' GROUP BY 1'';
+        v_dup_filter := '' WHERE '' || v_not_blank || '' AND '' || v_column_expr ||
+                        '' IN (SELECT col_val FROM ('' || v_keys_sql || '') WHERE cnt > 1)'';
+        v_rows_src := IFF(v_uniq_scope = ''NEW_VS_ALL'', v_full_src, v_from_clause);
     EXCEPTION
         WHEN OTHER THEN
             v_error_message := ''Parsing Error: '' || SQLERRM;
@@ -176,7 +200,22 @@ BEGIN
 
     IF (v_error_message IS NULL) THEN
         BEGIN
-            v_sql := ''SELECT (SELECT COUNT(*) FROM '' || v_from_clause || '') AS total_count, COUNT(DISTINCT col_val) AS unique_count, (SELECT COUNT(*) FROM '' || v_from_clause || '' WHERE '' || v_column_expr || '' IS NULL OR TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) = '''''''') AS missing_count, COALESCE(SUM(CASE WHEN val_count > 1 THEN 1 ELSE 0 END), 0) AS unexpected_count FROM (SELECT '' || v_column_expr || '' AS col_val, COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') as val_count FROM '' || v_from_clause || '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''') T'';
+            -- V1.9.2: one pass. FULL / INCREMENTAL group the (windowed) source once; the NULL/blank group holds the
+            -- missing rows. NEW_VS_ALL reports the window rows, failing those whose key occurs more than once in the table.
+            IF (v_uniq_scope = ''NEW_VS_ALL'') THEN
+                v_sql := ''WITH k AS ('' || v_keys_sql || '') '' ||
+                         ''SELECT COUNT(*) AS total_count, '' ||
+                         ''COUNT(DISTINCT IFF('' || v_not_blank || '', '' || v_column_expr || '', NULL)) AS unique_count, '' ||
+                         ''COUNT_IF(NOT ('' || v_not_blank || '')) AS missing_count, '' ||
+                         ''COUNT_IF(k.cnt > 1) AS unexpected_count '' ||
+                         ''FROM '' || v_from_clause || '' LEFT JOIN k ON k.col_val = '' || v_column_expr;
+            ELSE
+                v_sql := ''SELECT COALESCE(SUM(cnt), 0) AS total_count, COUNT(col_val) AS unique_count, '' ||
+                         ''COALESCE(SUM(IFF(col_val IS NULL, cnt, 0)), 0) AS missing_count, '' ||
+                         ''COALESCE(SUM(IFF(col_val IS NOT NULL AND cnt > 1, cnt, 0)), 0) AS unexpected_count '' ||
+                         ''FROM (SELECT IFF('' || v_not_blank || '', '' || v_column_expr || '', NULL) AS col_val, COUNT(*) AS cnt '' ||
+                         ''FROM '' || v_from_clause || '' GROUP BY 1)'';
+            END IF;
 
             v_result := (EXECUTE IMMEDIATE v_sql);
             LET v_cursor CURSOR FOR v_result;
@@ -235,9 +274,7 @@ BEGIN
 
                 v_sql := ''INSERT INTO DQ_FAILED_ROW_KEYS (DATASET_RUN_ID, RULE_CONFIG_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FAILED_KEY) SELECT '' ||
                          v_run_id || '', '' || v_check_config_id || '', '''''' || COALESCE(v_database_name, ''N/A'') || '''''', '''''' || COALESCE(v_schema_name, ''N/A'') || '''''', '''''' || COALESCE(v_table_name, ''N/A'') || '''''', '' || v_key_construct_expr ||
-                         '' FROM '' || v_from_clause || 
-                         '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''' '' ||
-                         '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1'' ||
+                         '' FROM '' || v_rows_src || v_dup_filter ||
                          CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
                 EXECUTE IMMEDIATE v_sql;
                 v_rows_inserted := SQLROWCOUNT;
@@ -273,9 +310,9 @@ BEGIN
                      ''CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, * FROM '' || v_from_clause || '' WHERE 1=0'';
             EXECUTE IMMEDIATE v_sql;
 
-            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_from_clause || 
-                     '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''' '' ||
-                     '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1'' ||
+            -- NEW_VS_ALL: the window rows and their older copies, so both sides of each duplicate are visible
+            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_rows_src ||
+                     v_dup_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
             CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
             v_rows_inserted := v_capture_rows;
@@ -299,10 +336,9 @@ BEGIN
     
     IF (v_unexpected > 0) THEN
         BEGIN
-            v_sql := ''SELECT 
-                        COUNT(DISTINCT '' || v_column_expr || '') AS unique_cnt,
-                        CASE WHEN COUNT(*) > 0 THEN (COUNT(DISTINCT '' || v_column_expr || '')::FLOAT / COUNT(*)) * 100 ELSE 0 END AS unique_pct
-                      FROM (SELECT * FROM '' || v_from_clause || '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> ''''''''''  || '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1) dup'';
+            v_sql := ''SELECT COUNT(*) AS unique_cnt, '' ||
+                     ''CASE WHEN SUM(cnt) > 0 THEN (COUNT(*)::FLOAT / SUM(cnt)) * 100 ELSE 0 END AS unique_pct '' ||
+                     ''FROM ('' || v_keys_sql || '') WHERE cnt > 1'';
             
             v_result := (EXECUTE IMMEDIATE v_sql);
             LET v_profile_cursor CURSOR FOR v_result;
@@ -321,17 +357,8 @@ BEGIN
                 ''missing_count'', v_missing_count
             );
             
-            v_sql := ''SELECT OBJECT_AGG(val, cnt) AS value_counts FROM (
-                        SELECT val, COUNT(*) AS cnt FROM (
-                            SELECT TRIM('' || v_column_expr || ''::STRING) AS val 
-                            FROM '' || v_from_clause || '' 
-                            WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM('' || v_column_expr || ''::STRING) <> '''''''' 
-                            QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1
-                        ) dup
-                        GROUP BY val
-                        ORDER BY cnt DESC
-                        LIMIT 1000
-                      )'';
+            v_sql := ''SELECT OBJECT_AGG(TRIM(col_val::STRING), cnt) AS value_counts FROM ('' ||
+                     ''SELECT col_val, cnt FROM ('' || v_keys_sql || '') WHERE cnt > 1 ORDER BY cnt DESC LIMIT 1000)'';
             
             v_result := (EXECUTE IMMEDIATE v_sql);
             LET v_vc_cursor CURSOR FOR v_result;
@@ -362,7 +389,7 @@ BEGIN
 
     IF (v_error_message IS NULL) THEN
         BEGIN
-            LET v_details_obj VARIANT := OBJECT_CONSTRUCT(''column'', v_column_nm, ''mostly'', v_allowed_deviation);
+            LET v_details_obj VARIANT := OBJECT_CONSTRUCT(''column'', v_column_nm, ''mostly'', v_allowed_deviation, ''uniqueness_scope'', v_uniq_scope);
             LET v_results_obj VARIANT := OBJECT_CONSTRUCT(''element_count'', v_total, ''unexpected_count'', v_unexpected, ''unexpected_percent'', v_percent * 100, ''failed_records_table'', v_failed_records_table, ''missing_count'', v_missing_count);
 
             LET v_safe_details_str STRING := REPLACE(REPLACE(TO_JSON(v_details_obj), ''\\\\'', ''\\\\\\\\''), '''''''', '''''''''''');

@@ -2,6 +2,8 @@
 -- V1.8.0: P_MODE (AUTO | FULL | INCREMENTAL) - incremental window, per-rule scope and dataset watermark
 -- V1.9.0: schema drift check before the rules run; DQ_DATASET.DRIFT_POLICY = WARN | SKIP_BROKEN | BLOCK; returns 409
 --         when rules were skipped or the run was blocked by drift
+-- V1.9.1: a failed drift check blocks the run (409) unless DRIFT_POLICY = WARN
+-- V1.9.2: uniqueness rules default to scope NEW_VS_ALL in incremental runs (UNIQ_SCOPE in the rule payload)
 -- Co-authored with CoCo
 USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -404,14 +406,39 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         _chg = ", ".join((str(c.get("change_type")) + " " + str(c.get("column_name") or "")).strip() for c in (drift.get("changes") or [])[:20])
         master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK",
                                   f"Drift {drift_status} (policy {drift_policy})" + (f": {_chg}" if _chg else "")
+                                  + (f"; {drift.get(''error'')}" if drift.get("error") else "")
+                                  + ("; INFO changes auto-accepted as the new baseline" if drift.get("auto_accepted") else "")
                                   + (f"; skipping rules {sorted(drift_skip_ids)}" if drift_skip_ids else ""),
                                   step_start_time, datetime.datetime.now(),
-                                  "WARNING" if drift_status == "BREAKING" else "COMPLETED", None))
+                                  "WARNING" if drift_status in ("BREAKING", "CHECK_FAILED") else "COMPLETED", None))
     except Exception as e:
+        # V1.9.1: the check procedure itself failed. Logged as an OPEN CHECK_FAILED change so it is alerted once.
         drift_status = "CHECK_FAILED"
-        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Drift check failed, rules run as usual: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
+        drift = {"error": str(e)[:300]}
+        try:
+            drift_policy = str(session.sql(f"SELECT COALESCE(DRIFT_POLICY, ''SKIP_BROKEN'') AS P FROM {FRAMEWORK_PATH}.DQ_DATASET WHERE DATASET_ID = ?",
+                                           params=[int(P_DATASET_ID)]).collect()[0]["P"]).upper()
+        except Exception:
+            pass
+        try:
+            session.sql(f"""
+                MERGE INTO {FRAMEWORK_PATH}.DQ_SCHEMA_DRIFT_LOG t
+                USING (SELECT ?::NUMBER AS DATASET_ID, ?::NUMBER AS RUN_ID) s
+                ON t.DATASET_ID = s.DATASET_ID AND t.STATUS = ''OPEN'' AND t.CHANGE_TYPE = ''CHECK_FAILED''
+                WHEN MATCHED THEN UPDATE SET LAST_SEEN_AT = CURRENT_TIMESTAMP(), SEEN_COUNT = t.SEEN_COUNT + 1, LAST_RUN_ID = s.RUN_ID
+                WHEN NOT MATCHED THEN INSERT (DATASET_ID, CHANGE_TYPE, SEVERITY, FIRST_RUN_ID, LAST_RUN_ID, CHECK_SOURCE)
+                    VALUES (s.DATASET_ID, ''CHECK_FAILED'', ''BREAKING'', s.RUN_ID, s.RUN_ID, ''RUN'')
+            """, params=[int(P_DATASET_ID), int(run_id)]).collect()
+        except Exception:
+            pass
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Drift check failed (policy {drift_policy}): {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
+    # V1.9.1: a failed check is not proof that the schema is fine. Only WARN runs the rules anyway.
+    if drift_status == "CHECK_FAILED" and drift_policy != "WARN":
+        drift_blocked = True
+        drift_skip_ids = set(int(x) for x in rules_df["RULE_CONFIG_ID"])
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Schema check failed: run blocked (policy {drift_policy}; set WARN to run rules when the check fails)", step_start_time, datetime.datetime.now(), "WARNING", None))
     drift_summary = {"status": drift_status, "policy": drift_policy, "blocked": drift_blocked,
-                     "skipped_rule_ids": sorted(drift_skip_ids),
+                     "skipped_rule_ids": sorted(drift_skip_ids), "check_error": drift.get("error"),
                      "changes": [{k: c.get(k) for k in ("change_type", "column_name", "new_column_name", "old_type",
                                                          "new_type", "severity", "affected_rule_ids", "affects")}
                                  for c in (drift.get("changes") or [])]}
@@ -507,9 +534,12 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     # uniqueness defaults to the full table because a new row can duplicate an older one.
     ALWAYS_FULL = {"expect_table_row_count_to_equal_other_table", "expect_table_row_count_to_equal_source_file",
                    "unexpected_rows_expectation"}
-    DEFAULT_FULL = {"expect_column_values_to_be_unique", "expect_compound_columns_to_be_unique"}
+    # V1.9.2: uniqueness defaults to NEW_VS_ALL - keys of the window rows are counted across the whole table, so a new
+    # row duplicating an old one is caught without re-reporting old-only duplicates (full runs still report those).
+    UNIQUENESS = {"expect_column_values_to_be_unique", "expect_compound_columns_to_be_unique"}
 
     def _rule_scope(rule):
+        """FULL | INCREMENTAL | NEW_VS_ALL (uniqueness only; counts and tagging are those of an incremental rule)."""
         if run_mode != "INCREMENTAL":
             return "FULL"
         vname = _txt(rule["VALIDATION_NAME"]).lower()
@@ -517,10 +547,12 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         scope = _txt(rule["INCR_SCOPE"]).upper() or "DEFAULT"
         if vname in ALWAYS_FULL or level == "SCHEMA":
             return "FULL"
+        if scope == "NEW_VS_ALL":
+            return "NEW_VS_ALL" if vname in UNIQUENESS else "INCREMENTAL"
         if scope in ("INCREMENTAL", "FULL"):
             return scope
-        if vname in DEFAULT_FULL:
-            return "FULL"
+        if vname in UNIQUENESS:
+            return "NEW_VS_ALL"
         return "INCREMENTAL" if level == "ROW" else "FULL"
 
     rule_configs = []
@@ -540,12 +572,13 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                     continue
             rule_scope = _rule_scope(rule)
             rule_entry = {
-                "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": rule_scope
+                "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": "INCREMENTAL" if rule_scope == "NEW_VS_ALL" else rule_scope,
+                "UNIQ_SCOPE": rule_scope
             }
             if int(rule["RULE_CONFIG_ID"]) in drift_skip_ids:
                 drift_skipped.append(rule_entry)
                 continue
-            if rule_scope == "INCREMENTAL":
+            if rule_scope in ("INCREMENTAL", "NEW_VS_ALL"):
                 if rows_in_window == 0:
                     # Nothing new to check: recorded as a NO_NEW_ROWS result instead of calling the handler
                     skipped_rules.append(rule_entry)
@@ -601,7 +634,9 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         step_end_time = datetime.datetime.now()
         
         if drift_blocked:
-            log_message = f"Run blocked by schema drift (policy BLOCK): {len(drift_skipped)} rule(s) not run."
+            log_message = (f"Run blocked: schema check failed (policy {drift_policy}): {len(drift_skipped)} rule(s) not run."
+                           if drift_status == "CHECK_FAILED" else
+                           f"Run blocked by schema drift (policy BLOCK): {len(drift_skipped)} rule(s) not run.")
             log_status = "SCHEMA_DRIFT"
             error_message = None
         elif not rule_configs and error_count == 0:
@@ -666,7 +701,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                 f"SELECT ?, ?, ?, TRY_TO_NUMBER(?), ?, CURRENT_TIMESTAMP(), ?, ?, NULL, ?, PARSE_JSON(?), ?, ''SCHEMA_DRIFT''",
                 params=[int(run_id), int(rc["DATASET_ID"]), _rid, str(rc["EXPECTATION_ID"]), rc["RUN_NAME"],
                         rc["DATASET_NAME"], rc["EXPECTATION_NAME"], rc["DIMENSION"],
-                        json.dumps({"schema_drift": _why, "policy": drift_policy}), rc.get("RUN_MODE")]).collect()
+                        json.dumps({"schema_drift": _why, "policy": drift_policy, "check_error": drift_summary.get("check_error")}), rc.get("RUN_MODE")]).collect()
         if incr_ids or full_ids or skipped_rules or drift_skipped:
             master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagged {len(incr_ids)} incremental, {len(full_ids)} full, {len(skipped_rules)} no-new-rows and {len(drift_skipped)} schema-drift result(s)", step_start_time, datetime.datetime.now(), "COMPLETED", None))
     except Exception as e:

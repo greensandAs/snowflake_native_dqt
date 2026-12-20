@@ -55,6 +55,8 @@ def rule_columns(rule):
 
 
 def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=None):
+    """Unexpected errors return CHECK_FAILED (and are logged as an OPEN CHECK_FAILED change when persisting),
+    so the caller can apply its policy instead of treating a broken check as no drift (V1.9.1)."""
     _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
     try:
         _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
@@ -62,14 +64,38 @@ def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=
     except Exception:
         fw = _DEFAULT_FQN
     ds_id = int(P_DATASET_ID)
+    try:
+        return _check(session, fw, ds_id, P_PERSIST, P_SOURCE, P_RUN_ID)
+    except Exception as e:
+        err = str(e).splitlines()[0][:300] if str(e) else type(e).__name__
+        policy = "SKIP_BROKEN"
+        try:
+            policy = str(session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P FROM {fw}.DQ_DATASET "
+                                     f"WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]["P"]).upper()
+        except Exception:
+            pass
+        change = {"change_type": "CHECK_FAILED", "column_name": None, "severity": "BREAKING",
+                  "affected_rule_ids": [], "affects": ["CHECK"], "detail": err}
+        if P_PERSIST:
+            try:
+                _persist(session, fw, ds_id, [change], P_SOURCE, P_RUN_ID, resolve_missing=False)
+            except Exception:
+                pass
+        return {"dataset_id": ds_id, "status": "CHECK_FAILED", "policy": policy, "error": err,
+                "checked_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "changes": [change], "broken_rule_ids": [], "live_columns": []}
+
+
+def _check(session, fw, ds_id, P_PERSIST, P_SOURCE, P_RUN_ID):
     now = datetime.datetime.now().isoformat(timespec="seconds")
 
     ds_rows = session.sql(
         f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, CUSTOM_SQL, PRIMARY_KEY_COLUMNS, "
-        f"INCR_DATE_COLUMN_1, COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS DRIFT_POLICY "
+        f"INCR_DATE_COLUMN_1, COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS DRIFT_POLICY, "
+        f"COALESCE(AUTO_ACCEPT_INFO_DRIFT, TRUE) AS AUTO_ACCEPT_INFO "
         f"FROM {fw}.DQ_DATASET WHERE DATASET_ID = ?", params=[ds_id]).collect()
     if not ds_rows:
-        return {"dataset_id": ds_id, "status": "CHECK_FAILED", "error": "dataset not found"}
+        raise ValueError("dataset not found")
     ds = ds_rows[0].as_dict()
     policy = str(ds["DRIFT_POLICY"]).upper()
     src = (f"({ds['CUSTOM_SQL']}) AS dq_src" if str(ds["DATASET_TYPE"]).upper() == "QUERY"
@@ -107,6 +133,8 @@ def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=
         f"WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION", params=[ds_id]).collect()]
     if not base:
         _write_baseline(session, fw, ds_id, live_cols, "AUTO")
+        if P_PERSIST:
+            _persist(session, fw, ds_id, [], P_SOURCE, P_RUN_ID)   # closes an OPEN CHECK_FAILED, if any
         return {"dataset_id": ds_id, "status": "BASELINE_CREATED", "policy": policy, "checked_at": now,
                 "changes": [], "broken_rule_ids": [], "live_columns": live_cols}
 
@@ -163,10 +191,19 @@ def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=
 
     status = ("BREAKING" if any(c["severity"] == "BREAKING" for c in changes)
               else "INFO" if changes else "NO_DRIFT")
+    auto_accepted = False
     if P_PERSIST:
         _persist(session, fw, ds_id, changes, P_SOURCE, P_RUN_ID)
+        # INFO-only drift (V1.9.1): no rule depends on the change, so the live schema becomes the baseline and the
+        # changes are closed. Not done for previews, or when any change is BREAKING (it would hide that change).
+        if status == "INFO" and ds["AUTO_ACCEPT_INFO"]:
+            _write_baseline(session, fw, ds_id, live_cols, "AUTO_INFO")
+            session.sql(f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET STATUS = 'ACCEPTED', RESOLVED_BY = 'AUTO_INFO', "
+                        f"RESOLVED_AT = CURRENT_TIMESTAMP() WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND SEVERITY = 'INFO'",
+                        params=[ds_id]).collect()
+            auto_accepted = True
     return {"dataset_id": ds_id, "status": status, "policy": policy, "checked_at": now, "changes": changes,
-            "broken_rule_ids": sorted(broken), "live_columns": live_cols}
+            "broken_rule_ids": sorted(broken), "live_columns": live_cols, "auto_accepted": auto_accepted}
 
 
 def _write_baseline(session, fw, ds_id, live_cols, source):
@@ -179,8 +216,9 @@ def _write_baseline(session, fw, ds_id, live_cols, source):
             params=[ds_id, source, json.dumps(live_cols)]).collect()
 
 
-def _persist(session, fw, ds_id, changes, source, run_id):
-    """Upsert OPEN drift rows; OPEN rows whose change is no longer present become RESOLVED."""
+def _persist(session, fw, ds_id, changes, source, run_id, resolve_missing=True):
+    """Upsert OPEN drift rows; OPEN rows whose change is no longer present become RESOLVED.
+    resolve_missing=False (failed check) only upserts: a failed check proves nothing about other open changes."""
     log = f"{fw}.DQ_SCHEMA_DRIFT_LOG"
     keys = []
     for ch in changes:
@@ -208,6 +246,8 @@ def _persist(session, fw, ds_id, changes, source, run_id):
                         str(ch.get("old_position") or ""), str(ch.get("new_position") or ""), ch["severity"],
                         json.dumps(ch["affected_rule_ids"]), json.dumps(ch["affects"]),
                         "" if run_id is None else str(run_id), "" if run_id is None else str(run_id), source]).collect()
+    if not resolve_missing:
+        return
     session.sql(
         f"UPDATE {log} SET STATUS = 'RESOLVED', RESOLVED_BY = CURRENT_USER(), RESOLVED_AT = CURRENT_TIMESTAMP() "
         f"WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND NOT ARRAY_CONTAINS("
@@ -359,44 +399,52 @@ def _line(r):
 
 
 def main(session):
-    """Check every dataset with active rules; email changes first seen in this scan (plus open BREAKING count)."""
+    """Check every dataset with active rules; email changes not emailed before (plus open BREAKING count)."""
     _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
     try:
         _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
         fw = f"\"{_cfg['DQ_DB_NAME']}\".\"{_cfg['DQ_SCHEMA_NAME']}\""
     except Exception:
         fw = _DEFAULT_FQN
-    scan_start = session.sql("SELECT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ AS T").collect()[0]["T"]
     datasets = session.sql(
         f"SELECT d.DATASET_ID, d.DATASET_NAME FROM {fw}.DQ_DATASET d WHERE EXISTS (SELECT 1 FROM {fw}.DQ_RULE_CONFIG r "
         f"WHERE r.DATASET_ID = d.DATASET_ID AND r.IS_ACTIVE = TRUE) ORDER BY d.DATASET_ID").collect()
-    summary = {"datasets_checked": 0, "breaking": [], "info": [], "baseline_created": [], "errors": []}
+    summary = {"datasets_checked": 0, "breaking": [], "info": [], "baseline_created": [], "check_failed": [],
+               "errors": []}
     for d in datasets:
         try:
             res = session.call(f"{fw}.SP_CHECK_SCHEMA_DRIFT", int(d["DATASET_ID"]), True, "SCAN", None)
             res = json.loads(res) if isinstance(res, str) else res
             summary["datasets_checked"] += 1
-            bucket = {"BREAKING": "breaking", "INFO": "info", "BASELINE_CREATED": "baseline_created"}.get(res.get("status"))
+            bucket = {"BREAKING": "breaking", "INFO": "info", "BASELINE_CREATED": "baseline_created",
+                      "CHECK_FAILED": "check_failed"}.get(res.get("status"))
             if bucket:
                 summary[bucket].append(int(d["DATASET_ID"]))
         except Exception as e:
             summary["errors"].append({"dataset_id": int(d["DATASET_ID"]), "error": str(e)[:300]})
 
+    # Changes not emailed yet (V1.9.1: ALERTED_AT, shared with scheduled runs), incl. INFO changes auto-accepted
     new_rows = session.sql(
-        f"SELECT d.DATASET_NAME, l.DATASET_ID, l.CHANGE_TYPE, l.COLUMN_NAME, l.NEW_COLUMN_NAME, l.OLD_TYPE, l.NEW_TYPE, "
-        f"l.SEVERITY, l.AFFECTED_RULE_IDS FROM {fw}.DQ_SCHEMA_DRIFT_LOG l "
+        f"SELECT d.DATASET_NAME, l.DRIFT_ID, l.DATASET_ID, l.CHANGE_TYPE, l.COLUMN_NAME, l.NEW_COLUMN_NAME, l.OLD_TYPE, "
+        f"l.NEW_TYPE, l.SEVERITY, l.AFFECTED_RULE_IDS, l.STATUS FROM {fw}.DQ_SCHEMA_DRIFT_LOG l "
         f"LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
-        f"WHERE l.STATUS = 'OPEN' AND l.FIRST_SEEN_AT >= ? ORDER BY l.SEVERITY, l.DATASET_ID", params=[scan_start]).collect()
+        f"WHERE l.ALERTED_AT IS NULL AND (l.STATUS = 'OPEN' OR (l.STATUS = 'ACCEPTED' AND l.RESOLVED_BY = 'AUTO_INFO')) "
+        f"ORDER BY l.SEVERITY, l.DATASET_ID").collect()
     open_breaking = session.sql(f"SELECT COUNT(*) AS C FROM {fw}.DQ_SCHEMA_DRIFT_LOG WHERE STATUS = 'OPEN' "
                                 f"AND SEVERITY = 'BREAKING'").collect()[0]["C"]
     summary["new_changes"] = len(new_rows)
     if new_rows:
-        lines = [_line(r) for r in new_rows]
+        lines = [_line(r) + (" (auto-accepted)" if r["STATUS"] == "ACCEPTED" else "") for r in new_rows]
         body = ("New schema changes found by the daily DQ schema drift scan:\n\n" + "\n".join(lines) +
                 f"\n\nOpen BREAKING changes in total: {open_breaking}.\n"
                 "Review and accept them on the DQ app's Datasets > Schema page.")
         summary["email"] = session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
                                         f"DQ schema drift: {len(new_rows)} new change(s)", body)
+        # Only a sent email counts: DISABLED / FAILED changes are reported once alerts work
+        if summary["email"] == "SENT":
+            session.sql(f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET ALERTED_AT = CURRENT_TIMESTAMP() "
+                        f"WHERE ARRAY_CONTAINS(DRIFT_ID::VARIANT, PARSE_JSON(?)::ARRAY)",
+                        params=[json.dumps([int(r["DRIFT_ID"]) for r in new_rows])]).collect()
     return summary
 $$;
 

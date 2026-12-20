@@ -293,11 +293,11 @@ Equivalent SQL: `UPDATE DQ_DATASET SET IS_INCREMENTAL = TRUE, INCR_DATE_COLUMN_1
    | Rule type | Default scope |
    |---|---|
    | Row-level (not null, range, regex, in-set, length, …) | New rows only |
-   | Uniqueness / compound uniqueness | Whole table (a new row can duplicate an old one) |
+   | Uniqueness / compound uniqueness | New rows vs whole table (`NEW_VS_ALL`, see below) |
    | Table-level and aggregates (row count, mean/sum/…, freshness) | Whole table |
    | Schema checks, row-count recon, source-file count, custom SQL | Always whole table |
 
-   `INCR_SCOPE = 'INCREMENTAL'` or `'FULL'` overrides the default. The last row of the table above can't be overridden.
+   `INCR_SCOPE = 'INCREMENTAL'`, `'NEW_VS_ALL'` or `'FULL'` overrides the default (`NEW_VS_ALL` only means something for the two uniqueness checks; other rules treat it as `INCREMENTAL`). The last row of the table above can't be overridden.
 3. Handlers apply the window through `FN_DQ_WINDOW_SOURCE`, which wraps their FROM clause. Failed-row capture uses the same filter, so `DQ_ERRORS` only receives rows from the window.
 4. **Watermark** (`DQ_DATASET_WATERMARK`):
    - moves to the window end when the run finishes as SUCCESS or FAILURE; rule failures count as "checked"
@@ -330,7 +330,20 @@ Selective and retry runs (`P_RULE_CONFIG_IDS`) re-check the window of the last f
 
 **Performance:** on large tables, cluster the source table on the incremental column. Snowflake then prunes micro-partitions on the window's range filter.
 
-**Test:** `demo/08_incremental_test.sql` covers new rows, no new rows, late rows, an errored run, selective, full and project runs.
+**Uniqueness checks** (`SP_UNIQUENESS_CHECK`, `SP_COMPOUND_COLUMNS_UNIQUE_CHECK`) build one `GROUP BY` of the key column(s) and reuse it for the counts, value counts, failed keys and failed rows; there is no window function over every row.
+
+| Scope | What is checked | Counts |
+|---|---|---|
+| `FULL` | Every key in the table | Whole table |
+| `NEW_VS_ALL` (default in incremental runs) | Keys of the window rows, counted across the whole table | Window rows; a row fails if its key occurs more than once in the table |
+| `INCREMENTAL` | The window only | Window rows; a new row duplicating an old one is **not** found |
+
+- `NEW_VS_ALL` catches new-vs-old and new-vs-new duplicates. Duplicates where every copy is old are only reported by full runs (forced, or the `FULL_RUN_EVERY_DAYS` cadence), so they are not re-captured every day. Set the rule's scope to `FULL` to report them on every run.
+- Failed rows: every row of a duplicated key; with `NEW_VS_ALL`, the window rows and their older copies. `failed_row_count` caps both.
+- Single-column: `UNEXPECTED_COUNT` counts every copy of a duplicated value. Compound: extra copies (count − 1 per key), as before. NULL keys are matched NULL-safely unless `ignore_row_if = ANY_VALUE_IS_MISSING`.
+- Large tables: the `NEW_VS_ALL` lookup reads only the key column(s). If the window is small and keys are random (UUIDs, emails), clustering on the key or search optimization (`ALTER TABLE … ADD SEARCH OPTIMIZATION ON EQUALITY(<col>)`, extra cost) lets Snowflake skip most micro-partitions. The framework does not set either.
+
+**Test:** `demo/08_incremental_test.sql` covers new rows, no new rows, late rows, an errored run, selective, full and project runs, and (step 10) uniqueness under `NEW_VS_ALL`, `INCREMENTAL` and `FULL`.
 
 ---
 
@@ -366,6 +379,10 @@ Rule columns come from `DQ_RULE_CONFIG.COLUMN_NAME` and any rule argument whose 
 
 Runs with skipped rules never move the incremental watermark. Rules skipped this way are left out of pass rates.
 
+**When the check itself fails** (status `CHECK_FAILED`, e.g. the drift procedure errors): `SKIP_BROKEN` and `BLOCK` run no rule and return 409; `WARN` runs the rules anyway. The failure is logged as an OPEN `CHECK_FAILED` change and closes on its own at the next successful check.
+
+**INFO-only changes are accepted automatically:** when a run or the scan finds only INFO changes (a new column, a reorder, a change to a column no rule uses), the live schema becomes the baseline and the changes are closed as `ACCEPTED` by `AUTO_INFO`. Turn it off per dataset with the *Auto-accept changes that affect no rule* toggle on Datasets → Schema (`DQ_DATASET.AUTO_ACCEPT_INFO_DRIFT = FALSE`). It is never done when any change is BREAKING.
+
 **Accepting a change:**
 - Open **Datasets → Schema** to see what changed, then use **Accept new schema**. For renamed or dropped columns it can point rules, primary keys and the incremental column at the new name.
 - SQL equivalent: `CALL SP_ACCEPT_SCHEMA_BASELINE(<id>, '{"EMAIL": "CONTACT_EMAIL"}', 'ACCEPTED')`.
@@ -384,8 +401,10 @@ Runs with skipped rules never move the incremental watermark. Rules skipped this
 - never fails the rule: if the rows can't be written, it logs a WARNING (`STEP_NAME = 'CAPTURE_FAILED_ROWS'`) and the rule still records its result.
 
 **Email alerts:**
-- A scheduled run that finds BREAKING drift sends one email.
-- The daily task `TASK_DQ_SCHEMA_DRIFT_SCAN` (06:00 UTC, created **suspended**) checks every dataset with active rules and emails only changes it hasn't seen before.
+- Each change is emailed **once**: scheduled runs and the daily scan share `DQ_SCHEMA_DRIFT_LOG.ALERTED_AT`, set only when the email is actually sent. A drift that stays open does not send a new email every day.
+- A scheduled run emails its new BREAKING / `CHECK_FAILED` changes. The daily task `TASK_DQ_SCHEMA_DRIFT_SCAN` (06:00 UTC, created **suspended**) checks every dataset with active rules and emails every change not emailed yet, including auto-accepted INFO changes.
+
+**Scheduled tasks fail on drift:** when a scheduled run skipped rules or was blocked by drift (or errored), `SP_DQ_SCHEDULED_RUN_WRAPPER` writes its `DQ_SCHEDULE_RUN_LOG` row and then raises, so the run shows as FAILED in Snowflake task history. Rule failures (`FAILURE`) and `WARN` drift keep the task green. Schedule tasks are created with `SUSPEND_TASK_AFTER_NUM_FAILURES = 0`, so repeated drift never auto-suspends a schedule.
 
 One-time setup by an ACCOUNTADMIN. Recipients must be users in this account with verified email addresses:
 

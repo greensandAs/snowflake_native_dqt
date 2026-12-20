@@ -12,10 +12,14 @@ from pages.reuse import render_reuse_tab
 
 
 # Incremental scope (V1.8.0). DEFAULT: row-level rules check new rows, table-level rules the whole table.
-SCOPE_OPTIONS = {"Default (by rule type)": "DEFAULT", "New rows only": "INCREMENTAL", "Whole table": "FULL"}
+SCOPE_OPTIONS = {"Default (by rule type)": "DEFAULT", "New rows only": "INCREMENTAL",
+                 "New rows vs whole table": "NEW_VS_ALL", "Whole table": "FULL"}
 SCOPE_HELP = ("Used when the dataset runs incrementally. Default: row-level rules check only new rows; "
-              "row count, aggregates, freshness and uniqueness check the whole table. Schema checks and "
-              "reconciliation always use the whole table.")
+              "row count, aggregates and freshness check the whole table; uniqueness checks new rows vs whole "
+              "table (keys of the new rows are counted across the whole table, so a new row duplicating an old "
+              "one fails; duplicates among old rows only are reported by full runs). Schema checks and "
+              "reconciliation always use the whole table. 'New rows vs whole table' applies to uniqueness "
+              "checks; other rules treat it as 'New rows only'.")
 
 
 def _safe_columns(db, sch, tbl):

@@ -229,7 +229,8 @@ POLICY_OPTIONS = {"Skip affected rules (recommended)": "SKIP_BROKEN", "Warn only
 POLICY_HELP = ("Checked when every run starts. Skip: rules using a dropped, renamed or retyped column are skipped "
                "and the run is flagged SCHEMA_DRIFT; other rules still run. Warn: everything runs, the change is "
                "logged. Block: nothing runs until the change is accepted. A changed key or incremental column "
-               "affects every rule.")
+               "affects every rule. If the schema check itself fails, Skip and Block do not run any rule; "
+               "Warn runs them anyway.")
 
 
 def _incremental_inputs(key, ds_type, db, sch, tbl, current=None):
@@ -339,9 +340,13 @@ def _schema_drift_view(datasets_df):
         st.error(f"\U0001f6a8  Breaking schema change \u2014 rules affected: {res.get('broken_rule_ids') or 'all'}. "
                  f"Policy: **{res.get('policy')}**.")
     elif status == "INFO":
-        st.warning("\u26a0\ufe0f  The schema changed, but no rule depends on the changed columns.")
+        st.warning("\u26a0\ufe0f  The schema changed, but no rule depends on the changed columns. "
+                   "If auto-accept is on, the next run or scan makes it the new baseline.")
     elif status == "BASELINE_CREATED":
         st.info("\u2139\ufe0f  No baseline existed \u2014 the current schema was saved as the baseline.")
+    elif status == "CHECK_FAILED":
+        st.error(f"\u274c  The schema check failed: {res.get('error')}. Runs are blocked until it works again "
+                 f"(policy WARN runs the rules anyway).")
     else:
         st.success("\u2705  No schema drift: the source matches the baseline.")
 
@@ -353,21 +358,26 @@ def _schema_drift_view(datasets_df):
             "Also affects": ", ".join(c.get("affects") or []), "Detail": c.get("detail")} for c in changes]),
             use_container_width=True, hide_index=True)
 
-    cur_policy = session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P FROM {FQN}.DQ_DATASET "
-                             f"WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]["P"]
+    cur = session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P, COALESCE(AUTO_ACCEPT_INFO_DRIFT, TRUE) AS A "
+                      f"FROM {FQN}.DQ_DATASET WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]
+    cur_policy = cur["P"]
     p1, p2 = st.columns([3, 1])
     with p1:
         new_policy = POLICY_OPTIONS[st.selectbox(
             "If the source schema changes", list(POLICY_OPTIONS.keys()), help=POLICY_HELP, key=f"drift_pol_{ds_id}",
             index=list(POLICY_OPTIONS.values()).index(cur_policy) if cur_policy in POLICY_OPTIONS.values() else 0)]
+        new_auto = st.toggle(
+            "Auto-accept changes that affect no rule", value=bool(cur["A"]), key=f"drift_auto_{ds_id}",
+            help="When a run or the daily scan finds only INFO changes (e.g. a new column), the current schema "
+                 "becomes the baseline and the changes are closed as accepted by AUTO_INFO.")
     with p2:
         st.write("")
         if st.button("Save policy", key=f"drift_pol_save_{ds_id}", use_container_width=True):
-            session.sql(f"UPDATE {FQN}.DQ_DATASET SET DRIFT_POLICY = ? WHERE DATASET_ID = ?",
-                        params=[new_policy, ds_id]).collect()
+            session.sql(f"UPDATE {FQN}.DQ_DATASET SET DRIFT_POLICY = ?, AUTO_ACCEPT_INFO_DRIFT = ? WHERE DATASET_ID = ?",
+                        params=[new_policy, new_auto, ds_id]).collect()
             st.success("\u2705  Policy saved.")
 
-    if changes:
+    if changes and status != "CHECK_FAILED":
         st.markdown("**Accept the new schema**")
         st.caption("Makes the current source schema the baseline and closes the open changes. "
                    "Optionally point rules, key columns and the incremental column at renamed columns.")
@@ -409,6 +419,6 @@ def _schema_drift_view(datasets_df):
     with st.expander("Drift history"):
         st.dataframe(session.sql(
             f"SELECT DRIFT_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME, OLD_TYPE, NEW_TYPE, SEVERITY, STATUS, "
-            f"FIRST_SEEN_AT, LAST_SEEN_AT, SEEN_COUNT, RESOLVED_BY, RESOLVED_AT FROM {FQN}.DQ_SCHEMA_DRIFT_LOG "
+            f"FIRST_SEEN_AT, LAST_SEEN_AT, SEEN_COUNT, ALERTED_AT, RESOLVED_BY, RESOLVED_AT FROM {FQN}.DQ_SCHEMA_DRIFT_LOG "
             f"WHERE DATASET_ID = ? ORDER BY DRIFT_ID DESC LIMIT 100", params=[ds_id]).to_pandas(),
             use_container_width=True, hide_index=True)

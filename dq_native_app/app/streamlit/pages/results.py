@@ -75,6 +75,10 @@ def page():
                         for c in _ds.get("changes", []) if c.get("severity") == "BREAKING")
         st.error(f"\U0001f9ec  Schema drift at run start ({_bc}); policy {_ds.get('policy')} \u2014 "
                  f"{'run blocked' if _ds.get('blocked') else 'skipped rules: ' + str(_ds.get('skipped_rule_ids') or 'none')}.")
+    elif run_row.get("DRIFT_STATUS") == "CHECK_FAILED":
+        _ds = json_lib.loads(run_row["DRIFT_SUMMARY"]) if run_row.get("DRIFT_SUMMARY") else {}
+        st.error(f"\U0001f9ec  Schema check failed at run start ({_ds.get('check_error') or 'unknown error'}); "
+                 f"policy {_ds.get('policy')} \u2014 {'run blocked' if _ds.get('blocked') else 'rules ran anyway'}.")
     if run_row["RUN_MODE"] == "INCREMENTAL":
         rows_txt = int(run_row["ROWS_IN_WINDOW"]) if pd.notna(run_row["ROWS_IN_WINDOW"]) else "?"
         st.info(f"\u23f1\ufe0f  Incremental run \u2014 window ({run_row['WINDOW_START']}, {run_row['WINDOW_END']}], "

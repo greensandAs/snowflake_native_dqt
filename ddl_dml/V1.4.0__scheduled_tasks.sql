@@ -81,6 +81,7 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
     run_status = None
     error_msg = None
     batch_id = None
+    project_drift = 0   # datasets of a project run that returned 409 (rules skipped / blocked by drift)
 
     try:
         if P_SCHEDULE_TYPE == "PROJECT":
@@ -89,6 +90,9 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
                 result = json.loads(result)
             run_status = result.get("status", "UNKNOWN")
             result_code = result.get("overall_code")
+            project_drift = int(result.get("schema_drift") or 0)
+            if project_drift and run_status != "ERROR":
+                run_status = "SCHEMA_DRIFT"
             batch_id = result.get("batch_id")
         else:
             result_code = int(session.call(f"{fw}.EXECUTE_DQ_RULES_MASTER", int(P_TARGET_ID)))
@@ -100,7 +104,9 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
 
     completed = datetime.datetime.now()
 
-    # Schema drift alert (V1.9.0): email when a dataset run in this schedule found BREAKING drift.
+    # Schema drift alert (V1.9.0, de-duplicated in V1.9.1): email BREAKING / CHECK_FAILED changes found by the
+    # dataset runs of this schedule that were never emailed (DQ_SCHEMA_DRIFT_LOG.ALERTED_AT, shared with the daily
+    # scan). A drift that stays open is reported once, not on every run. ALERTED_AT is set only when the email is sent.
     # SP_SEND_DQ_ALERT is a no-op unless DQ_ALERT_CONFIG has SCHEMA_DRIFT enabled.
     try:
         if P_SCHEDULE_TYPE == "PROJECT" and batch_id is not None:
@@ -109,25 +115,42 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
             where, wparams = ("l.DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM " + fw +
                               ".DQ_DATASET_RUN_LOG WHERE DATASET_ID = ?)"), [int(P_TARGET_ID)]
         drift_rows = session.sql(
-            f"SELECT l.DATASET_ID, d.DATASET_NAME, l.DATASET_RUN_ID, l.RUN_STATUS, l.DRIFT_SUMMARY "
+            f"SELECT l.DATASET_ID, d.DATASET_NAME, l.DATASET_RUN_ID, l.RUN_STATUS, l.DRIFT_STATUS, l.DRIFT_SUMMARY "
             f"FROM {fw}.DQ_DATASET_RUN_LOG l LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
-            f"WHERE {where} AND l.DRIFT_STATUS = 'BREAKING'", params=wparams).collect()
+            f"WHERE {where} AND l.DRIFT_STATUS IN ('BREAKING', 'CHECK_FAILED')", params=wparams).collect()
         if drift_rows:
+            ds_ids = [int(r["DATASET_ID"]) for r in drift_rows]
+            unalerted = session.sql(
+                f"SELECT DRIFT_ID, DATASET_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME FROM {fw}.DQ_SCHEMA_DRIFT_LOG "
+                f"WHERE STATUS = 'OPEN' AND SEVERITY = 'BREAKING' AND ALERTED_AT IS NULL "
+                f"AND ARRAY_CONTAINS(DATASET_ID::VARIANT, PARSE_JSON(?)::ARRAY) ORDER BY DATASET_ID, DRIFT_ID",
+                params=[json.dumps(ds_ids)]).collect()
             lines = []
             for r in drift_rows:
+                new = [c for c in unalerted if int(c["DATASET_ID"]) == int(r["DATASET_ID"])]
+                if not new:
+                    continue
                 info = json.loads(r["DRIFT_SUMMARY"]) if r["DRIFT_SUMMARY"] else {}
                 changes = "; ".join(
-                    f"{c.get('change_type')} {c.get('column_name') or ''}"
-                    + (f" -> {c.get('new_column_name')}" if c.get("new_column_name") else "")
-                    for c in info.get("changes", []) if c.get("severity") == "BREAKING")
+                    f"{c['CHANGE_TYPE']} {c['COLUMN_NAME'] or ''}".strip()
+                    + (f" -> {c['NEW_COLUMN_NAME']}" if c["NEW_COLUMN_NAME"] else "") for c in new)
+                if r["DRIFT_STATUS"] == "CHECK_FAILED" and info.get("check_error"):
+                    changes += f" ({str(info.get('check_error'))[:200]})"
                 lines.append(f"- {r['DATASET_NAME']} (dataset {r['DATASET_ID']}, run {r['DATASET_RUN_ID']}, "
                              f"{r['RUN_STATUS']}, policy {info.get('policy')}): {changes}; "
                              f"rules skipped: {info.get('skipped_rule_ids') or 'none'}")
-            session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
-                         f"DQ schema drift in scheduled run (schedule {int(P_SCHEDULE_ID)})",
-                         "Breaking schema changes were found when the scheduled DQ run started:\n\n"
-                         + "\n".join(lines)
-                         + "\n\nReview and accept them on the DQ app's Datasets > Schema page.")
+            if lines:
+                sent = session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
+                                    f"DQ schema drift in scheduled run (schedule {int(P_SCHEDULE_ID)})",
+                                    "Breaking schema changes were found when the scheduled DQ run started:\n\n"
+                                    + "\n".join(lines)
+                                    + "\n\nLater runs skip the same rules until the change is accepted; "
+                                      "they are not emailed again.\n"
+                                      "Review and accept them on the DQ app's Datasets > Schema page.")
+                if sent == "SENT":
+                    session.sql(f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET ALERTED_AT = CURRENT_TIMESTAMP() "
+                                f"WHERE ARRAY_CONTAINS(DRIFT_ID::VARIANT, PARSE_JSON(?)::ARRAY)",
+                                params=[json.dumps([int(c["DRIFT_ID"]) for c in unalerted])]).collect()
     except Exception:
         pass
 
@@ -144,6 +167,17 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
         ).collect()
     except Exception:
         pass
+
+    # V1.9.1: fail the task (after logging) when the run errored or hit schema drift, so Snowflake task history and
+    # task monitoring show it. Rule failures (FAILURE) keep the task green; they are DQ results, not job problems.
+    # Schedule tasks are created with SUSPEND_TASK_AFTER_NUM_FAILURES = 0, so this never suspends a schedule.
+    # WARN-policy drift runs every rule, so it is emailed but does not fail the task.
+    if run_status in ("ERROR", "SCHEMA_DRIFT") or project_drift:
+        raise Exception(
+            f"DQ schedule {int(P_SCHEDULE_ID)} ({P_SCHEDULE_TYPE} {int(P_TARGET_ID)}): "
+            + ("schema drift - rules skipped or run blocked; see Datasets > Schema"
+               if run_status != "ERROR" else f"execution error: {error_msg}")
+            + f" (result code {result_code}, batch {batch_id})")
 
     return {
         "schedule_id": int(P_SCHEDULE_ID),
@@ -225,6 +259,8 @@ def main(session):
                     f"CREATE OR REPLACE TASK {fq_task}\n"
                     f"  WAREHOUSE = {warehouse}\n"
                     f"  SCHEDULE = 'USING CRON {cron_expr} {timezone}'\n"
+                    # V1.9.1: the wrapper fails the task on drift / errors; never auto-suspend the schedule for it
+                    f"  SUSPEND_TASK_AFTER_NUM_FAILURES = 0\n"
                     f"  QUERY_TAG = '{{\"app\":\"DQ_FRAMEWORK\",\"component\":\"SCHEDULE\",\"schedule\":\"{''.join(ch for ch in schedule_name if ch.isalnum() or ch in '_- ')}\"}}'\n"
                     f"  COMMENT = 'DQ Schedule: {schedule_name} ({schedule_type} ID={target_id})'\n"
                     f"AS\n"

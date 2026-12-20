@@ -1,751 +1,6 @@
 
-√_
-utility/deploy.pyÅ_# DQ Framework deployment utility: platform setup, framework DDL/procedures, Streamlit app, grants
-# Co-authored with CoCo
-from __future__ import annotations
-
-import glob
-import io
-import os
-import sys
-import time
-
-try:
-    import snowflake.connector
-    from snowflake.connector.util_text import split_statements
-except ImportError:
-    sys.exit("snowflake-connector-python is required:  pip install snowflake-connector-python")
-
-
-def _resolve_script_dir() -> str:
-    # __file__ is undefined when run on a Workspaces/notebook kernel
-    try:
-        return os.path.dirname(os.path.abspath(__file__))
-    except NameError:
-        cwd = os.getcwd()
-        for candidate in (cwd, os.path.join(cwd, "utility")):
-            if os.path.exists(os.path.join(candidate, "deploy.py")):
-                return candidate
-        return os.path.join(cwd, "utility")
-
-
-# ‚îÄ‚îÄ Paths ‚Äî resolve relative to this script's location (DQM/utility/) ‚îÄ‚îÄ
-SCRIPT_DIR = _resolve_script_dir()
-PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)  # DQM/
-INFRA_DIR = os.path.join(PROJECT_ROOT, "infra")
-DDL_DIR = os.path.join(PROJECT_ROOT, "ddl_dml")
-SEED_FILE = os.path.join(PROJECT_ROOT, "ddl_dml", "V1.1.0__seed_metadata.sql")
-PROC_DIR = os.path.join(PROJECT_ROOT, "procedures")
-HANDLER_DIR = os.path.join(PROC_DIR, "Handlers")
-APP_DIR = os.path.join(PROJECT_ROOT, "app")
-GRANTS_FILE = os.path.join(PROJECT_ROOT, "early_access_rollout.sql")
-
-FRAMEWORK_DB = "DQ_FRAMEWORK"
-FRAMEWORK_SCHEMA = "METADATA"
-
-# ‚îÄ‚îÄ Platform objects (created by infra/V0.0.0__platform_setup.sql) ‚îÄ‚îÄ
-ADMIN_ROLE = "ACCOUNTADMIN"
-OWNER_ROLE = "DWHBI_DEVELOPER"
-OWNER_WAREHOUSE = "DWHBI_DEVELOPER_WH"
-COMPUTE_POOL = "DQM_COMPUTE_POOL_XS"
-
-# ‚îÄ‚îÄ Streamlit app ‚îÄ‚îÄ
-APP_SCHEMA = "APP"
-APP_NAME = "DQAPP_EA"
-APP_TITLE = "DATA QUALITY APP (EA)"
-APP_STAGE = f"{FRAMEWORK_DB}.{APP_SCHEMA}.{APP_NAME}_SRC"
-APP_RUNTIME = "SYSTEM$ST_CONTAINER_RUNTIME_PY3_11"
-
-# "all" runs every phase in this order
-PHASE_ORDER = ( "tables", "seed", "procedures", "streamlit")
-PHASES = PHASE_ORDER + ("all",)
-# Phases needing account-level privileges run as ADMIN_ROLE; everything else as
-# OWNER_ROLE so the objects it creates are owned by DWHBI_DEVELOPER.
-ADMIN_PHASES = ("infra", "grants")
-
-# Schemachange-compatible variable substitution
-VARS = {
-    "framework_db": FRAMEWORK_DB,
-    "framework_schema": FRAMEWORK_SCHEMA,
-    "error_schema": "DQ_ERRORS",
-}
-
-
-def get_connection():
-    token_path = os.environ.get("SNOWFLAKE_TOKEN_FILE_PATH", "/snowflake/session/token")
-    if os.path.exists(token_path) and os.environ.get("SNOWFLAKE_HOST"):
-        with open(token_path) as fh:
-            token = fh.read().strip()
-        return snowflake.connector.connect(
-            host=os.environ["SNOWFLAKE_HOST"],
-            account=os.environ.get("SNOWFLAKE_ACCOUNT"),
-            token=token,
-            authenticator="oauth",
-            warehouse=os.environ.get("SNOWFLAKE_WAREHOUSE", "COMPUTE_WH"),
-        )
-    return snowflake.connector.connect(
-        account=os.environ["SNOWFLAKE_ACCOUNT"],
-        user=os.environ["SNOWFLAKE_USER"],
-        password=os.environ.get("SNOWFLAKE_PASSWORD"),
-        authenticator=os.environ.get("SNOWFLAKE_AUTHENTICATOR", "snowflake"),
-        role=os.environ.get("SNOWFLAKE_ROLE"),
-        warehouse=os.environ.get("SNOWFLAKE_WAREHOUSE", "COMPUTE_WH"),
-    )
-
-
-def _short(err: str) -> str:
-    # First two lines carry the error code and the actual reason
-    return " ".join(err.splitlines()[:2]) if err else ""
-
-
-def _is_comment_only(stmt: str) -> bool:
-    return all(not ln.strip() or ln.strip().startswith("--") for ln in stmt.splitlines())
-
-
-def run_file(conn, path: str) -> tuple[bool, str]:
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        sql = fh.read()
-    # Substitute schemachange {{var}} placeholders
-    for key, val in VARS.items():
-        sql = sql.replace("{{" + key + "}}", val)
-    try:
-        # Comments are kept (procedure bodies need them), but a trailing comment-only
-        # chunk after the last ';' would be sent as an "Empty SQL statement"
-        for stmt, _ in split_statements(io.StringIO(sql), remove_comments=False):
-            if _is_comment_only(stmt):
-                continue
-            conn.cursor().execute(stmt)
-        return True, ""
-    except Exception as e:
-        return False, str(e)
-
-
-def collect_files(phase: str) -> list[str]:
-    files: list[str] = []
-    if phase == "infra":
-        files.extend(sorted(glob.glob(os.path.join(INFRA_DIR, "V*__*.sql"))))
-    if phase == "tables":
-        # DDL files: V1.0.0__create_framework_tables.sql etc.
-        ddl_files = sorted(glob.glob(os.path.join(DDL_DIR, "V*__*.sql")))
-        # Exclude seed files from DDL phase (they go in "seed")
-        files.extend(f for f in ddl_files if "seed" not in os.path.basename(f).lower())
-    if phase == "seed":
-        # Seed files: V1.1.0__seed_metadata.sql or any file with "seed" in name
-        seed_files = sorted(glob.glob(os.path.join(DDL_DIR, "V*__*seed*.sql")))
-        if seed_files:
-            files.extend(seed_files)
-        elif os.path.exists(SEED_FILE):
-            files.append(SEED_FILE)
-    if phase == "procedures":
-        # Orchestrators first (order matters: master before project), then the
-        # remaining top-level procs (profiler, recommender, rule library)
-        ordered = ("R__execute_dq_rules_master.sql", "R__execute_dq_rules_project.sql")
-        for fn in ordered:
-            p = os.path.join(PROC_DIR, fn)
-            if os.path.exists(p):
-                files.append(p)
-        files.extend(
-            p for p in sorted(glob.glob(os.path.join(PROC_DIR, "R__*.sql")))
-            if os.path.basename(p) not in ordered
-        )
-        # Then all handlers
-        files.extend(sorted(glob.glob(os.path.join(HANDLER_DIR, "R__*.sql"))))
-    if phase == "grants" and os.path.exists(GRANTS_FILE):
-        files.append(GRANTS_FILE)
-    return files
-
-
-def _exec(conn, sql: str):
-    return conn.cursor().execute(sql).fetchall()
-
-
-def set_context(conn, phase: str) -> None:
-    role = ADMIN_ROLE if phase in ADMIN_PHASES else OWNER_ROLE
-    _exec(conn, f"USE ROLE {role}")
-    # Keep ownership with the primary role only
-    _exec(conn, "USE SECONDARY ROLES NONE")
-    if phase != "infra":
-        _exec(conn, f"USE WAREHOUSE {OWNER_WAREHOUSE}")
-        _exec(conn, f"USE DATABASE {FRAMEWORK_DB}")
-        _exec(conn, f"USE SCHEMA {FRAMEWORK_SCHEMA}")
-
-
-def grant_owner_role_to_current_user(conn) -> None:
-    user = _exec(conn, "SELECT CURRENT_USER()")[0][0]
-    _exec(conn, f'GRANT ROLE {OWNER_ROLE} TO USER "{user}"')
-
-
-def _app_artifacts() -> list[str]:
-    """Artifacts listed in app/snowflake.yml (falls back to every file under app/)."""
-    try:
-        import yaml
-
-        with open(os.path.join(APP_DIR, "snowflake.yml"), encoding="utf-8") as fh:
-            spec = yaml.safe_load(fh)
-        for mixin in (spec.get("mixins") or {}).values():
-            if mixin.get("artifacts"):
-                return list(mixin["artifacts"])
-        for entity in (spec.get("entities") or {}).values():
-            if entity.get("artifacts"):
-                return list(entity["artifacts"])
-    except Exception as e:
-        print(f"  Warning: could not read artifacts from snowflake.yml ({e}); uploading app/ tree")
-    skip = {"snowflake.yml", "environment.yml"}
-    return sorted(
-        os.path.relpath(os.path.join(root, fn), APP_DIR)
-        for root, _, names in os.walk(APP_DIR)
-        for fn in names
-        if fn not in skip and "__pycache__" not in root
-    )
-
-
-def deploy_streamlit(conn) -> tuple[int, list[tuple[str, str]]]:
-    """Upload app/ to a stage and (re)create the Streamlit app as OWNER_ROLE."""
-    failed: list[tuple[str, str]] = []
-    _exec(conn, f"CREATE SCHEMA IF NOT EXISTS {FRAMEWORK_DB}.{APP_SCHEMA}")
-    _exec(
-        conn,
-        f"CREATE STAGE IF NOT EXISTS {APP_STAGE} "
-        "ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE') DIRECTORY = (ENABLE = TRUE) "
-        "COMMENT = 'Source files for the DQ Framework Streamlit app'",
-    )
-    uploaded = 0
-    for rel in _app_artifacts():
-        local = os.path.join(APP_DIR, rel)
-        if not os.path.exists(local):
-            failed.append((f"app/{rel}", "artifact listed in snowflake.yml not found"))
-            continue
-        subdir = os.path.dirname(rel).replace(os.sep, "/")
-        target = f"@{APP_STAGE}/{subdir}" if subdir else f"@{APP_STAGE}"
-        try:
-            _exec(conn, f"PUT 'file://{local}' '{target}' AUTO_COMPRESS = FALSE OVERWRITE = TRUE")
-            uploaded += 1
-        except Exception as e:
-            failed.append((f"app/{rel}", str(e)))
-    print(f"  Uploaded {uploaded} file(s) to @{APP_STAGE}")
-
-    fq_app = f"{FRAMEWORK_DB}.{APP_SCHEMA}.{APP_NAME}"
-    try:
-        _exec(
-            conn,
-            f"CREATE OR REPLACE STREAMLIT {fq_app}\n"
-            f"  FROM '@{APP_STAGE}'\n"
-            "  MAIN_FILE = 'streamlit_app.py'\n"
-            f"  QUERY_WAREHOUSE = {OWNER_WAREHOUSE}\n"
-            f"  COMPUTE_POOL = {COMPUTE_POOL}\n"
-            f"  RUNTIME_NAME = '{APP_RUNTIME}'\n"
-            f"  TITLE = '{APP_TITLE}'\n"
-            "  COMMENT = 'DQ Framework admin UI (deployed by utility/deploy.py)'",
-        )
-        print(f"  OK: STREAMLIT {fq_app} (owner {OWNER_ROLE}, pool {COMPUTE_POOL}, wh {OWNER_WAREHOUSE})")
-    except Exception as e:
-        failed.append((f"STREAMLIT {fq_app}", str(e)))
-    return (0 if failed else 1), failed
-
-
-def deploy(phase: str = "all") -> int:
-    phases = PHASE_ORDER if phase == "all" else (phase,)
-    print(f"Phase(s): {', '.join(phases)}")
-    if "tables" in phases:
-        print("'tables' phase uses CREATE TABLE IF NOT EXISTS ‚Äî existing tables/data preserved.")
-
-    conn = get_connection()
-    ok, failed = 0, []
-    t0 = time.time()
-    for p in phases:
-        print(f"\n‚îÄ‚îÄ {p} ‚îÄ‚îÄ")
-        try:
-            set_context(conn, p)
-        except Exception as e:
-            failed.append((f"[{p}] session context", str(e)))
-            print(f"  FAIL: could not set role/context for '{p}': {_short(str(e))}")
-            if p == "infra" or phase != "all":
-                break
-            continue
-
-        if p == "streamlit":
-            n_ok, errs = deploy_streamlit(conn)
-            ok += n_ok
-            failed.extend(errs)
-            for rel, err in errs:
-                print(f"  FAIL: {rel}\n       {_short(err)}")
-            continue
-
-        files = collect_files(p)
-        if not files:
-            print(f"  No files found for phase '{p}' (project root: {PROJECT_ROOT}).")
-            continue
-        for f in files:
-            rel = os.path.relpath(f, PROJECT_ROOT)
-            success, err = run_file(conn, f)
-            if success:
-                ok += 1
-                print(f"  OK: {rel}")
-            else:
-                failed.append((rel, err))
-                print(f"  FAIL: {rel}\n       {_short(err)}")
-
-        if p == "infra":
-            try:
-                grant_owner_role_to_current_user(conn)
-                print(f"  OK: granted {OWNER_ROLE} to current user")
-            except Exception as e:
-                failed.append((f"GRANT ROLE {OWNER_ROLE}", str(e)))
-            if failed:
-                # Later phases depend on the role, warehouse and database
-                print("  Infra setup failed ‚Äî stopping.")
-                break
-
-    conn.close()
-    dur = time.time() - t0
-    print(f"\nDone in {dur:.1f}s ‚Äî {ok} succeeded, {len(failed)} failed.")
-    if failed:
-        print("\nFailures:")
-        for rel, err in failed:
-            print(f"  - {rel}: {_short(err)}")
-        return 1
-    return 0
-
-
-def _in_kernel() -> bool:
-    return "ipykernel" in sys.modules or "IPython" in sys.modules
-
-
-if __name__ == "__main__":
-    # On a kernel, sys.argv holds kernel args (e.g. "-f conn.json"), so only accept known phases
-    args = [a for a in sys.argv[1:] if a.lstrip("-") != "phase"]
-    arg = args[0].lstrip("-") if args else "all"
-    phase = arg if arg in PHASES else "all"
-    rc = deploy(phase=phase)
-    if not _in_kernel():
-        sys.exit(rc)
-    elif rc:
-        print(f"Deployment finished with exit code {rc}.")
-*
-¿–ùŸ 1e238e89dcbee7f553605f5b9da9f700
-i
-app/pages/__init__.py$# DQ Framework page modules package
-*
-‡œùŸ e164e62cb68feeb0c13a56a553e2ed4a
-‘¿
-app/pages/datasets.pyç¿# Datasets CRUD page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import json as json_lib
-import pandas as pd
-from shared.db import (session, FQN, get_databases, get_schemas, get_tables, get_columns,
-                       get_columns_with_types)
-from shared.helpers import empty_state, search_df, paginate, sticky_header
-
-
-def page():
-    sticky_header("Configuration &rsaquo; Datasets", "Register and manage datasets")
-
-    @st.cache_data(ttl=60)
-    def load_datasets():
-        return session.sql(
-            f"SELECT d.DATASET_ID,d.PROJECT_ID,p.PROJECT_NAME,"
-            f"d.DATASET_TYPE,d.DATASET_NAME,d.DATABASE_NAME,"
-            f"d.SCHEMA_NAME,d.TABLE_NAME,d.CREATED_BY,d.CREATED_TIMESTAMP "
-            f"FROM {FQN}.DQ_DATASET d "
-            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
-            f"ORDER BY d.CREATED_TIMESTAMP DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_projects_for_ds():
-        return session.sql(
-            f"SELECT PROJECT_ID,PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME"
-        ).to_pandas()
-
-    datasets_df = load_datasets()
-    projects_df = load_projects_for_ds()
-    proj_options = (dict(zip(projects_df["PROJECT_NAME"], projects_df["PROJECT_ID"]))
-                    if not projects_df.empty else {})
-
-    # Use session-state-driven view switching instead of st.tabs to prevent
-    # the view from resetting to the dataset list when widgets on Create rerun.
-    if "ds_view" not in st.session_state:
-        st.session_state.ds_view = "list"
-
-    col_list, col_new, col_incr, col_schema = st.columns([1, 1, 1, 1])
-    with col_list:
-        if st.button("\U0001f4cb  All Datasets", use_container_width=True,
-                     type="primary" if st.session_state.ds_view == "list" else "secondary"):
-            st.session_state.ds_view = "list"
-            st.rerun()
-    with col_new:
-        if st.button("\u2795  Create New", use_container_width=True,
-                     type="primary" if st.session_state.ds_view == "create" else "secondary"):
-            st.session_state.ds_view = "create"
-            st.rerun()
-    with col_incr:
-        if st.button("\u23f1\ufe0f  Incremental Settings", use_container_width=True,
-                     type="primary" if st.session_state.ds_view == "incremental" else "secondary"):
-            st.session_state.ds_view = "incremental"
-            st.rerun()
-    with col_schema:
-        if st.button("\U0001f9ec  Schema", use_container_width=True,
-                     type="primary" if st.session_state.ds_view == "schema" else "secondary"):
-            st.session_state.ds_view = "schema"
-            st.rerun()
-
-    st.divider()
-
-    if st.session_state.ds_view == "list":
-        if datasets_df.empty:
-            empty_state("\U0001f4e6", "No datasets yet",
-                        "Link a table or SQL query to start writing rules.")
-        else:
-            srch = st.text_input("\U0001f50d  Search datasets\u2026", label_visibility="collapsed",
-                                 key="ds_search", placeholder="Name, database, table\u2026")
-            filtered = search_df(datasets_df, srch)
-            st.caption(f"{len(filtered)} of {len(datasets_df)} datasets")
-            page_df = paginate(filtered, "datasets")
-            st.dataframe(page_df, use_container_width=True, hide_index=True,
-                column_config={
-                    "DATASET_ID":    st.column_config.NumberColumn("ID", width=55),
-                    "PROJECT_NAME":  st.column_config.TextColumn("Project", width=130),
-                    "DATASET_TYPE":  st.column_config.TextColumn("Type", width=80),
-                    "DATASET_NAME":  st.column_config.TextColumn("Name", width=160),
-                    "DATABASE_NAME": st.column_config.TextColumn("Database", width=120),
-                    "SCHEMA_NAME":   st.column_config.TextColumn("Schema", width=120),
-                    "TABLE_NAME":    st.column_config.TextColumn("Table", width=130),
-                    "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
-                        "Created", format="MMM DD, YYYY"),
-                    "PROJECT_ID":    None,
-                    "CREATED_BY":    None,
-                })
-
-    elif st.session_state.ds_view == "create":
-        if not proj_options:
-            st.warning("\u26a0\ufe0f  No projects found \u2014 create a project first.")
-        else:
-            st.markdown('<div class="card"><div class="card-title">\U0001f4e6  Dataset Details</div>',
-                        unsafe_allow_html=True)
-
-            d_project = st.selectbox("Project *", list(proj_options.keys()), key="ds_project")
-            d_type = st.selectbox(
-                "Dataset Type *", ["TABLE", "QUERY"],
-                help="TABLE = direct table \u00b7 QUERY = custom SQL. "
-                     "(Reconciliation is now a rule: add 'expect_table_row_count_to_equal_other_table'.)",
-            )
-            d_name = st.text_input("Dataset Name *", placeholder="e.g., Customer Master")
-            d_desc = st.text_area("Description", placeholder="What data does this contain?",
-                                  height=70)
-
-            d_db = d_schema_val = d_table = d_custom_sql = None
-            d_pk = []
-
-            if d_type == "TABLE":
-                st.markdown(
-                    '<div class="card-title" style="margin-top:1rem">\U0001f5c4\ufe0f  Source Location</div>',
-                    unsafe_allow_html=True)
-                c1, c2, c3 = st.columns(3)
-                with c1: d_db = st.selectbox("Database *", get_databases(), key="ds_db")
-                with c2:
-                    d_schema_val = st.selectbox("Schema *",
-                        get_schemas(d_db) if d_db else [], key="ds_schema")
-                with c3:
-                    d_table = st.selectbox("Table *",
-                        get_tables(d_db, d_schema_val) if d_db and d_schema_val else [],
-                        key="ds_table")
-                if d_db and d_schema_val and d_table:
-                    d_pk = st.multiselect("Primary Key Columns",
-                                          options=get_columns(d_db, d_schema_val, d_table),
-                                          key="ds_pk",
-                                          help="Columns that uniquely identify each row")
-
-            elif d_type == "QUERY":
-                d_custom_sql = st.text_area("Custom SQL Query *",
-                    placeholder="SELECT * FROM schema.table WHERE \u2026", height=150, key="ds_sql")
-
-            st.markdown('</div>', unsafe_allow_html=True)
-
-            d_incr, d_incr_col, d_lookback, d_full_every = _incremental_inputs(
-                "new", d_type, d_db, d_schema_val, d_table)
-            d_policy = POLICY_OPTIONS[st.selectbox("If the source schema changes", list(POLICY_OPTIONS.keys()),
-                                                   help=POLICY_HELP, key="ds_policy")]
-
-            if st.button("\u2728  Create Dataset", use_container_width=True, type="primary"):
-                if not d_name.strip():
-                    st.error("\u274c  Dataset Name is required.")
-                elif d_type == "TABLE" and not (d_db and d_schema_val and d_table):
-                    st.error("\u274c  Database, Schema, and Table are all required.")
-                elif d_type == "QUERY" and not d_custom_sql:
-                    st.error("\u274c  Custom SQL is required.")
-                elif d_incr and not d_incr_col:
-                    st.error("\u274c  Pick the date / timestamp column for incremental checks.")
-                else:
-                    try:
-                        pid = int(proj_options[d_project])
-                        pk_json = json_lib.dumps({"primary_key": [k.upper() for k in d_pk]}) if d_pk else None
-                        nid = int(session.sql(
-                            f"SELECT COALESCE(MAX(DATASET_ID),0)+1 n FROM {FQN}.DQ_DATASET"
-                        ).to_pandas()["N"][0])
-                        ds_vals = {
-                            "DATASET_NAME": d_name.strip().upper(), "DATASET_TYPE": d_type,
-                            "DATABASE_NAME": (d_db or "").upper() or None,
-                            "SCHEMA_NAME": (d_schema_val or "").upper() or None,
-                            "TABLE_NAME": (d_table or "").upper() or None,
-                            "CUSTOM_SQL": d_custom_sql or None,
-                            "DATASET_DESCRIPTION": d_desc.strip().capitalize() or None,
-                        }
-                        # Final onboarding step: profile first; register the dataset only if profiling succeeds
-                        prof = None
-                        with st.spinner("Profiling dataset\u2026"):
-                            try:
-                                prof = json_lib.loads(session.sql(
-                                    f"CALL {FQN}.SP_DATA_PROFILER(?, 1000000, PARSE_JSON(?))",
-                                    params=[nid, json_lib.dumps(ds_vals)]).collect()[0][0])
-                            except Exception as call_err:
-                                st.error(f"\u274c  Profiling could not start \u2014 dataset not created: {call_err}")
-                        if prof is None:
-                            pass
-                        elif prof.get("status") != "SUCCESS":
-                            run_ref = prof.get("run_id") or "\u2014"
-                            st.error(f"\u274c  Profiling failed at step **{prof.get('step', 'UNKNOWN')}** \u2014 "
-                                     f"dataset not created: {prof.get('error') or prof.get('reason') or prof}"
-                                     f"  \n`run_id: {run_ref}`")
-                            if prof.get("run_id"):
-                                with st.expander("Profiler audit log for this run"):
-                                    st.dataframe(session.sql(
-                                        f"SELECT STEP, STATUS, MESSAGE, LOG_TIMESTAMP "
-                                        f"FROM {FQN}.PROFILER_AUDIT_LOGS WHERE RUN_ID = ? ORDER BY LOG_TIMESTAMP",
-                                        params=[prof["run_id"]]).to_pandas(),
-                                        use_container_width=True, hide_index=True)
-                        else:
-                            session.sql(
-                                f"INSERT INTO {FQN}.DQ_DATASET "
-                                f"(DATASET_ID,PROJECT_ID,DATASET_TYPE,DATASET_NAME,DATABASE_NAME,"
-                                f"SCHEMA_NAME,TABLE_NAME,CUSTOM_SQL,PRIMARY_KEY_COLUMNS,"
-                                f"DATASET_DESCRIPTION,IS_INCREMENTAL,INCR_DATE_COLUMN_1,INCR_LOOKBACK_MINUTES,"
-                                f"FULL_RUN_EVERY_DAYS,DRIFT_POLICY,CREATED_BY,CREATED_TIMESTAMP) "
-                                f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
-                                params=[nid, pid, d_type, ds_vals["DATASET_NAME"], ds_vals["DATABASE_NAME"],
-                                        ds_vals["SCHEMA_NAME"], ds_vals["TABLE_NAME"], ds_vals["CUSTOM_SQL"],
-                                        pk_json, ds_vals["DATASET_DESCRIPTION"],
-                                        d_incr, d_incr_col if d_incr else None,
-                                        d_lookback if d_incr else None,
-                                        (d_full_every or None) if d_incr else None, d_policy],
-                            ).collect()
-                            # Schema baseline for drift detection (V1.9.0); a failure here doesn't block creation
-                            try:
-                                session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, NULL, 'CREATED')",
-                                            params=[nid]).collect()
-                            except Exception as base_err:
-                                st.warning(f"\u26a0\ufe0f  Schema baseline not saved; the first run will create it: {base_err}")
-                            st.success(f"\u2705  Dataset **{d_name.upper()}** created \u2014 ID {nid} \u00b7 "
-                                       f"profiled {prof['columns']} columns over {prof['profiled_rows']:,} rows")
-                            load_datasets.clear()
-                            st.session_state.ds_view = "list"
-                            st.rerun()
-                    except Exception as e:
-                        st.error(f"\u274c  {e}")
-
-    elif st.session_state.ds_view == "incremental":
-        _incremental_settings(datasets_df)
-
-    elif st.session_state.ds_view == "schema":
-        _schema_drift_view(datasets_df)
-
-
-DATE_TYPES = ("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ")
-
-# DQ_DATASET.DRIFT_POLICY (V1.9.0): what a run does when a schema change breaks rules
-POLICY_OPTIONS = {"Skip affected rules (recommended)": "SKIP_BROKEN", "Warn only, run all rules": "WARN",
-                  "Block the whole run": "BLOCK"}
-POLICY_HELP = ("Checked when every run starts. Skip: rules using a dropped, renamed or retyped column are skipped "
-               "and the run is flagged SCHEMA_DRIFT; other rules still run. Warn: everything runs, the change is "
-               "logged. Block: nothing runs until the change is accepted. A changed key or incremental column "
-               "affects every rule.")
-
-
-def _incremental_inputs(key, ds_type, db, sch, tbl, current=None):
-    """Incremental card shared by Create New and Incremental Settings (V1.8.0).
-    Returns (enabled, date column, look-back minutes, full run every N days)."""
-    current = current or {}
-    st.markdown('<div class="card"><div class="card-title">\u23f1\ufe0f  Incremental checks</div>',
-                unsafe_allow_html=True)
-    st.caption("Row-level rules check only rows newer than the watermark (minus the look-back). "
-               "Table-level rules (row count, schema, aggregates) keep checking the whole table. "
-               "The first run always checks the whole table.")
-    enabled = st.toggle("Incremental", value=bool(current.get("IS_INCREMENTAL")), key=f"incr_on_{key}")
-    incr_col, lookback, full_every = None, 0, 0
-    if enabled:
-        current_col = current.get("INCR_DATE_COLUMN_1") or ""
-        if ds_type == "TABLE":
-            date_cols = []
-            if db and sch and tbl:
-                try:
-                    types = get_columns_with_types(db, sch, tbl)
-                    date_cols = [c for c, t in types.items() if t in DATE_TYPES]
-                except Exception:
-                    date_cols = []
-            if current_col and current_col not in date_cols:
-                date_cols.insert(0, current_col)
-            if not (db and sch and tbl):
-                st.caption("Pick the source table first.")
-            elif not date_cols:
-                st.warning("\u26a0\ufe0f  This table has no DATE or TIMESTAMP column, so it can't be checked incrementally.")
-            else:
-                incr_col = st.selectbox("Date / timestamp column *", date_cols,
-                                        index=date_cols.index(current_col) if current_col in date_cols else 0,
-                                        key=f"incr_col_{key}",
-                                        help="Must increase as rows are loaded or updated, e.g. UPDATED_AT or LOAD_TS.")
-        else:
-            incr_col = st.text_input("Date / timestamp column of the query result *", value=current_col,
-                                     key=f"incr_col_{key}").strip() or None
-        c1, c2 = st.columns(2)
-        with c1:
-            lookback = st.number_input("Look-back (minutes)", min_value=0, step=60,
-                                       value=int(current.get("INCR_LOOKBACK_MINUTES") or 0), key=f"incr_lb_{key}",
-                                       help="Re-check this much before the watermark to catch late-arriving rows.")
-        with c2:
-            full_every = st.number_input("Force a full run every N days (0 = never)", min_value=0, step=1,
-                                         value=int(current.get("FULL_RUN_EVERY_DAYS") or 0), key=f"incr_full_{key}")
-    st.markdown('</div>', unsafe_allow_html=True)
-    return enabled, incr_col, int(lookback), int(full_every)
-
-
-def _incremental_settings(datasets_df):
-    """Incremental settings for an existing dataset, plus its watermark (V1.8.0)."""
-    if datasets_df.empty:
-        empty_state("\u23f1\ufe0f", "No datasets yet", "Create a dataset first.")
-        return
-    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
-    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="incr_ds")]
-    ds = session.sql(
-        f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, IS_INCREMENTAL, INCR_DATE_COLUMN_1, "
-        f"INCR_LOOKBACK_MINUTES, FULL_RUN_EVERY_DAYS FROM {FQN}.DQ_DATASET WHERE DATASET_ID = ?",
-        params=[ds_id]).collect()[0].as_dict()
-    wm = session.sql(
-        f"SELECT INCR_COLUMN, WATERMARK_VALUE, LAST_RUN_ID, LAST_RUN_MODE, LAST_FULL_RUN_AT, UPDATED_AT "
-        f"FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).to_pandas()
-
-    st.caption("Change incremental settings of an existing dataset. New datasets set this on Create New.")
-    enabled, incr_col, lookback, full_every = _incremental_inputs(
-        str(ds_id), ds["DATASET_TYPE"], ds["DATABASE_NAME"], ds["SCHEMA_NAME"], ds["TABLE_NAME"], ds)
-
-    if st.button("\U0001f4be  Save incremental settings", type="primary", use_container_width=True):
-        if enabled and not incr_col:
-            st.error("\u274c  Pick the date / timestamp column.")
-        else:
-            session.sql(
-                f"UPDATE {FQN}.DQ_DATASET SET IS_INCREMENTAL = ?, INCR_DATE_COLUMN_1 = ?, "
-                f"INCR_LOOKBACK_MINUTES = ?, FULL_RUN_EVERY_DAYS = ? WHERE DATASET_ID = ?",
-                params=[enabled, incr_col,
-                        int(lookback), int(full_every) or None, ds_id]).collect()
-            st.success("\u2705  Saved. The next run with no watermark checks the whole table and sets it.")
-
-    st.markdown("**Watermark**")
-    if wm.empty or wm["WATERMARK_VALUE"].isna().all():
-        st.caption("No watermark yet \u2014 the first run will check the whole table and set it.")
-    else:
-        st.dataframe(wm, use_container_width=True, hide_index=True)
-        confirm = st.checkbox("I understand the next run will re-check the whole table", key=f"incr_rst_ok_{ds_id}")
-        if st.button("\u267b\ufe0f  Reset watermark", disabled=not confirm):
-            session.sql(f"DELETE FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).collect()
-            st.success("\u2705  Watermark reset.")
-            st.rerun()
-
-
-def _schema_drift_view(datasets_df):
-    """Baseline vs live schema, drift policy, accept-new-schema with rule fix-up, drift history (V1.9.0)."""
-    if datasets_df.empty:
-        empty_state("\U0001f9ec", "No datasets yet", "Create a dataset first.")
-        return
-    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
-    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="drift_ds")]
-    try:
-        res = json_lib.loads(session.sql(f"CALL {FQN}.SP_CHECK_SCHEMA_DRIFT(?, FALSE, 'PREFLIGHT', NULL)",
-                                         params=[ds_id]).collect()[0][0])
-    except Exception as e:
-        st.error(f"\u274c  Schema check failed: {e}")
-        return
-    status, changes = res.get("status"), res.get("changes") or []
-    if status == "BREAKING":
-        st.error(f"\U0001f6a8  Breaking schema change \u2014 rules affected: {res.get('broken_rule_ids') or 'all'}. "
-                 f"Policy: **{res.get('policy')}**.")
-    elif status == "INFO":
-        st.warning("\u26a0\ufe0f  The schema changed, but no rule depends on the changed columns.")
-    elif status == "BASELINE_CREATED":
-        st.info("\u2139\ufe0f  No baseline existed \u2014 the current schema was saved as the baseline.")
-    else:
-        st.success("\u2705  No schema drift: the source matches the baseline.")
-
-    if changes:
-        st.dataframe(pd.DataFrame([{
-            "Change": c.get("change_type"), "Column": c.get("column_name"), "New name": c.get("new_column_name"),
-            "Old type": c.get("old_type"), "New type": c.get("new_type"), "Severity": c.get("severity"),
-            "Rules affected": ", ".join(str(x) for x in c.get("affected_rule_ids") or []),
-            "Also affects": ", ".join(c.get("affects") or []), "Detail": c.get("detail")} for c in changes]),
-            use_container_width=True, hide_index=True)
-
-    cur_policy = session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P FROM {FQN}.DQ_DATASET "
-                             f"WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]["P"]
-    p1, p2 = st.columns([3, 1])
-    with p1:
-        new_policy = POLICY_OPTIONS[st.selectbox(
-            "If the source schema changes", list(POLICY_OPTIONS.keys()), help=POLICY_HELP, key=f"drift_pol_{ds_id}",
-            index=list(POLICY_OPTIONS.values()).index(cur_policy) if cur_policy in POLICY_OPTIONS.values() else 0)]
-    with p2:
-        st.write("")
-        if st.button("Save policy", key=f"drift_pol_save_{ds_id}", use_container_width=True):
-            session.sql(f"UPDATE {FQN}.DQ_DATASET SET DRIFT_POLICY = ? WHERE DATASET_ID = ?",
-                        params=[new_policy, ds_id]).collect()
-            st.success("\u2705  Policy saved.")
-
-    if changes:
-        st.markdown("**Accept the new schema**")
-        st.caption("Makes the current source schema the baseline and closes the open changes. "
-                   "Optionally point rules, key columns and the incremental column at renamed columns.")
-        live_names = [c["name"] for c in res.get("live_columns") or []]
-        col_map = {}
-        for c in changes:
-            if c.get("change_type") == "RENAMED":
-                col_map[c["column_name"]] = st.text_input(
-                    f"Rules on {c['column_name']} should now use", value=c.get("new_column_name") or "",
-                    key=f"drift_map_{ds_id}_{c['column_name']}")
-            elif c.get("change_type") == "DROPPED" and (c.get("affected_rule_ids") or c.get("affects")):
-                pick = st.selectbox(f"Replacement for dropped column {c['column_name']}",
-                                    ["(no replacement)"] + live_names, key=f"drift_map_{ds_id}_{c['column_name']}")
-                if pick != "(no replacement)":
-                    col_map[c["column_name"]] = pick
-        col_map = {k: v.strip() for k, v in col_map.items() if v and v.strip()}
-        ok = st.checkbox("I reviewed the changes above", key=f"drift_ok_{ds_id}")
-        if st.button("\u2705  Accept new schema", type="primary", disabled=not ok, key=f"drift_accept_{ds_id}"):
-            out = json_lib.loads(session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, ?, 'ACCEPTED')",
-                                             params=[ds_id, json_lib.dumps(col_map) if col_map else None]
-                                             ).collect()[0][0])
-            if out.get("status") == "BASELINE_ACCEPTED":
-                st.success(f"\u2705  Baseline updated ({out.get('columns')} columns). "
-                           f"Rules updated: {out.get('rules_updated') or 'none'}.")
-            else:
-                st.error(f"\u274c  {out.get('error') or out}")
-
-    with st.expander("Baseline vs current columns"):
-        base = session.sql(f"SELECT ORDINAL_POSITION AS POS, COLUMN_NAME, DATA_TYPE, BASELINE_SOURCE, CAPTURED_AT "
-                           f"FROM {FQN}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION",
-                           params=[ds_id]).to_pandas()
-        b1, b2 = st.columns(2)
-        with b1:
-            st.caption("Baseline")
-            st.dataframe(base, use_container_width=True, hide_index=True)
-        with b2:
-            st.caption("Current source")
-            st.dataframe(pd.DataFrame(res.get("live_columns") or []), use_container_width=True, hide_index=True)
-    with st.expander("Drift history"):
-        st.dataframe(session.sql(
-            f"SELECT DRIFT_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME, OLD_TYPE, NEW_TYPE, SEVERITY, STATUS, "
-            f"FIRST_SEEN_AT, LAST_SEEN_AT, SEEN_COUNT, RESOLVED_BY, RESOLVED_AT FROM {FQN}.DQ_SCHEMA_DRIFT_LOG "
-            f"WHERE DATASET_ID = ? ORDER BY DRIFT_ID DESC LIMIT 100", params=[ds_id]).to_pandas(),
-            use_container_width=True, hide_index=True)
-*
-‡œùŸ 0258da24548b98483a066f62e432ec46
-’R
-app/pages/home.pyìR# Dashboard/Home page for DQ Framework app
+ÀR
+)dq_native_app/app/streamlit/pages/home.pyÒQ# Dashboard/Home page for DQ Framework app
 # Co-authored with CoCo
 
 import streamlit as st
@@ -760,7 +15,7 @@ COST_DASHBOARD_URL = "https://app.snowflake.com/hdfeymr/tigeranalytics_partner/#
 
 def page():
     sticky_header("Home", "Overview of data quality health",
-                  link=("Cost dashboard", COST_DASHBOARD_URL))
+                  link=None)
 
     @st.cache_data(ttl=60)
     def dash_stats():
@@ -966,2833 +221,9 @@ def page():
     except Exception:
         st.info("Audit log not available.")
 *
-‡œùŸ 69e2fe1eb62094a1eb26b2702e30acaf
-Üû
-app/pages/jobs.py√ù# Execution/Jobs page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import json as json_lib
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header, SEV_CSS
-
-# Passed as P_MODE (V1.8.0). Only affects datasets marked incremental.
-RUN_MODES = {"Auto": "AUTO", "Full (ignore watermark)": "FULL", "Incremental": "INCREMENTAL"}
-RUN_MODE_HELP = ("Auto: incremental when the dataset has a watermark and no periodic full run is due. "
-                 "Full: checks the whole table and resets the watermark to its latest value. "
-                 "Incremental: new rows only, even if a periodic full run is due.")
-
-
-def page():
-    sticky_header("Execution &rsaquo; Jobs", "Run DQ checks")
-    flush_toast()
-
-    @st.cache_data(ttl=60)
-    def load_exec_datasets():
-        return session.sql(
-            f"SELECT DATASET_ID,DATASET_NAME,DATABASE_NAME,SCHEMA_NAME,TABLE_NAME,"
-            f"COALESCE(IS_INCREMENTAL, FALSE) AS IS_INCREMENTAL "
-            f"FROM {FQN}.DQ_DATASET ORDER BY DATASET_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=30)
-    def rule_counts(dsid):
-        total = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=?",
-            params=[dsid]).to_pandas()["C"][0])
-        active = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=? AND IS_ACTIVE=TRUE",
-            params=[dsid]).to_pandas()["C"][0])
-        sev_df = session.sql(
-            f"SELECT SEVERITY,COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG "
-            f"WHERE DATASET_ID=? AND IS_ACTIVE=TRUE GROUP BY SEVERITY",
-            params=[dsid]).to_pandas()
-        return total, active, sev_df
-
-    @st.cache_data(ttl=30)
-    def run_history(dsid):
-        return session.sql(
-            f"SELECT DATASET_RUN_ID,RUN_STATUS,EVALUATED_EXPECTATIONS,"
-            f"SUCCESSFULL_EXPECTATIONS,UNSUCCESSFULL_EXPECTATIONS,"
-            f"SUCCESS_PERCENT,RUN_TIME,CREATED_TIMESTAMP,COALESCE(RUN_MODE,'FULL') AS RUN_MODE,"
-            f"WINDOW_START,WINDOW_END,ROWS_IN_WINDOW "
-            f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID=? "
-            f"ORDER BY CREATED_TIMESTAMP DESC LIMIT 10",
-            params=[int(dsid)],
-        ).to_pandas()
-
-    exec_ds = load_exec_datasets()
-
-    tab_proj, tab_ds = st.tabs(["\U0001f4e6  Project", "\U0001f4cb  Dataset"])
-
-    with tab_proj:
-        st.markdown("## Run all datasets in a project")
-        st.caption("Runs every dataset in the selected project; rules parallelize per dataset. "
-                   "All dataset runs share one BATCH_ID.")
-        _pj = session.sql(f"SELECT PROJECT_ID, PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME").to_pandas()
-        if _pj.empty:
-            empty_state("\U0001f4c1", "No projects", "Create a project first.")
-        else:
-            _popts = dict(zip(_pj["PROJECT_NAME"], _pj["PROJECT_ID"]))
-            _psel = st.selectbox("Project", list(_popts.keys()), key="jobs_proj_sel")
-            _pmode = RUN_MODES[st.radio("Run mode", list(RUN_MODES.keys()), horizontal=True,
-                                        key="jobs_proj_mode", help=RUN_MODE_HELP)]
-            if _psel and st.button("\U0001f680  Run All Datasets", type="primary", key="jobs_proj_btn"):
-                _pid = int(_popts[_psel])
-                with st.status(f"Running all datasets in {_psel}\u2026", expanded=True) as _ps:
-                    try:
-                        _raw = session.call(f"{FQN}.EXECUTE_DQ_RULES_PROJECT", _pid, 2, _pmode)
-                        _su = json_lib.loads(_raw) if isinstance(_raw, str) else _raw
-                        st.write(f"\U0001f4e6  Batch ID: **{_su.get('batch_id')}**")
-                        st.write(f"\U0001f4ca  {_su.get('datasets_run',0)} run \u00b7 "
-                                 f"{_su.get('datasets_skipped',0)} skipped \u00b7 of {_su.get('datasets_total',0)} total")
-                        st.write(f"\u2705  {_su.get('passed',0)} passed \u00b7 \u26a0\ufe0f  {_su.get('failed',0)} failed \u00b7 \U0001f534  {_su.get('errored',0)} errored")
-                        _state = "error" if _su.get("status") == "ERROR" else "complete"
-                        _ps.update(label=f"Project run complete \u2014 {_su.get('status')}", state=_state, expanded=True)
-                        _det = _su.get("details", [])
-                        if _det:
-                            st.dataframe(pd.DataFrame(_det), use_container_width=True, hide_index=True)
-                        rule_counts.clear(); run_history.clear()
-                    except Exception as e:
-                        _ps.update(label="Project run failed", state="error", expanded=True)
-                        st.error(f"\u274c  Couldn't run the project: {e}")
-
-            div()
-            st.markdown("### Project Run History")
-            _hist = session.sql(
-                f"SELECT PROJECT_RUN_ID, BATCH_ID, DATASETS_RUN, DATASETS_SKIPPED, "
-                f"PASSED, FAILED, ERRORED, RUN_STATUS, SUCCESS_PERCENT, RUN_TIME, CREATED_TIMESTAMP "
-                f"FROM {FQN}.DQ_PROJECT_RUN_LOG WHERE PROJECT_ID = {int(_popts[_psel])} "
-                f"ORDER BY PROJECT_RUN_ID DESC LIMIT 10"
-            ).to_pandas()
-            if _hist.empty:
-                empty_state("\U0001f4dc", "No project runs yet", "Run the project to see history here.")
-            else:
-                _icons = {"SUCCESS": "\u2705", "FAILURE": "\u26a0\ufe0f", "ERROR": "\U0001f534", "NO_DATASETS": "\u2205"}
-                _default_icon = "\u2753"
-                _hist["STATUS"] = _hist["RUN_STATUS"].apply(lambda s: f"{_icons.get(str(s).upper(), _default_icon)}  {s}")
-                _hist["PASS %"] = _hist["SUCCESS_PERCENT"].apply(lambda x: f"{float(x):.1f}%" if pd.notna(x) else "\u2014")
-                _hist["RUN TIME"] = _hist["RUN_TIME"].apply(lambda x: f"{float(x):.1f}s" if pd.notna(x) else "\u2014")
-                st.dataframe(
-                    _hist[["PROJECT_RUN_ID", "BATCH_ID", "STATUS", "DATASETS_RUN", "DATASETS_SKIPPED",
-                           "PASSED", "FAILED", "ERRORED", "PASS %", "RUN TIME", "CREATED_TIMESTAMP"]],
-                    use_container_width=True, hide_index=True,
-                    column_config={
-                        "PROJECT_RUN_ID":   st.column_config.NumberColumn("Run", width=55),
-                        "BATCH_ID":         st.column_config.NumberColumn("Batch", width=70),
-                        "STATUS":           st.column_config.TextColumn("Status", width=110),
-                        "DATASETS_RUN":     st.column_config.NumberColumn("Datasets", width=75),
-                        "DATASETS_SKIPPED": st.column_config.NumberColumn("Skipped", width=70),
-                        "PASSED":           st.column_config.NumberColumn("Pass", width=55),
-                        "FAILED":           st.column_config.NumberColumn("Fail", width=55),
-                        "ERRORED":          st.column_config.NumberColumn("Err", width=55),
-                        "PASS %":           st.column_config.TextColumn("Pass %", width=70),
-                        "RUN TIME":         st.column_config.TextColumn("Run Time", width=80),
-                        "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
-                            "Timestamp", format="MMM DD, YYYY HH:mm"),
-                    },
-                )
-
-    with tab_ds:
-        if exec_ds.empty:
-            empty_state("\U0001f4e6", "No datasets found", "Create a dataset first.")
-            return
-
-        exec_opts = dict(zip(exec_ds["DATASET_NAME"], exec_ds["DATASET_ID"]))
-        sel_ds = st.selectbox("Select Dataset", list(exec_opts.keys()))
-        sel_id = int(exec_opts[sel_ds])
-        total_r, active_r, sev_dist = rule_counts(sel_id)
-
-        st.markdown("## Pre-flight Check")
-        for ok, msg_ok, msg_fail in [
-            (active_r > 0, f"{active_r} active rules ready", "No active rules \u2014 configure rules first"),
-            (total_r > 0, f"{total_r} total rules configured", "Add at least one rule"),
-        ]:
-            cls = "preflight-ok" if ok else "preflight-fail"
-            icon = "\u2705" if ok else "\u274c"
-            st.markdown(
-                f'<div class="preflight-item {cls}">{icon}  {msg_ok if ok else msg_fail}</div>',
-                unsafe_allow_html=True)
-
-        # Schema drift (V1.9.0): same check the run does first, without logging it
-        try:
-            _dr = json_lib.loads(session.sql(f"CALL {FQN}.SP_CHECK_SCHEMA_DRIFT(?, FALSE, 'PREFLIGHT', NULL)",
-                                             params=[sel_id]).collect()[0][0])
-            _chg = _dr.get("changes") or []
-            _txt = ", ".join(f"{c.get('change_type')} {c.get('column_name') or ''}".strip()
-                             + (f" \u2192 {c.get('new_column_name')}" if c.get("new_column_name") else "")
-                             for c in _chg[:8])
-            if _dr.get("status") == "BREAKING":
-                _act = {"BLOCK": "the run will be blocked",
-                        "WARN": "all rules will still run (policy WARN)"}.get(
-                    _dr.get("policy"), f"rules {_dr.get('broken_rule_ids')} will be skipped")
-                st.markdown(f'<div class="preflight-item preflight-fail">\U0001f6a8  Breaking schema change: {_txt} '
-                            f'\u2014 {_act}. Review it in Datasets \u203a Schema.</div>', unsafe_allow_html=True)
-            elif _dr.get("status") == "INFO":
-                st.markdown(f'<div class="preflight-item preflight-ok">\u26a0\ufe0f  Schema changed (no rule affected): '
-                            f'{_txt}</div>', unsafe_allow_html=True)
-            elif _dr.get("status") in ("NO_DRIFT", "BASELINE_CREATED"):
-                st.markdown('<div class="preflight-item preflight-ok">\u2705  Source schema matches the baseline</div>',
-                            unsafe_allow_html=True)
-        except Exception as _e:
-            st.markdown(f'<div class="preflight-item preflight-fail">\u2753  Schema check unavailable: '
-                        f'{str(_e).splitlines()[0][:150]}</div>', unsafe_allow_html=True)
-
-        if not sev_dist.empty:
-            sev_colors = SEV_CSS
-            parts = "  ".join(
-                f'<span style="color:{sev_colors.get(str(r["SEVERITY"]).upper(),"var(--c-text-sub)")};'
-                f'font-weight:700">{r["SEVERITY"]}: {int(r["C"])}</span>'
-                for _, r in sev_dist.iterrows()
-            )
-            st.markdown(f'<div class="preflight-item preflight-ok">\U0001f3f7\ufe0f  {parts}</div>',
-                        unsafe_allow_html=True)
-
-        div()
-        col_ctrl, col_hist = st.columns([4, 6])
-
-        with col_ctrl:
-            st.markdown("## Execution Settings")
-            parallel = st.slider("Parallel Jobs", 1, 10, 2, key="exec_parallel")
-            run_mode = "AUTO"
-            if bool(exec_ds.loc[exec_ds["DATASET_ID"] == sel_id, "IS_INCREMENTAL"].iloc[0]):
-                run_mode = RUN_MODES[st.radio("Run mode", list(RUN_MODES.keys()), horizontal=True,
-                                              key="exec_mode", help=RUN_MODE_HELP)]
-                _wm = session.sql(f"SELECT INCR_COLUMN, WATERMARK_VALUE FROM {FQN}.DQ_DATASET_WATERMARK "
-                                  f"WHERE DATASET_ID = ?", params=[sel_id]).to_pandas()
-                if _wm.empty or pd.isna(_wm["WATERMARK_VALUE"].iloc[0]):
-                    st.caption("\u23f1\ufe0f  No watermark yet \u2014 the next run checks the whole table.")
-                else:
-                    st.caption(f"\u23f1\ufe0f  Watermark: {_wm['INCR_COLUMN'].iloc[0]} = {_wm['WATERMARK_VALUE'].iloc[0]}")
-            scope_choice = st.radio(
-                "Run Scope", ["All active rules", "Selected rules", "Retry last failed"],
-                horizontal=True, key="exec_scope")
-            rule_ids_param = None
-            if scope_choice == "Selected rules":
-                _ar = session.sql(
-                    f"SELECT RULE_CONFIG_ID, EXPECTATION_NAME, COALESCE(COLUMN_NAME,'') AS COLUMN_NAME "
-                    f"FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID = {sel_id} AND IS_ACTIVE = TRUE "
-                    f"ORDER BY RULE_CONFIG_ID"
-                ).to_pandas()
-                _opts = {f"#{int(r.RULE_CONFIG_ID)} \u00b7 {r.EXPECTATION_NAME}"
-                         + (f" ({r.COLUMN_NAME})" if r.COLUMN_NAME else ""): int(r.RULE_CONFIG_ID)
-                         for r in _ar.itertuples()}
-                _picked = st.multiselect("Rules to run", list(_opts.keys()), key="exec_rule_pick")
-                rule_ids_param = ",".join(str(_opts[p]) for p in _picked) if _picked else None
-                if not _picked:
-                    st.warning("Pick at least one rule, or switch scope to 'All active rules'.")
-            elif scope_choice == "Retry last failed":
-                _ff = session.sql(
-                    f"SELECT DISTINCT RULE_CONFIG_ID FROM {FQN}.DQ_RULE_RESULTS "
-                    f"WHERE DATASET_ID = {sel_id} AND IS_SUCCESS = FALSE "
-                    f"AND DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RULE_RESULTS WHERE DATASET_ID = {sel_id})"
-                ).to_pandas()
-                _failed_ids = [int(x) for x in _ff["RULE_CONFIG_ID"].tolist()]
-                if _failed_ids:
-                    rule_ids_param = ",".join(str(i) for i in _failed_ids)
-                    st.info(f"Will re-run {len(_failed_ids)} failed rule(s): {rule_ids_param}")
-                else:
-                    st.success("No failed rules in the last run \u2014 nothing to retry.")
-
-            if active_r == 0:
-                st.button("\U0001f680  Execute", disabled=True, use_container_width=True)
-                st.warning("\u26a0\ufe0f  Configure active rules before executing.")
-            else:
-                if st.button("\U0001f680  Run DQ Rules", use_container_width=True,
-                             type="primary", key="exec_run_btn"):
-                    with st.status(f"Running {active_r} rules for {sel_ds}\u2026",
-                                   expanded=True) as status:
-                        try:
-                            st.write("\U0001f4e5  Fetching active rules\u2026")
-                            st.write(f"\U0001f9f5  Distributing across {parallel} parallel job(s)\u2026")
-                            if rule_ids_param:
-                                st.write(f"\U0001f3af  Scope: selective ({rule_ids_param})")
-                                result = int(session.call(
-                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel, rule_ids_param, run_mode))
-                            else:
-                                result = int(session.call(
-                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel, None, run_mode))
-                            _last = session.sql(
-                                f"SELECT RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW, RULES_SKIPPED "
-                                f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID = ? "
-                                f"ORDER BY DATASET_RUN_ID DESC LIMIT 1", params=[sel_id]).collect()
-                            if _last and _last[0]["RUN_MODE"] == "INCREMENTAL":
-                                st.write(f"\u23f1\ufe0f  Incremental window ({_last[0]['WINDOW_START']}, "
-                                         f"{_last[0]['WINDOW_END']}]: {_last[0]['ROWS_IN_WINDOW']} row(s); "
-                                         f"{_last[0]['RULES_SKIPPED'] or 0} rule(s) had no new rows")
-                            run_history.clear(); rule_counts.clear()
-                            if result == 200:
-                                st.write("\u2705  All rules passed.")
-                                status.update(label="Complete \u2014 all rules passed",
-                                              state="complete", expanded=False)
-                                st.session_state["_toast_msg"] = "DQ run complete \u2014 all rules passed"
-                            elif result == 300:
-                                st.write("\u26a0\ufe0f  Some rules failed \u2014 open **Rule Results** for details.")
-                                status.update(label="Complete \u2014 some failures",
-                                              state="complete", expanded=False)
-                                st.session_state["_toast_msg"] = "DQ run complete \u2014 some rules failed"
-                            elif result == 409:
-                                st.write("\U0001f9ec  Schema drift: some or all rules were skipped \u2014 "
-                                         "see **Datasets \u203a Schema** and **Rule Results**.")
-                                status.update(label="Complete \u2014 schema drift", state="error", expanded=True)
-                            else:
-                                st.write(f"\U0001f534  One or more rules **errored** (code {result}).")
-                                status.update(label=f"Execution error (code {result})",
-                                              state="error", expanded=True)
-                            if result in (200, 300):
-                                st.rerun()
-                        except Exception as e:
-                            status.update(label="Execution failed", state="error", expanded=True)
-                            st.error(f"\u274c  Couldn't run the DQ procedure: {e}")
-
-        with col_hist:
-            st.markdown("## Run History")
-            hist_df = run_history(sel_id)
-            if hist_df.empty:
-                empty_state("\u23f1\ufe0f", "No runs yet", "Execute to see history here.")
-            else:
-                status_icons = {"SUCCESS": "\u2705", "FAILURE": "\u274c", "ERROR": "\U0001f534", "PARTIAL_SUCCESS": "\u26a0\ufe0f",
-                                "SCHEMA_DRIFT": "\U0001f9ec"}
-                _fallback_icon = "\u2753"
-                hist_df["STATUS"] = hist_df["RUN_STATUS"].apply(
-                    lambda s: f"{status_icons.get(str(s).upper(), _fallback_icon)}  {s}")
-                hist_df["PASS %"] = hist_df["SUCCESS_PERCENT"].apply(
-                    lambda x: f"{float(x):.1f}%" if pd.notna(x) else "\u2014")
-                hist_df["RUN TIME"] = hist_df["RUN_TIME"].apply(
-                    lambda x: f"{float(x):.1f}s" if pd.notna(x) else "\u2014")
-                hist_df["MODE"] = hist_df.apply(
-                    lambda r: (f"INCR \u00b7 {int(r['ROWS_IN_WINDOW'])} rows" if r["RUN_MODE"] == "INCREMENTAL"
-                               and pd.notna(r["ROWS_IN_WINDOW"]) else r["RUN_MODE"]), axis=1)
-                st.dataframe(
-                    style_table(hist_df[["DATASET_RUN_ID", "STATUS", "MODE", "EVALUATED_EXPECTATIONS",
-                              "SUCCESSFULL_EXPECTATIONS", "UNSUCCESSFULL_EXPECTATIONS",
-                              "PASS %", "RUN TIME", "CREATED_TIMESTAMP"]]),
-                    use_container_width=True, hide_index=True,
-                    column_config={
-                        "DATASET_RUN_ID":              st.column_config.NumberColumn("Run ID", width=70),
-                        "STATUS":                      st.column_config.TextColumn("Status", width=120),
-                        "MODE":                        st.column_config.TextColumn("Mode", width=110),
-                        "EVALUATED_EXPECTATIONS":      st.column_config.NumberColumn("Total", width=60),
-                        "SUCCESSFULL_EXPECTATIONS":    st.column_config.NumberColumn("Passed", width=65),
-                        "UNSUCCESSFULL_EXPECTATIONS":  st.column_config.NumberColumn("Failed", width=65),
-                        "PASS %":                      st.column_config.TextColumn("Pass %", width=70),
-                        "RUN TIME":                    st.column_config.TextColumn("Run Time", width=80),
-                        "CREATED_TIMESTAMP":           st.column_config.DatetimeColumn(
-                            "Timestamp", format="MMM DD, YYYY HH:mm"),
-                    },
-                )
-*
-‡œùŸ b0b00310669a3b9bc45efd2ed43e0b38
-¬<
-app/pages/library.py˝;# Rule Library page: reusable rule templates, rule sets, usage and template sync
-# Co-authored with CoCo
-
-import json as json_lib
-import streamlit as st
-from shared.db import session, FQN
-from shared.helpers import empty_state, sticky_header
-from pages.reuse import call_library, load_rule_sets
-
-SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
-
-
-@st.cache_data(ttl=60)
-def load_templates():
-    return session.sql(f"""
-        SELECT t.TEMPLATE_ID, t.TEMPLATE_NAME, t.EXPECTATION_NAME, t.SEVERITY, t.DIMENSION, t.VERSION,
-               t.COLUMN_TEMPLATE, t.KWARGS_TEMPLATE, t.RULE_DESCRIPTION,
-               LISTAGG(DISTINCT s.RULE_SET_NAME, ', ') AS RULE_SETS,
-               COUNT(DISTINCT r.RULE_CONFIG_ID) AS USED_BY,
-               COUNT(DISTINCT IFF(r.TEMPLATE_VERSION < t.VERSION AND NOT COALESCE(r.IS_OVERRIDDEN, FALSE),
-                                  r.RULE_CONFIG_ID, NULL)) AS OUT_OF_DATE
-        FROM {FQN}.DQ_RULE_TEMPLATE t
-        LEFT JOIN {FQN}.DQ_RULE_SET_MEMBER m ON m.TEMPLATE_ID = t.TEMPLATE_ID
-        LEFT JOIN {FQN}.DQ_RULE_SET s ON s.RULE_SET_ID = m.RULE_SET_ID
-        LEFT JOIN {FQN}.DQ_RULE_CONFIG r ON r.TEMPLATE_ID = t.TEMPLATE_ID
-        WHERE t.IS_ACTIVE
-        GROUP BY ALL
-        ORDER BY t.TEMPLATE_ID
-    """).to_pandas()
-
-
-@st.cache_data(ttl=60)
-def load_usage(template_id):
-    return session.sql(
-        f"SELECT d.PROJECT_NAME, d.DATASET_NAME, r.RULE_CONFIG_ID, r.COLUMN_NAME, r.SEVERITY, r.TEMPLATE_VERSION, "
-        f"COALESCE(r.IS_OVERRIDDEN, FALSE) AS OVERRIDDEN "
-        f"FROM {FQN}.DQ_RULE_CONFIG r JOIN {FQN}.DQ_DATASET d ON d.DATASET_ID = r.DATASET_ID "
-        f"WHERE r.TEMPLATE_ID = ? ORDER BY 1, 2", params=[template_id]).to_pandas()
-
-
-@st.cache_data(ttl=60)
-def load_dataset_rules():
-    return session.sql(
-        f"SELECT r.RULE_CONFIG_ID, d.PROJECT_NAME, d.DATASET_NAME, r.EXPECTATION_NAME, r.COLUMN_NAME, r.SEVERITY "
-        f"FROM {FQN}.DQ_RULE_CONFIG r JOIN {FQN}.DQ_DATASET d ON d.DATASET_ID = r.DATASET_ID "
-        f"WHERE r.IS_ACTIVE AND r.TEMPLATE_ID IS NULL ORDER BY 2, 3, 1").to_pandas()
-
-
-def _refresh():
-    load_templates.clear()
-    load_rule_sets.clear()
-    load_dataset_rules.clear()
-    load_usage.clear()
-
-
-def page():
-    sticky_header("Configuration &rsaquo; Rule Library", "Reusable rule templates and rule sets")
-    tab_tpl, tab_new = st.tabs(["\U0001f4da  Templates & rule sets", "\u2795  Save rules as templates"])
-
-    with tab_new:
-        st.caption("Turn existing rules into templates. Column names and source tables become placeholders, "
-                   "so the template can be applied to any dataset from the Rules page \u203a Reuse rules.")
-        rules = load_dataset_rules()
-        if rules.empty:
-            empty_state("\u2699\ufe0f", "No unlinked rules", "Every active rule already comes from a template.")
-        else:
-            rules.insert(0, "SELECT", False)
-            ed = st.data_editor(rules, hide_index=True, use_container_width=True, key="lib_rules",
-                                disabled=[c for c in rules.columns if c != "SELECT"],
-                                column_config={"SELECT": st.column_config.CheckboxColumn("Pick")})
-            picked = [int(x) for x in ed.loc[ed["SELECT"], "RULE_CONFIG_ID"]]
-            sets = load_rule_sets()
-            c1, c2 = st.columns(2)
-            with c1:
-                set_name = st.selectbox("Add to rule set", ["\u2795 New rule set\u2026"] + list(sets["RULE_SET_NAME"]),
-                                        key="lib_set")
-            with c2:
-                new_name = st.text_input("New rule set name", key="lib_new_set",
-                                         disabled=set_name != "\u2795 New rule set\u2026")
-            desc = st.text_input("Description (optional)", key="lib_desc")
-            target = new_name.strip() if set_name == "\u2795 New rule set\u2026" else set_name
-            if st.button(f"\U0001f4be  Save {len(picked)} rule(s) as templates", type="primary",
-                         disabled=not picked or not target, key="lib_save"):
-                out = call_library("SAVE_TEMPLATES", {"rule_config_ids": picked, "rule_set_name": target,
-                                                      "description": desc or None})
-                if out.get("status") == "SUCCESS":
-                    st.success(f"Saved {len(out['templates'])} template(s) to \u201c{target}\u201d. "
-                               "The original rules are now linked to them.")
-                    _refresh()
-                else:
-                    st.error(f"Save failed: {out.get('error') or out}")
-
-    with tab_tpl:
-        tpl = load_templates()
-        if tpl.empty:
-            empty_state("\U0001f4da", "No templates yet", "Use \u2018Save rules as templates\u2019 to create some.")
-            return
-        st.dataframe(tpl[["TEMPLATE_ID", "TEMPLATE_NAME", "RULE_SETS", "SEVERITY", "VERSION", "USED_BY", "OUT_OF_DATE"]],
-                     hide_index=True, use_container_width=True,
-                     column_config={"USED_BY": "Used by (rules)", "OUT_OF_DATE": "Not yet synced"})
-        opts = {f"#{r.TEMPLATE_ID} \u00b7 {r.TEMPLATE_NAME}": r for r in tpl.itertuples()}
-        t = opts[st.selectbox("Template", list(opts), key="lib_tpl")]
-        meta = json_lib.loads(t.KWARGS_TEMPLATE)
-
-        c1, c2 = st.columns([1, 2])
-        with c1:
-            sev = st.selectbox("Severity", SEVERITIES,
-                               index=SEVERITIES.index(t.SEVERITY) if t.SEVERITY in SEVERITIES else 2,
-                               key=f"lib_sev_{t.TEMPLATE_ID}")
-            col_label = t.COLUMN_TEMPLATE or "\u2014"
-            st.caption(f"Column: `{col_label}` \u00b7 version {t.VERSION}")
-        with c2:
-            kw_txt = st.text_area("Config template (JSON)", json_lib.dumps(meta.get("kwargs"), indent=2), height=180,
-                                  key=f"lib_kw_{t.TEMPLATE_ID}",
-                                  help="{{COL:X}} = column mapped per dataset; {{SOURCE_*}} / {{RECON_*}} = "
-                                       "resolved from the dataset's matching CORE table.")
-        b1, b2, _ = st.columns([1.4, 1, 3])
-        with b1:
-            if st.button("\U0001f4be  Save & sync linked rules", type="primary", key=f"lib_upd_{t.TEMPLATE_ID}"):
-                try:
-                    kw_new = json_lib.loads(kw_txt)
-                except ValueError as e:
-                    st.error(f"Config is not valid JSON: {e}")
-                    kw_new = None
-                if kw_new is not None:
-                    out = call_library("UPDATE_TEMPLATE", {"template_id": int(t.TEMPLATE_ID), "severity": sev,
-                                                           "kwargs_template": kw_new})
-                    _show_sync(out)
-        with b2:
-            if st.button("\U0001f504  Sync only", key=f"lib_sync_{t.TEMPLATE_ID}"):
-                _show_sync(call_library("SYNC", {"template_id": int(t.TEMPLATE_ID)}))
-
-        st.markdown("**Where it's used**")
-        use = load_usage(int(t.TEMPLATE_ID))
-        if use.empty:
-            st.caption("Not applied to any dataset yet.")
-        else:
-            st.dataframe(use, hide_index=True, use_container_width=True)
-
-
-def _show_sync(out):
-    if out.get("status") != "SUCCESS":
-        st.error(f"Sync failed: {out.get('error') or out}")
-        return
-    rows = out.get("rules") or []
-    upd = sum(1 for r in rows if r["status"] == "UPDATED")
-    st.success(f"Template v{out['version']}: {upd} linked rule(s) updated.")
-    for r in rows:
-        if r["status"] != "UPDATED":
-            st.warning(f"Rule {r['rule_config_id']} {r['status'].lower()}: {r.get('reason')}")
-    _refresh()
-*
-‡œùŸ cbe5d25fc2239ac2e6bcc3d93dcacff4
-â!
-app/pages/projects.py√ # Projects CRUD page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-from shared.db import session, FQN
-from shared.helpers import empty_state, flush_toast, search_df, paginate, dialog, sticky_header
-
-
-def page():
-    sticky_header("Configuration &rsaquo; Projects", "Manage DQ projects")
-
-    @st.cache_data(ttl=60)
-    def load_projects():
-        return session.sql(
-            f"SELECT PROJECT_ID,BU_NAME,APP_NAME,PROJECT_NAME,PROJECT_DESC,"
-            f"CREATED_BY,CREATED_TIMESTAMP FROM {FQN}.DQ_PROJECTS "
-            f"ORDER BY CREATED_TIMESTAMP DESC"
-        ).to_pandas()
-
-    projects_df = load_projects()
-
-    @dialog("\u2795  New Project")
-    def new_project_dialog():
-        st.markdown('<div class="card-title">\U0001f4c1  Project Details</div>', unsafe_allow_html=True)
-        p_name = st.text_input("Project Name *", placeholder="e.g., Monthly Reconciliation DQ", key="np_name")
-        c1, c2 = st.columns(2)
-        with c1:
-            p_bu = st.text_input("Business Unit", placeholder="e.g., Finance", key="np_bu")
-        with c2:
-            p_app = st.text_input("Application", placeholder="e.g., SAP, Salesforce", key="np_app")
-        p_desc = st.text_area("Description", placeholder="Purpose of this project\u2026",
-                               height=90, key="np_desc")
-        if st.button("\u2728  Create Project", use_container_width=True,
-                     type="primary", key="np_submit"):
-            if not p_name.strip():
-                st.error("\u274c  Project Name is required.")
-            else:
-                try:
-                    nid = int(session.sql(
-                        f"SELECT COALESCE(MAX(PROJECT_ID),0)+1 n FROM {FQN}.DQ_PROJECTS"
-                    ).to_pandas()["N"][0])
-                    session.sql(
-                        f"INSERT INTO {FQN}.DQ_PROJECTS "
-                        f"(PROJECT_ID,BU_NAME,APP_NAME,PROJECT_NAME,PROJECT_DESC,"
-                        f"CREATED_BY,CREATED_TIMESTAMP) "
-                        f"VALUES(?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
-                        params=[nid, (p_bu or "").upper() or None,
-                                (p_app or "").upper() or None,
-                                p_name.strip().upper(),
-                                p_desc.strip().capitalize() or None],
-                    ).collect()
-                    load_projects.clear()
-                    st.session_state["_toast_msg"] = f"Project {p_name.upper()} created \u2014 ID {nid}"
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"\u274c  {e}")
-
-    flush_toast()
-
-    top_l, top_r = st.columns([5, 1])
-    with top_l:
-        srch = st.text_input("\U0001f50d  Search projects\u2026",
-                             placeholder="Name, business unit, application\u2026",
-                             label_visibility="collapsed", key="p_search")
-    with top_r:
-        if st.button("\u2795  New", use_container_width=True, type="primary", key="p_new_btn"):
-            new_project_dialog()
-
-    if projects_df.empty:
-        empty_state("\U0001f4c1", "No projects yet",
-                    "Create your first project to start monitoring data quality.")
-    else:
-        filtered = search_df(projects_df, srch)
-        st.caption(f"{len(filtered)} of {len(projects_df)} projects")
-        page_df = paginate(filtered, "projects")
-        st.dataframe(page_df, use_container_width=True, hide_index=True,
-            column_config={
-                "PROJECT_ID":   st.column_config.NumberColumn("ID", width=55),
-                "BU_NAME":      st.column_config.TextColumn("Business Unit", width=140),
-                "APP_NAME":     st.column_config.TextColumn("Application", width=130),
-                "PROJECT_NAME": st.column_config.TextColumn("Project", width=180),
-                "PROJECT_DESC": st.column_config.TextColumn("Description", width=220),
-                "CREATED_BY":   st.column_config.TextColumn("Created By", width=120),
-                "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
-                    "Created", format="MMM DD, YYYY"),
-            })
-*
-‡œùŸ 4440a49978f89a44eaef163aabc6a487
-‰L
-app/pages/recommend.pyùL# Rule recommendation tab: profile a dataset, get heuristic + AI rule suggestions, review and accept
-# Co-authored with CoCo
-
-import json as json_lib
-
-import pandas as pd
-import streamlit as st
-
-from shared.db import session, FQN
-from shared.helpers import empty_state
-
-MODELS = ["claude-sonnet-4-5", "claude-sonnet-4-6", "llama3.3-70b", "mistral-large2"]  # verified in this account
-SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
-
-
-def _latest_profile(ds_id):
-    return session.sql(
-        f"SELECT RUN_ID, TOTAL_ROWS, PROFILED_ROWS, IS_SAMPLED, TOTAL_COLUMNS, NULL_PERCENT, DUPLICATE_COUNT, PROFILED_AT "
-        f"FROM {FQN}.PROFILER_DATASET_STATS WHERE DATASET_ID = ? ORDER BY PROFILED_AT DESC LIMIT 1",
-        params=[ds_id]).to_pandas()
-
-
-def _profile_columns(run_id):
-    return session.sql(
-        f"SELECT COLUMN_NAME, DATA_TYPE, COLUMN_GROUP, IS_PII, COLUMN_MISSING_PERCENTAGE, COLUMN_DISTINCT_COUNT, "
-        f"COLUMN_IS_UNIQUE, COLUMN_MIN_VALUE, COLUMN_MAX_VALUE, COLUMN_COMMENT, COLUMN_ALERT "
-        f"FROM {FQN}.PROFILER_ATTRIBUTE_STATS WHERE RUN_ID = ? ORDER BY COLUMN_ID", params=[run_id]).to_pandas()
-
-
-def _pending(ds_id):
-    return session.sql(
-        f"SELECT RECOMMENDATION_ID, EXPECTATION_ID, EXPECTATION_NAME, COLUMN_NAME, KWARGS::VARCHAR AS KWARGS, "
-        f"DIMENSION, SEVERITY, RATIONALE, CONFIDENCE, SOURCE, VALIDATION_STATUS, VALIDATION_MSG, PASS_RATE "
-        f"FROM {FQN}.DQ_RULE_RECOMMENDATIONS WHERE DATASET_ID = ? AND STATUS = 'PENDING' "
-        f"ORDER BY CASE SEVERITY WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 WHEN 'MEDIUM' THEN 3 ELSE 4 END, "
-        f"CONFIDENCE DESC", params=[ds_id]).to_pandas()
-
-
-def _accept(ds_id, rows):
-    created = []
-    for _, r in rows.iterrows():
-        kw = json_lib.loads(r["KWARGS"]) if r["KWARGS"] else {}
-        chk = session.sql(f"SELECT CHECK_TYPE FROM {FQN}.DQ_EXPECTATION_MASTER WHERE EXPECTATION_ID = ?",
-                          params=[int(r["EXPECTATION_ID"])]).to_pandas()
-        check_type = str(chk["CHECK_TYPE"][0]).upper() if not chk.empty else None
-        col = kw.get("column") or (",".join(v for k, v in kw.items() if k in ("column_A", "column_B") and v) or None)
-        nid = int(session.sql(f"SELECT COALESCE(MAX(RULE_CONFIG_ID), 0) + 1 N FROM {FQN}.DQ_RULE_CONFIG")
-                  .to_pandas()["N"][0])
-        session.sql(
-            f"INSERT INTO {FQN}.DQ_RULE_CONFIG (RULE_CONFIG_ID, EXPECTATION_ID, DATASET_ID, EXPECTATION_NAME, "
-            f"EXPECTATION_TYPE, CHECK_TYPE, KWARGS, DIMENSION, COLUMN_NAME, RULE_DESCRIPTION, NATURAL_LANG_RULE, "
-            f"SEVERITY, IS_ACTIVE, CREATED_BY, CREATED_TIMESTAMP) "
-            f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, CURRENT_USER(), CURRENT_TIMESTAMP())",
-            params=[nid, int(r["EXPECTATION_ID"]), ds_id, r["EXPECTATION_NAME"].upper(), check_type, check_type,
-                    json_lib.dumps(kw), r["DIMENSION"], col.upper() if col else None, r["RATIONALE"],
-                    r["RATIONALE"], r["SEVERITY"]]).collect()
-        session.sql(
-            f"UPDATE {FQN}.DQ_RULE_RECOMMENDATIONS SET STATUS = 'ACCEPTED', RULE_CONFIG_ID = ?, KWARGS = PARSE_JSON(?), "
-            f"SEVERITY = ?, REVIEWED_BY = CURRENT_USER(), REVIEWED_AT = CURRENT_TIMESTAMP() WHERE RECOMMENDATION_ID = ?",
-            params=[nid, json_lib.dumps(kw), r["SEVERITY"], int(r["RECOMMENDATION_ID"])]).collect()
-        created.append(nid)
-    return created
-
-
-def _reject(rows, reason):
-    for rid in rows["RECOMMENDATION_ID"]:
-        session.sql(
-            f"UPDATE {FQN}.DQ_RULE_RECOMMENDATIONS SET STATUS = 'REJECTED', REJECT_REASON = ?, "
-            f"REVIEWED_BY = CURRENT_USER(), REVIEWED_AT = CURRENT_TIMESTAMP() WHERE RECOMMENDATION_ID = ?",
-            params=[reason or None, int(rid)]).collect()
-
-
-def render_recommend_tab(ds_id, ds_name, on_change=None):
-    st.caption("CoCo profiles the dataset, proposes rules from the statistics and column descriptions, "
-               "and dry-runs each rule on current data. Nothing is created until you accept it.")
-
-    c1, c2, c3, c4 = st.columns([1.2, 1.4, 1.2, 1.2])
-    with c1:
-        use_ai = st.toggle("Use AI (Cortex)", value=True, key="rec_ai",
-                           help="Off = statistics-based suggestions only (no AI cost)")
-    with c2:
-        model = st.selectbox("Model", MODELS, key="rec_model", disabled=not use_ai, label_visibility="collapsed")
-    with c3:
-        do_profile = st.button("\U0001f50d  Profile", use_container_width=True, key="rec_profile")
-    with c4:
-        do_rec = st.button("\u2728  Recommend", type="primary", use_container_width=True, key="rec_go")
-
-    if do_profile:
-        with st.spinner("Profiling dataset\u2026"):
-            res = json_lib.loads(session.sql(f"CALL {FQN}.SP_DATA_PROFILER(?)", params=[ds_id]).collect()[0][0])
-        if res.get("status") == "SUCCESS":
-            st.success(f"Profiled {res['columns']} columns over {res['profiled_rows']:,} rows"
-                       + (" (sampled)" if res.get("sampled") else ""))
-        else:
-            st.error(f"Profiling failed: {res.get('error') or res.get('reason')}")
-    if do_rec:
-        with st.spinner("Generating recommendations\u2026" + (" (AI review can take ~30s)" if use_ai else "")):
-            res = json_lib.loads(session.sql(f"CALL {FQN}.SP_RECOMMEND_DQ_RULES(?, ?, ?, FALSE)",
-                                             params=[ds_id, use_ai, model]).collect()[0][0])
-        if res.get("status") == "SUCCESS":
-            src = ", ".join(f"{k}: {v}" for k, v in (res.get("by_source") or {}).items())
-            st.success(f"{res['recommended']} recommendations ({src})"
-                       + (f" \u00b7 {res['dropped_by_ai']} weak candidates dropped by AI" if res.get("dropped_by_ai") else ""))
-            if res.get("note"):
-                st.warning(res["note"])
-        else:
-            st.error(f"Recommendation failed: {res}")
-
-    prof = _latest_profile(ds_id)
-    if not prof.empty:
-        p = prof.iloc[0]
-        with st.expander(f"\U0001f4ca  Latest profile \u00b7 {int(p['TOTAL_ROWS']):,} rows \u00b7 "
-                         f"{int(p['TOTAL_COLUMNS'])} columns \u00b7 {p['PROFILED_AT']:%Y-%m-%d %H:%M}", expanded=False):
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Profiled rows", f"{int(p['PROFILED_ROWS']):,}", "sampled" if p["IS_SAMPLED"] else None)
-            m2.metric("Null cells", f"{float(p['NULL_PERCENT']):.2f}%")
-            m3.metric("Duplicate rows (approx.)", f"{int(p['DUPLICATE_COUNT']):,}")
-            st.dataframe(_profile_columns(p["RUN_ID"]), use_container_width=True, hide_index=True)
-
-    recs = _pending(ds_id)
-    if recs.empty:
-        empty_state("\u2728", "No pending recommendations",
-                    f"Click \u2018Recommend\u2019 to get rule suggestions for \u201c{ds_name}\u201d.")
-        return
-
-    recs.insert(0, "SELECT", recs["VALIDATION_STATUS"] == "VALID")
-    st.caption(f"{len(recs)} pending \u00b7 edit severity or arguments inline, tick rows, then accept or reject.")
-    edited = st.data_editor(
-        recs, use_container_width=True, hide_index=True, key=f"rec_editor_{ds_id}",
-        disabled=[c for c in recs.columns if c not in ("SELECT", "SEVERITY", "KWARGS")],
-        column_order=["SELECT", "EXPECTATION_NAME", "COLUMN_NAME", "KWARGS", "SEVERITY", "PASS_RATE",
-                      "CONFIDENCE", "SOURCE", "VALIDATION_STATUS", "RATIONALE", "VALIDATION_MSG"],
-        column_config={
-            "SELECT": st.column_config.CheckboxColumn("\u2714", width=40),
-            "EXPECTATION_NAME": st.column_config.TextColumn("Rule", width=230),
-            "COLUMN_NAME": st.column_config.TextColumn("Column", width=130),
-            "KWARGS": st.column_config.TextColumn("Arguments (JSON)", width=260),
-            "SEVERITY": st.column_config.SelectboxColumn("Severity", options=SEVERITIES, width=95),
-            "PASS_RATE": st.column_config.ProgressColumn("Pass today", min_value=0, max_value=100, format="%.0f%%", width=100),
-            "CONFIDENCE": st.column_config.ProgressColumn("Confidence", min_value=0, max_value=1, format="%.2f", width=95),
-            "SOURCE": st.column_config.TextColumn("Source", width=110),
-            "VALIDATION_STATUS": st.column_config.TextColumn("Check", width=70),
-            "RATIONALE": st.column_config.TextColumn("Why", width=340),
-            "VALIDATION_MSG": st.column_config.TextColumn("Notes", width=200),
-        })
-    sel = edited[edited["SELECT"]]
-
-    a1, a2, a3 = st.columns([1.2, 2.4, 1.2])
-    with a1:
-        if st.button(f"\u2705  Accept {len(sel)}", type="primary", use_container_width=True,
-                     disabled=sel.empty, key="rec_accept"):
-            bad = []
-            for _, r in sel.iterrows():
-                try:
-                    json_lib.loads(r["KWARGS"] or "{}")
-                except ValueError:
-                    bad.append(r["EXPECTATION_NAME"])
-            if bad:
-                st.error(f"Invalid JSON in arguments for: {', '.join(bad)}")
-            elif (sel["VALIDATION_STATUS"] == "INVALID").any():
-                st.error("Untick INVALID rows before accepting.")
-            else:
-                ids = _accept(ds_id, sel)
-                st.success(f"Created {len(ids)} rule(s): {', '.join(map(str, ids))}")
-                if on_change:
-                    on_change()
-                st.rerun()
-    with a2:
-        reason = st.text_input("Reject reason", placeholder="Why these don't fit (helps the AI next time)",
-                               label_visibility="collapsed", key="rec_reason")
-    with a3:
-        if st.button(f"\u274c  Reject {len(sel)}", use_container_width=True, disabled=sel.empty, key="rec_reject"):
-            _reject(sel, reason)
-            st.rerun()
-*
-‡œùŸ afc149a202f1a0b2cf17a090173d804a
-´9
-app/pages/reconciliation.pyﬂ8# Reconciliation results page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import empty_state, div, search_df, paginate, sticky_header
-
-
-def page():
-    sticky_header("Results &rsaquo; Reconciliation", "Source-to-target data reconciliation")
-
-    @st.cache_data(ttl=60)
-    def load_recon_datasets():
-        return session.sql(
-            f"SELECT DISTINCT d.DATASET_ID, d.DATASET_NAME "
-            f"FROM {FQN}.DQ_DATASET d "
-            f"INNER JOIN {FQN}.DQ_RECON_RESULTS rr ON d.DATASET_ID = rr.DATASET_ID "
-            f"ORDER BY d.DATASET_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=30)
-    def load_recon_results(dsid, run_id=None):
-        filt = ""
-        if run_id:
-            filt = f"AND rr.DATASET_RUN_ID = {int(run_id)}"
-        else:
-            filt = (f"AND rr.DATASET_RUN_ID = "
-                    f"(SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS WHERE DATASET_ID = {int(dsid)})")
-        return session.sql(f"""
-            SELECT rr.RECON_RESULT_ID, rr.DATASET_RUN_ID, rr.RULE_CONFIG_ID,
-                   rr.LAYER, rr.DATA_SOURCE, rr.TABLE_NAME, rr.VALIDATION_ON,
-                   rr.SRC_VALUE, rr.CORE_VALUE, rr.CONFORMED_VALUE,
-                   rr.CONSUMPTION_VALUE, rr.RESULT, rr.VALIDATION_LOGIC,
-                   rr.AUDIT_TIMESTAMP
-            FROM {FQN}.DQ_RECON_RESULTS rr
-            WHERE rr.DATASET_ID = {int(dsid)} {filt}
-            ORDER BY rr.RESULT DESC, rr.AUDIT_TIMESTAMP DESC
-        """).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_recon_runs(dsid):
-        return session.sql(
-            f"SELECT DISTINCT DATASET_RUN_ID, MAX(AUDIT_TIMESTAMP) AS TS "
-            f"FROM {FQN}.DQ_RECON_RESULTS WHERE DATASET_ID = {int(dsid)} "
-            f"GROUP BY DATASET_RUN_ID ORDER BY TS DESC LIMIT 20"
-        ).to_pandas()
-
-    recon_ds = load_recon_datasets()
-    if recon_ds.empty:
-        empty_state("\U0001f504", "No reconciliation results yet",
-                    "Run a dataset with reconciliation rules to see results here.")
-        return
-
-    recon_opts = dict(zip(recon_ds["DATASET_NAME"], recon_ds["DATASET_ID"]))
-    sel_name = st.selectbox("Dataset", list(recon_opts.keys()), key="recon_ds")
-    sel_id = int(recon_opts[sel_name])
-
-    runs_df = load_recon_runs(sel_id)
-    run_labels = {}
-    for _, r in runs_df.iterrows():
-        ts = pd.to_datetime(r["TS"]).strftime("%b %d %H:%M") if pd.notna(r["TS"]) else "?"
-        run_labels[f"#{int(r['DATASET_RUN_ID'])} \u2014 {ts}"] = int(r["DATASET_RUN_ID"])
-
-    sel_run_label = st.selectbox("Run", list(run_labels.keys()), key="recon_run")
-    sel_run_id = run_labels[sel_run_label]
-
-    recon_df = load_recon_results(sel_id, sel_run_id)
-    if recon_df.empty:
-        empty_state("\U0001f4cb", "No reconciliation data for this run")
-        return
-
-    total = len(recon_df)
-    passed = int((recon_df["RESULT"].str.upper() == "PASS").sum())
-    failed = total - passed
-    pass_pct = round(100 * passed / total) if total else 0
-
-    k1, k2, k3, k4 = st.columns(4)
-    with k1: st.metric("Checks", total)
-    with k2: st.metric("Passed", passed)
-    with k3: st.metric("Failed", failed)
-    with k4: st.metric("Pass Rate", f"{pass_pct}%")
-
-    div()
-
-    tab_cards, tab_table = st.tabs(["\U0001f4cb  Detail Cards", "\U0001f4ca  Table View"])
-
-    with tab_cards:
-        for _, r in recon_df.iterrows():
-            result = str(r["RESULT"]).upper()
-            is_pass = result == "PASS"
-            cls = "recon-pass" if is_pass else "recon-fail"
-            icon = "\u2705" if is_pass else "\u274c"
-            src = str(r.get("SRC_VALUE") or "\u2014")
-            core = str(r.get("CORE_VALUE") or "\u2014")
-            conf = str(r.get("CONFORMED_VALUE") or "\u2014")
-            cons = str(r.get("CONSUMPTION_VALUE") or "\u2014")
-            layer = str(r.get("LAYER") or "")
-            validation = str(r.get("VALIDATION_ON") or "Row Count")
-
-            # Delta = gap between the two layers this check compares (e.g. CORE vs CONFORMED),
-            # i.e. the last two populated values in the Source -> Core -> Conformed -> Consumption chain
-            try:
-                vals = [int(float(v)) for v in (src, core, conf, cons) if v != "\u2014"]
-                delta = abs(vals[-1] - vals[-2]) if len(vals) >= 2 else 0
-            except (ValueError, TypeError):
-                delta = 0
-            delta_cls = "recon-delta-zero" if delta == 0 else "recon-delta-pos"
-
-            st.markdown(f"""
-            <div class="recon-check-card {cls}">
-              <div style="display:flex;justify-content:space-between;align-items:center">
-                <span style="font-weight:700;font-size:.9rem">{icon}  {r.get('TABLE_NAME','')}</span>
-                <span style="font-size:.75rem;color:var(--c-text-sub)">{layer} \u00b7 {validation}</span>
-              </div>
-              <div class="recon-counts">
-                <div class="recon-count-item">
-                  <span class="recon-count-value">{src}</span>
-                  <span class="recon-count-label">Source</span>
-                </div>
-                <div class="recon-count-item">
-                  <span class="recon-count-value">{core}</span>
-                  <span class="recon-count-label">Core</span>
-                </div>
-                <div class="recon-count-item">
-                  <span class="recon-count-value">{conf}</span>
-                  <span class="recon-count-label">Conformed</span>
-                </div>
-                <div class="recon-count-item">
-                  <span class="recon-count-value">{cons}</span>
-                  <span class="recon-count-label">Consumption</span>
-                </div>
-                <div class="recon-count-item">
-                  <span class="recon-count-value {delta_cls}">{delta}</span>
-                  <span class="recon-count-label">Delta</span>
-                </div>
-              </div>
-            </div>""", unsafe_allow_html=True)
-
-    with tab_table:
-        srch = st.text_input("\U0001f50d  Search\u2026", key="recon_srch", label_visibility="collapsed")
-        show = search_df(recon_df, srch)
-        page_df = paginate(show, "recon_tbl")
-        st.dataframe(page_df, use_container_width=True, hide_index=True,
-            column_config={
-                "RECON_RESULT_ID":  st.column_config.NumberColumn("ID", width=55),
-                "DATASET_RUN_ID":   st.column_config.NumberColumn("Run", width=65),
-                "TABLE_NAME":       st.column_config.TextColumn("Table", width=140),
-                "VALIDATION_ON":    st.column_config.TextColumn("Check", width=120),
-                "SRC_VALUE":        st.column_config.TextColumn("Source", width=90),
-                "CORE_VALUE":       st.column_config.TextColumn("Core", width=90),
-                "CONFORMED_VALUE":  st.column_config.TextColumn("Conformed", width=90),
-                "CONSUMPTION_VALUE": st.column_config.TextColumn("Consumption", width=100),
-                "RESULT":           st.column_config.TextColumn("Result", width=70),
-                "AUDIT_TIMESTAMP":  st.column_config.DatetimeColumn(
-                    "Timestamp", format="MMM DD, YYYY HH:mm"),
-            })
-*
-‡œùŸ 2ef3240dfea34e25cd9bde0f98083e09
-“V
-app/pages/results.pyçV# Rule Results page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import json as json_lib
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import empty_state, sev_badge, div, search_df, paginate, style_table, sticky_header
-from shared.charts import chart_passfail
-
-
-def page():
-    sticky_header("Results &rsaquo; Rule Results", "Inspect DQ rule outcomes")
-
-    @st.cache_data(ttl=60)
-    def load_result_datasets():
-        return session.sql(
-            f"SELECT DISTINCT d.DATASET_ID, d.DATASET_NAME "
-            f"FROM {FQN}.DQ_DATASET d "
-            f"INNER JOIN {FQN}.DQ_DATASET_RUN_LOG l ON d.DATASET_ID = l.DATASET_ID "
-            f"ORDER BY d.DATASET_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=30)
-    def load_results(dsid, run_id=None):
-        filt = f"AND r.DATASET_RUN_ID = {int(run_id)}" if run_id else ""
-        if not run_id:
-            filt = (f"AND r.DATASET_RUN_ID = "
-                    f"(SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RULE_RESULTS WHERE DATASET_ID = {int(dsid)})")
-        return session.sql(f"""
-            SELECT r.RULE_CONFIG_ID, r.DATASET_RUN_ID, r.EXPECTATION_NAME,
-                   r.IS_SUCCESS, r.ELEMENT_COUNT, r.UNEXPECTED_COUNT,
-                   r.UNEXPECTED_PERCENT, r.RUN_TIMESTAMP,
-                   COALESCE(r.RUN_MODE, 'FULL') AS RUN_MODE, r.WINDOW_START, r.WINDOW_END,
-                   COALESCE(r.NO_NEW_ROWS, FALSE) AS NO_NEW_ROWS, r.SKIP_REASON,
-                   rc.COLUMN_NAME, rc.SEVERITY, rc.DIMENSION
-            FROM {FQN}.DQ_RULE_RESULTS r
-            LEFT JOIN {FQN}.DQ_RULE_CONFIG rc ON r.RULE_CONFIG_ID = rc.RULE_CONFIG_ID
-            WHERE r.DATASET_ID = {int(dsid)} {filt}
-            ORDER BY r.IS_SUCCESS ASC, r.RULE_CONFIG_ID
-        """).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_runs_for_dataset(dsid):
-        return session.sql(
-            f"SELECT DATASET_RUN_ID, RUN_STATUS, SUCCESS_PERCENT, CREATED_TIMESTAMP, "
-            f"COALESCE(RUN_MODE, 'FULL') AS RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW, "
-            f"DRIFT_STATUS, DRIFT_SUMMARY "
-            f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID = {int(dsid)} "
-            f"ORDER BY CREATED_TIMESTAMP DESC LIMIT 30"
-        ).to_pandas()
-
-    res_ds = load_result_datasets()
-    if res_ds.empty:
-        empty_state("\U0001f4ca", "No results yet", "Execute DQ rules to see results here.")
-        return
-
-    res_opts = dict(zip(res_ds["DATASET_NAME"], res_ds["DATASET_ID"]))
-    sel_name = st.selectbox("Dataset", list(res_opts.keys()), key="res_ds_sel")
-    sel_id = int(res_opts[sel_name])
-
-    runs_df = load_runs_for_dataset(sel_id)
-    run_labels = {}
-    for _, r in runs_df.iterrows():
-        ts = pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M") if pd.notna(r["CREATED_TIMESTAMP"]) else "?"
-        label = f"#{int(r['DATASET_RUN_ID'])} \u2014 {r['RUN_STATUS']} \u2014 {r['RUN_MODE']} \u2014 {ts}"
-        run_labels[label] = int(r["DATASET_RUN_ID"])
-
-    sel_run_label = st.selectbox("Run", list(run_labels.keys()), key="res_run_sel")
-    sel_run_id = run_labels[sel_run_label]
-    run_row = runs_df[runs_df["DATASET_RUN_ID"] == sel_run_id].iloc[0]
-    if run_row.get("DRIFT_STATUS") == "BREAKING":
-        _ds = json_lib.loads(run_row["DRIFT_SUMMARY"]) if run_row.get("DRIFT_SUMMARY") else {}
-        _bc = ", ".join(f"{c.get('change_type')} {c.get('column_name') or ''}".strip()
-                        for c in _ds.get("changes", []) if c.get("severity") == "BREAKING")
-        st.error(f"\U0001f9ec  Schema drift at run start ({_bc}); policy {_ds.get('policy')} \u2014 "
-                 f"{'run blocked' if _ds.get('blocked') else 'skipped rules: ' + str(_ds.get('skipped_rule_ids') or 'none')}.")
-    if run_row["RUN_MODE"] == "INCREMENTAL":
-        rows_txt = int(run_row["ROWS_IN_WINDOW"]) if pd.notna(run_row["ROWS_IN_WINDOW"]) else "?"
-        st.info(f"\u23f1\ufe0f  Incremental run \u2014 window ({run_row['WINDOW_START']}, {run_row['WINDOW_END']}], "
-                f"{rows_txt} row(s). Row-level rule counts cover this window only; rules marked FULL "
-                f"checked the whole table.")
-
-    results_df = load_results(sel_id, sel_run_id)
-
-    if results_df.empty:
-        empty_state("\U0001f4cb", "No rule results for this run")
-        return
-
-    # Rules with no new rows in the window are shown but kept out of the pass rate
-    no_new = int(results_df["NO_NEW_ROWS"].sum())
-    drift_skipped = int((results_df["SKIP_REASON"] == "SCHEMA_DRIFT").sum())
-    checked_df = results_df[~results_df["NO_NEW_ROWS"].astype(bool) & results_df["SKIP_REASON"].isna()]
-    total = len(checked_df)
-    passed = int(checked_df["IS_SUCCESS"].sum())
-    failed = total - passed
-    pass_pct = round(100 * passed / total) if total else 0
-
-    k1, k2, k3, k4 = st.columns(4)
-    _skip_help = "; ".join(x for x in [f"{no_new} rule(s) had no new rows" if no_new else "",
-                                        f"{drift_skipped} rule(s) skipped by schema drift" if drift_skipped else ""] if x)
-    with k1: st.metric("Rules Checked", total, help=_skip_help or None)
-    with k2: st.metric("Passed", passed)
-    with k3: st.metric("Failed", failed)
-    with k4: st.metric("Pass Rate", f"{pass_pct}%" if total else "\u2014")
-
-    div()
-
-    tab_all, tab_failed, tab_chart = st.tabs(["\U0001f4cb  All Results", "\u274c  Failures Only", "\U0001f4ca  Charts"])
-
-    with tab_all:
-        disp = results_df.copy()
-        disp["STATUS"] = disp.apply(lambda r: "SKIPPED (DRIFT)" if r["SKIP_REASON"] == "SCHEMA_DRIFT"
-                                    else "NO NEW ROWS" if r["NO_NEW_ROWS"]
-                                    else ("PASS" if r["IS_SUCCESS"] else "FAIL"), axis=1)
-        disp["UNEXPECTED_%"] = disp["UNEXPECTED_PERCENT"].apply(
-            lambda x: f"{float(x):.2f}%" if pd.notna(x) else "\u2014")
-        srch = st.text_input("\U0001f50d  Search\u2026", key="res_search", label_visibility="collapsed")
-        show_df = search_df(disp, srch)
-        st.caption(f"{len(show_df)} results")
-        page_df = paginate(show_df, "results_all")
-        st.dataframe(style_table(page_df[["RULE_CONFIG_ID", "EXPECTATION_NAME", "COLUMN_NAME",
-                                          "DIMENSION", "SEVERITY", "STATUS", "RUN_MODE",
-                                          "ELEMENT_COUNT", "UNEXPECTED_COUNT", "UNEXPECTED_%"]]),
-                     use_container_width=True, hide_index=True,
-                     column_config={
-                         "RULE_CONFIG_ID":  st.column_config.NumberColumn("Rule ID", width=65),
-                         "EXPECTATION_NAME": st.column_config.TextColumn("Expectation", width=200),
-                         "COLUMN_NAME":     st.column_config.TextColumn("Column", width=120),
-                         "DIMENSION":       st.column_config.TextColumn("Dim", width=100),
-                         "SEVERITY":        st.column_config.TextColumn("Sev", width=85),
-                         "STATUS":          st.column_config.TextColumn("Result", width=90),
-                         "RUN_MODE":        st.column_config.TextColumn("Scope", width=95),
-                         "ELEMENT_COUNT":   st.column_config.NumberColumn("Rows", width=80),
-                         "UNEXPECTED_COUNT": st.column_config.NumberColumn("Unexpected", width=95),
-                         "UNEXPECTED_%":    st.column_config.TextColumn("Unexp %", width=75),
-                     })
-
-    with tab_failed:
-        fail_df = results_df[results_df["IS_SUCCESS"] == False].copy()
-        if fail_df.empty:
-            empty_state("\u2705", "All rules passed!", "No failures in this run.")
-        else:
-            for _, r in fail_df.iterrows():
-                ue_pct = f"{float(r['UNEXPECTED_PERCENT']):.2f}%" if pd.notna(r['UNEXPECTED_PERCENT']) else "\u2014"
-                col_name = r['COLUMN_NAME'] or "\u2014"
-                st.markdown(f"""
-                <div style="background:var(--c-surface2);border:1px solid var(--c-border);
-                            border-left:4px solid var(--c-red);border-radius:var(--r-md);
-                            padding:.875rem 1rem;margin-bottom:.5rem">
-                  <div style="display:flex;justify-content:space-between;align-items:center">
-                    <span style="font-weight:700;font-size:.875rem">{r['EXPECTATION_NAME']}</span>
-                    {sev_badge(str(r['SEVERITY']))}
-                  </div>
-                  <div style="display:flex;gap:1rem;margin-top:.375rem;
-                              font-size:.8rem;color:var(--c-text-sub)">
-                    <span>Column: <b>{col_name}</b></span>
-                    <span>Unexpected: <b style="color:var(--c-red)">{int(r['UNEXPECTED_COUNT'] or 0)}</b></span>
-                    <span>{ue_pct}</span>
-                  </div>
-                </div>""", unsafe_allow_html=True)
-
-    with tab_chart:
-        if "DIMENSION" in checked_df.columns:
-            by_dim = checked_df.groupby("DIMENSION").agg(
-                Passed=("IS_SUCCESS", "sum"),
-                Total=("IS_SUCCESS", "count")
-            ).reset_index()
-            by_dim["Failed"] = by_dim["Total"] - by_dim["Passed"]
-            if not by_dim.empty:
-                st.markdown("### Pass / Fail by Dimension")
-                st.altair_chart(chart_passfail(by_dim, "DIMENSION"), use_container_width=True)
-
-        if "SEVERITY" in checked_df.columns:
-            by_sev = checked_df.groupby("SEVERITY").agg(
-                Passed=("IS_SUCCESS", "sum"),
-                Total=("IS_SUCCESS", "count")
-            ).reset_index()
-            by_sev["Failed"] = by_sev["Total"] - by_sev["Passed"]
-            if not by_sev.empty:
-                st.markdown("### Pass / Fail by Severity")
-                st.altair_chart(chart_passfail(by_sev, "SEVERITY", height=200), use_container_width=True)
-
-        if run_row["RUN_MODE"] == "INCREMENTAL" or (results_df["RUN_MODE"] == "INCREMENTAL").any():
-            st.markdown("### Since the last full run")
-            st.caption("Totals of incremental results per rule since that rule's last whole-table check "
-                       "(VW_DQ_RULE_RESULTS_CUMULATIVE). The look-back can count a few rows twice.")
-            cum = session.sql(
-                f"SELECT c.RULE_CONFIG_ID, rc.EXPECTATION_NAME, rc.COLUMN_NAME, c.LAST_FULL_RUN_AT, "
-                f"c.INCREMENTAL_RUNS, c.INCREMENTAL_ELEMENT_COUNT, c.INCREMENTAL_UNEXPECTED_COUNT, "
-                f"c.INCREMENTAL_UNEXPECTED_PERCENT, c.LAST_WINDOW_END "
-                f"FROM {FQN}.VW_DQ_RULE_RESULTS_CUMULATIVE c "
-                f"LEFT JOIN {FQN}.DQ_RULE_CONFIG rc ON rc.RULE_CONFIG_ID = c.RULE_CONFIG_ID "
-                f"WHERE c.DATASET_ID = ? AND c.INCREMENTAL_RUNS > 0 ORDER BY c.RULE_CONFIG_ID",
-                params=[sel_id]).to_pandas()
-            if cum.empty:
-                st.caption("No incremental results yet.")
-            else:
-                st.dataframe(cum, use_container_width=True, hide_index=True)
-*
-‡œùŸ 853a844f1759eca79b7de3803e5e0c04
-≈:
-app/pages/reuse.pyÇ:# Reuse rules tab: apply a rule set or another dataset's rules to this dataset, with column mapping and preview
-# Co-authored with CoCo
-
-import json as json_lib
-import pandas as pd
-import streamlit as st
-from shared.db import session, FQN
-from shared.helpers import empty_state
-
-STATUS_ICON = {"VALID": "\u2705", "WARN": "\u26a0\ufe0f", "NEEDS_MAPPING": "\U0001f9e9", "INVALID": "\u274c",
-               "DUPLICATE": "\u267b\ufe0f", "SKIPPED": "\u23ed\ufe0f"}
-
-
-def call_library(action, args):
-    """Fixed CALL; action and args are bound parameters."""
-    raw = session.sql(f"CALL {FQN}.SP_RULE_LIBRARY(?, PARSE_JSON(?)::OBJECT)",
-                      params=[action, json_lib.dumps(args)]).collect()[0][0]
-    return json_lib.loads(raw) if isinstance(raw, str) else raw
-
-
-@st.cache_data(ttl=60)
-def load_rule_sets():
-    return session.sql(
-        f"SELECT s.RULE_SET_ID, s.RULE_SET_NAME, COUNT(m.TEMPLATE_ID) AS TEMPLATES "
-        f"FROM {FQN}.DQ_RULE_SET s LEFT JOIN {FQN}.DQ_RULE_SET_MEMBER m ON m.RULE_SET_ID = s.RULE_SET_ID "
-        f"GROUP BY 1, 2 ORDER BY 2").to_pandas()
-
-
-@st.cache_data(ttl=60)
-def load_other_datasets(ds_id):
-    return session.sql(
-        f"SELECT d.DATASET_ID, d.DATASET_NAME, d.PROJECT_NAME, COUNT(r.RULE_CONFIG_ID) AS RULES "
-        f"FROM {FQN}.DQ_DATASET d JOIN {FQN}.DQ_RULE_CONFIG r ON r.DATASET_ID = d.DATASET_ID AND r.IS_ACTIVE "
-        f"WHERE d.DATASET_ID <> ? GROUP BY 1, 2, 3 ORDER BY 3, 2", params=[ds_id]).to_pandas()
-
-
-def render_reuse_tab(ds_id, ds_name, on_change=None):
-    st.caption("Reuse rules from a rule set or another dataset. Columns and source tables are re-pointed at "
-               f"\u201c{ds_name}\u201d, every rule is validated and dry-run, and nothing is saved until you apply.")
-    state_key = f"reuse_{ds_id}"
-    c1, c2 = st.columns([1, 2])
-    with c1:
-        src_type = st.radio("Reuse from", ["Rule set", "Another dataset"], horizontal=True, key=f"{state_key}_type")
-    with c2:
-        if src_type == "Rule set":
-            sets = load_rule_sets()
-            if sets.empty:
-                empty_state("\U0001f4da", "No rule sets yet",
-                            "Create one on the Rule Library page, or save existing rules as templates.")
-                return
-            opts = {f"{r.RULE_SET_NAME} ({r.TEMPLATES} rules)": int(r.RULE_SET_ID) for r in sets.itertuples()}
-            source_id = opts[st.selectbox("Rule set", list(opts), key=f"{state_key}_set")]
-        else:
-            others = load_other_datasets(ds_id)
-            if others.empty:
-                empty_state("\U0001f4e6", "No other dataset has rules yet")
-                return
-            opts = {f"{r.PROJECT_NAME} \u203a {r.DATASET_NAME} ({r.RULES} rules)": int(r.DATASET_ID)
-                    for r in others.itertuples()}
-            source_id = opts[st.selectbox("Dataset", list(opts), key=f"{state_key}_ds")]
-    link = st.toggle("Keep linked to the template (updates sync)", value=True, key=f"{state_key}_link",
-                     help="Linked rules follow later template edits. Off = independent copies. "
-                          "Copying from a dataset links only rules that came from a template.")
-    source = {"source_type": "RULE_SET" if src_type == "Rule set" else "DATASET", "source_id": source_id}
-
-    if st.button("\U0001f50d  Preview", key=f"{state_key}_preview"):
-        st.session_state[state_key] = {"source": source, "column_map": {}, "skip": []}
-    ctx = st.session_state.get(state_key)
-    if not ctx or ctx["source"] != source:
-        return
-
-    with st.spinner("Resolving and validating rules\u2026"):
-        res = call_library("REUSE", {**ctx["source"], "target_dataset_id": ds_id, "column_map": ctx["column_map"],
-                                     "skip": ctx["skip"], "link": link, "apply": False})
-    if res.get("status") != "SUCCESS":
-        st.error(f"Preview failed: {res.get('error') or res}")
-        return
-    rules = res["rules"]
-    st.markdown(" \u00b7 ".join(f"{STATUS_ICON.get(k, '')} {k.replace('_', ' ').title()}: **{v}**"
-                                for k, v in res["counts"].items()))
-
-    # column mapping for rules that need it
-    needs = {}
-    for r in rules:
-        for orig, cands in (r.get("candidates") or {}).items():
-            needs.setdefault(orig, cands)
-    new_map = dict(ctx["column_map"])
-    if needs:
-        st.markdown("**Map columns that don't exist in this dataset**")
-        cols = st.columns(min(3, len(needs)))
-        for i, (orig, cands) in enumerate(sorted(needs.items())):
-            with cols[i % len(cols)]:
-                choice = st.selectbox(orig, ["\u2014 not mapped \u2014"] + cands, key=f"{state_key}_map_{orig}",
-                                      help="Only columns of a compatible type are listed")
-                if choice != "\u2014 not mapped \u2014":
-                    new_map[orig] = choice
-
-    df = pd.DataFrame([{
-        "INCLUDE": r["status"] in ("VALID", "WARN"),
-        "STATUS": f"{STATUS_ICON.get(r['status'], '')} {r['status']}",
-        "RULE": r["expectation"], "COLUMN": r.get("column"), "SEVERITY": r.get("severity"),
-        "PASS_RATE": r.get("pass_rate"), "NOTES": "; ".join(r.get("messages") or []),
-        "CONFIG": json_lib.dumps(r.get("kwargs")) if r.get("kwargs") else None, "KEY": r["key"],
-    } for r in rules])
-    edited = st.data_editor(
-        df, hide_index=True, use_container_width=True, key=f"{state_key}_grid",
-        disabled=[c for c in df.columns if c != "INCLUDE"],
-        column_config={"KEY": None, "PASS_RATE": st.column_config.NumberColumn("Pass % today", format="%.1f"),
-                       "INCLUDE": st.column_config.CheckboxColumn("Apply"),
-                       "CONFIG": st.column_config.TextColumn("Resolved config", width="medium"),
-                       "NOTES": st.column_config.TextColumn("Notes", width="large")})
-    skip = [k for k, inc in zip(edited["KEY"], edited["INCLUDE"]) if not inc]
-
-    b1, b2, _ = st.columns([1, 1, 3])
-    with b1:
-        if st.button("\U0001f504  Re-check", key=f"{state_key}_recheck", disabled=new_map == ctx["column_map"]):
-            ctx.update({"column_map": new_map})
-            st.rerun()
-    with b2:
-        ready = [r for r in rules if r["key"] not in skip and r["status"] in ("VALID", "WARN")]
-        if st.button(f"\u2714\ufe0f  Apply {len(ready)} rule(s)", type="primary", key=f"{state_key}_apply",
-                     disabled=not ready or new_map != ctx["column_map"]):
-            with st.spinner("Creating rules\u2026"):
-                out = call_library("REUSE", {**ctx["source"], "target_dataset_id": ds_id, "column_map": new_map,
-                                             "skip": skip, "link": link, "apply": True})
-            if out.get("status") == "SUCCESS":
-                st.success(f"Created {out['applied']} rule(s) on \u201c{ds_name}\u201d.")
-                st.session_state.pop(state_key, None)
-                if on_change:
-                    on_change()
-            else:
-                st.error(f"Apply failed: {out.get('error') or out}")
-    if new_map != ctx["column_map"]:
-        st.info("Column mapping changed \u2014 click Re-check to validate before applying.")
-    blocked = [r for r in rules if r["status"] in ("NEEDS_MAPPING", "INVALID") and r["key"] not in skip]
-    if blocked:
-        st.caption(f"{len(blocked)} rule(s) can't be applied until mapped or fixed; untick them to skip.")
-*
-‡œùŸ b3f478480cb6d2d67edc44479d13720e
-ÓΩ
-app/pages/rules.py™Ω# Rule configuration page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import json as json_lib
-from shared.db import (session, FQN, get_databases, get_schemas, get_tables,
-                       get_columns, get_columns_with_types, filter_cols_by_type)
-from shared.helpers import (empty_state, search_df, paginate, style_table,
-                            render_stepper, sticky_header)
-from pages.recommend import render_recommend_tab
-from pages.reuse import render_reuse_tab
-
-
-# Incremental scope (V1.8.0). DEFAULT: row-level rules check new rows, table-level rules the whole table.
-SCOPE_OPTIONS = {"Default (by rule type)": "DEFAULT", "New rows only": "INCREMENTAL", "Whole table": "FULL"}
-SCOPE_HELP = ("Used when the dataset runs incrementally. Default: row-level rules check only new rows; "
-              "row count, aggregates, freshness and uniqueness check the whole table. Schema checks and "
-              "reconciliation always use the whole table.")
-
-
-def _safe_columns(db, sch, tbl):
-    """Column list for a table, or [] with a warning if it doesn't exist / isn't accessible."""
-    try:
-        return get_columns(db, sch, tbl)
-    except Exception as e:
-        st.warning(f"Table {db}.{sch}.{tbl} is not accessible: {str(e).splitlines()[0][:200]}")
-        return []
-
-
-def page():
-    sticky_header("Configuration &rsaquo; Rules", "Configure DQ rule checks")
-
-    @st.cache_data(ttl=60)
-    def load_datasets_for_rules():
-        return session.sql(
-            f"SELECT d.DATASET_ID,d.DATASET_NAME,d.DATABASE_NAME,d.SCHEMA_NAME,"
-            f"d.TABLE_NAME,d.DATASET_TYPE,COALESCE(p.PROJECT_NAME,'\u2014') AS PROJECT_NAME,"
-            f"COALESCE(d.IS_INCREMENTAL, FALSE) AS IS_INCREMENTAL,d.INCR_DATE_COLUMN_1 "
-            f"FROM {FQN}.DQ_DATASET d "
-            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
-            f"ORDER BY d.DATASET_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_expectations():
-        return session.sql(
-            f"SELECT EXPECTATION_ID,VALIDATION_NAME,DESCRIPTION,DIMENSION,"
-            f"CHECK_TYPE,CHECK_LEVEL,EXPECTED_DATATYPE "
-            f"FROM {FQN}.DQ_EXPECTATION_MASTER WHERE IS_ACTIVE='Y' ORDER BY VALIDATION_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_exp_args(eid):
-        return session.sql(
-            f"SELECT ARGUMENT_NAME,ARGUMENT_TYPE,ARGUMENT_DESC,IS_MANDATORY,"
-            f"DEFAULT_VALUE,HELP_TEXT FROM {FQN}.DQ_EXPECTATION_ARGUMENTS "
-            f"WHERE EXPECTATION_ID=?", params=[int(eid)]
-        ).to_pandas()
-
-    @st.cache_data(ttl=30)
-    def load_rules(dsid):
-        return session.sql(
-            f"SELECT RULE_CONFIG_ID,EXPECTATION_NAME,COLUMN_NAME,KWARGS,"
-            f"DIMENSION,SEVERITY,IS_ACTIVE,COALESCE(INCR_SCOPE,'DEFAULT') AS INCR_SCOPE FROM {FQN}.DQ_RULE_CONFIG "
-            f"WHERE DATASET_ID=? ORDER BY RULE_CONFIG_ID", params=[int(dsid)]
-        ).to_pandas()
-
-    ds_df = load_datasets_for_rules()
-    if ds_df.empty:
-        empty_state("\U0001f4e6", "No datasets found", "Create a dataset before configuring rules.")
-        return
-
-    ds_opts = dict(zip(ds_df["DATASET_NAME"], ds_df["DATASET_ID"]))
-    r_dataset = st.selectbox("Dataset", list(ds_opts.keys()),
-                             help="Select a dataset to view or add rules")
-    ds_id = int(ds_opts[r_dataset])
-    ds_row = ds_df[ds_df["DATASET_ID"] == ds_id].iloc[0]
-
-    rule_count = int(session.sql(
-        f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=?",
-        params=[ds_id]).to_pandas()["C"][0])
-    render_stepper(ds_row["PROJECT_NAME"], r_dataset, rule_count)
-
-    tab_view, tab_add, tab_rec, tab_reuse = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule",
-                                                     "\u2728  Recommend", "\u267b\ufe0f  Reuse rules"])
-
-    with tab_rec:
-        render_recommend_tab(ds_id, r_dataset, on_change=load_rules.clear)
-
-    with tab_reuse:
-        render_reuse_tab(ds_id, r_dataset, on_change=load_rules.clear)
-
-    with tab_view:
-        rules_df = load_rules(ds_id)
-        if rules_df.empty:
-            empty_state("\u2705", "No rules yet",
-                        f"Dataset \u201c{r_dataset}\u201d has no validation rules configured.",
-                        "\u2192  Open the \u2018\u2795  Add Rule\u2019 tab above to create your first rule.")
-        else:
-            bar_l, bar_r = st.columns([5, 1])
-            with bar_l:
-                srch_r = st.text_input("\U0001f50d  Search rules\u2026",
-                                       label_visibility="collapsed", key="r_search")
-            with bar_r:
-                with st.popover("\u2699\ufe0f  Filters", use_container_width=True):
-                    fs = st.multiselect("Severity", ["CRITICAL", "HIGH", "MEDIUM", "LOW"], key="rf_sev")
-                    fx = st.multiselect("Status", ["Active", "Inactive"], key="rf_stat")
-                    fd = st.multiselect("Dimension", sorted(rules_df["DIMENSION"].dropna().unique()), key="rf_dim")
-                    fc = st.multiselect("Column", sorted(rules_df["COLUMN_NAME"].dropna().unique()), key="rf_col")
-
-            disp = rules_df.copy()
-            if fs: disp = disp[disp["SEVERITY"].isin(fs)]
-            if fx: disp = disp[disp["IS_ACTIVE"].isin(
-                [{"Active": True, "Inactive": False}[s] for s in fx])]
-            if fd: disp = disp[disp["DIMENSION"].isin(fd)]
-            if fc: disp = disp[disp["COLUMN_NAME"].isin(fc)]
-            disp = search_df(disp, srch_r)
-            st.caption(f"{len(disp)} of {len(rules_df)} rules")
-            page_df = paginate(disp, "rules")
-            st.dataframe(style_table(page_df), use_container_width=True, hide_index=True,
-                column_config={
-                    "RULE_CONFIG_ID":   st.column_config.NumberColumn("ID", width=55),
-                    "EXPECTATION_NAME": st.column_config.TextColumn("Expectation", width=200),
-                    "COLUMN_NAME":      st.column_config.TextColumn("Column", width=130),
-                    "DIMENSION":        st.column_config.TextColumn("Dimension", width=120),
-                    "SEVERITY":         st.column_config.TextColumn("Severity", width=90),
-                    "IS_ACTIVE":        st.column_config.CheckboxColumn("Active", width=65),
-                    "KWARGS":           st.column_config.TextColumn("Config", width=200),
-                    "INCR_SCOPE":       (st.column_config.TextColumn("Scope", width=95)
-                                         if bool(ds_row["IS_INCREMENTAL"]) else None),
-                })
-            if bool(ds_row["IS_INCREMENTAL"]):
-                with st.expander("\u23f1\ufe0f  Incremental scope per rule"):
-                    st.caption(SCOPE_HELP)
-                    e1, e2, e3 = st.columns([2, 2, 1])
-                    with e1:
-                        sc_rule = st.selectbox("Rule", rules_df["RULE_CONFIG_ID"].tolist(), key="sc_rule",
-                            format_func=lambda i: f"{i} \u00b7 " + str(rules_df.loc[
-                                rules_df["RULE_CONFIG_ID"] == i, "EXPECTATION_NAME"].iloc[0]))
-                    with e2:
-                        cur = rules_df.loc[rules_df["RULE_CONFIG_ID"] == sc_rule, "INCR_SCOPE"].iloc[0]
-                        sc_val = st.selectbox("Scope", list(SCOPE_OPTIONS.keys()), key="sc_val",
-                            index=list(SCOPE_OPTIONS.values()).index(cur) if cur in SCOPE_OPTIONS.values() else 0)
-                    with e3:
-                        st.write("")
-                        if st.button("Save", key="sc_save", use_container_width=True):
-                            session.sql(f"UPDATE {FQN}.DQ_RULE_CONFIG SET INCR_SCOPE = ? WHERE RULE_CONFIG_ID = ?",
-                                        params=[SCOPE_OPTIONS[sc_val], int(sc_rule)]).collect()
-                            load_rules.clear()
-                            st.rerun()
-
-    with tab_add:
-        exp_df = load_expectations()
-        if exp_df.empty:
-            st.warning("\u26a0\ufe0f  No active expectations found \u2014 contact administrator.")
-            return
-
-        st.markdown('<div class="card"><div class="card-title">\U0001f3af  Choose Expectation</div>',
-                    unsafe_allow_html=True)
-        c1, c2 = st.columns(2)
-        with c1:
-            dims = sorted(exp_df["DIMENSION"].dropna().unique().tolist())
-            r_dim = st.selectbox("Quality Dimension *", dims)
-        with c2:
-            fexp = exp_df[exp_df["DIMENSION"] == r_dim]
-            exp_opts = dict(zip(fexp["VALIDATION_NAME"], fexp["EXPECTATION_ID"]))
-            r_exp = st.selectbox("Expectation *", list(exp_opts.keys()))
-
-        eid = int(exp_opts[r_exp])
-        exp_row = fexp[fexp["EXPECTATION_ID"] == eid].iloc[0]
-        if exp_row["DESCRIPTION"]:
-            st.info(f"\U0001f4d6  {exp_row['DESCRIPTION']}")
-        st.markdown('</div>', unsafe_allow_html=True)
-
-        st.markdown('<div class="card"><div class="card-title">\u2699\ufe0f  Arguments</div>',
-                    unsafe_allow_html=True)
-        args_df = load_exp_args(eid)
-        col_list = []
-        if (ds_row["DATASET_TYPE"] == "TABLE"
-                and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"]):
-            try:
-                col_type_map = get_columns_with_types(
-                    ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
-            except Exception as e:
-                st.warning(f"Source table {ds_row['DATABASE_NAME']}.{ds_row['SCHEMA_NAME']}."
-                           f"{ds_row['TABLE_NAME']} is not accessible, so its columns can't be listed: "
-                           f"{str(e).splitlines()[0][:200]}")
-                col_type_map = {}
-            col_list = filter_cols_by_type(
-                col_type_map, exp_row.get("EXPECTED_DATATYPE", "ALL"))
-
-        kwargs_dict = {}
-        RECON_EXP = "expect_table_row_count_to_equal_other_table"
-        SRCFILE_EXP = "expect_table_row_count_to_equal_source_file"
-
-        if r_exp == RECON_EXP:
-            _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset)
-        elif r_exp == SRCFILE_EXP:
-            _render_srcfile_args(kwargs_dict, ds_row, r_dataset)
-        elif not args_df.empty:
-            _render_generic_args(args_df, kwargs_dict, col_list, ds_df, r_dataset)
-        else:
-            st.caption("No arguments required for this expectation.")
-        st.markdown('</div>', unsafe_allow_html=True)
-
-        st.markdown('<div class="card"><div class="card-title">\U0001f3f7\ufe0f  Rule Settings</div>',
-                    unsafe_allow_html=True)
-        s1, s2 = st.columns(2)
-        with s1: r_sev = st.selectbox("Severity *", ["CRITICAL", "HIGH", "MEDIUM", "LOW"])
-        with s2: r_act = st.checkbox("Enable Immediately", value=True)
-        r_scope = "DEFAULT"
-        if bool(ds_row["IS_INCREMENTAL"]):
-            r_scope = SCOPE_OPTIONS[st.selectbox("Incremental scope", list(SCOPE_OPTIONS.keys()),
-                                                 help=SCOPE_HELP, key="r_scope")]
-        r_desc = st.text_area("Rule Description",
-                              placeholder="Why this validation matters\u2026", height=80)
-        st.markdown('</div>', unsafe_allow_html=True)
-
-        if st.button("\u2728  Create Rule", use_container_width=True, type="primary"):
-            if r_exp == RECON_EXP:
-                missing = ["SOURCE_TABLE"] if not kwargs_dict.get("source_table") else []
-                if kwargs_dict.get("scd_type") in (1, 2) and not kwargs_dict.get("partition_keys"):
-                    missing.append("BUSINESS / PARTITION KEYS")
-            else:
-                missing = ([r["ARGUMENT_NAME"].upper()
-                            for _, r in args_df.iterrows()
-                            if r["IS_MANDATORY"] and not kwargs_dict.get(r["ARGUMENT_NAME"])]
-                           if not args_df.empty else [])
-            if missing:
-                st.error(f"\u274c  Missing required arguments: {', '.join(missing)}")
-            else:
-                try:
-                    kw_json = json_lib.dumps(kwargs_dict) if kwargs_dict else None
-                    col_name = (kwargs_dict.get("column")
-                                or kwargs_dict.get("column_name")
-                                or kwargs_dict.get("COLUMN"))
-                    if not col_name:
-                        parts = [v for k, v in kwargs_dict.items()
-                                 if k.lower() in ("column_a", "column_b") and v]
-                        col_name = ",".join(parts) if parts else None
-                    nid = int(session.sql(
-                        f"SELECT COALESCE(MAX(RULE_CONFIG_ID),0)+1 n "
-                        f"FROM {FQN}.DQ_RULE_CONFIG"
-                    ).to_pandas()["N"][0])
-                    session.sql(
-                        f"INSERT INTO {FQN}.DQ_RULE_CONFIG "
-                        f"(RULE_CONFIG_ID,EXPECTATION_ID,DATASET_ID,EXPECTATION_NAME,"
-                        f"EXPECTATION_TYPE,CHECK_TYPE,KWARGS,DIMENSION,COLUMN_NAME,"
-                        f"RULE_DESCRIPTION,SEVERITY,IS_ACTIVE,INCR_SCOPE,CREATED_BY,CREATED_TIMESTAMP) "
-                        f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
-                        params=[nid, eid, ds_id, r_exp.upper(),
-                                str(exp_row["CHECK_TYPE"]).upper(),
-                                str(exp_row["CHECK_TYPE"]).upper(),
-                                kw_json, r_dim.upper(),
-                                col_name.upper() if col_name else None,
-                                r_desc.strip().capitalize() or None,
-                                r_sev.upper(), r_act,
-                                None if r_scope == "DEFAULT" else r_scope],
-                    ).collect()
-                    st.success(f"\u2705  Rule **{r_exp.upper()}** created \u2014 ID {nid}")
-                    load_rules.clear()
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"\u274c  {e}")
-
-
-def _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset):
-    st.caption(f"\U0001f3af  Target (validated) = **{r_dataset}** \u00b7 pick the SOURCE table below.")
-    sc1, sc2, sc3 = st.columns(3)
-    with sc1:
-        s_db = st.selectbox("Source Database *", get_databases(), key="rc_sdb")
-    with sc2:
-        s_sch = st.selectbox("Source Schema *",
-                             get_schemas(s_db) if s_db else [], key="rc_ssch")
-    with sc3:
-        src_tbls = get_tables(s_db, s_sch) if s_db and s_sch else []
-        if s_db == ds_row["DATABASE_NAME"] and s_sch == ds_row["SCHEMA_NAME"]:
-            src_tbls = [t for t in src_tbls if t != ds_row["TABLE_NAME"]]
-        s_tbl = st.selectbox("Source Table *", src_tbls, key="rc_stbl")
-    kwargs_dict["source_database"] = (s_db or "").upper() or None
-    kwargs_dict["source_schema"] = (s_sch or "").upper() or None
-    kwargs_dict["source_table"] = (s_tbl or "").upper() or None
-    TYPE_OPTS = {
-        "Simple count": (0, "Total rows in source must equal total rows in target. No keys or dates used."),
-        "SCD Type 1": (1, "Target overwrites changes in place. Source is de-duplicated on business keys, then counts are compared."),
-        "SCD Type 2": (2, "Target keeps history with an active flag. Active and inactive counts are checked separately."),
-    }
-    rc_mode = st.radio("1. How does the target table store data?", list(TYPE_OPTS),
-                       index=2, horizontal=True, key="rc_mode")
-    scd, type_help = TYPE_OPTS[rc_mode]
-    st.caption(type_help)
-    kwargs_dict["scd_type"] = scd
-
-    if scd in (1, 2):
-        SCOPE_OPTS = {
-            "Latest load": ("latest_load", "Compares only the most recent load on each side, "
-                                           "matching rows on business keys. Recommended."),
-            "All rows": ("full", "Compares the complete tables every run (counts only). "
-                                 "For SCD Type 2 only the active count is checked."),
-        }
-        scope = st.radio("2. Which rows should be compared?", list(SCOPE_OPTS),
-                         horizontal=True, key="rc_recon_mode")
-        kwargs_dict["recon_mode"], scope_help = SCOPE_OPTS[scope]
-        st.caption(scope_help)
-    else:
-        kwargs_dict["recon_mode"] = "full"
-    kwargs_dict["data_source"] = (st.text_input(
-        "Data Source label", value="MDM", key="rc_dsrc",
-        help="Shown as DATA_SOURCE in recon results (e.g. MDM)") or "").strip().upper() or None
-    if scd in (1, 2):
-        if col_list:
-            pkeys = st.multiselect("Business / Partition Keys *", col_list, key="rc_pk")
-            kwargs_dict["partition_keys"] = [k.upper() for k in pkeys]
-        else:
-            pk_txt = st.text_input("Business / Partition Keys * (comma-separated)", key="rc_pk_txt")
-            kwargs_dict["partition_keys"] = [k.strip().upper() for k in pk_txt.split(",") if k.strip()]
-        src_cols = _safe_columns(s_db, s_sch, s_tbl) if (s_db and s_sch and s_tbl) else []
-        tgt_cols = (_safe_columns(ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
-                    if ds_row["DATASET_TYPE"] == "TABLE"
-                    and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"] else [])
-
-        def _date_idx(cols, default):
-            return cols.index(default) if default in cols else 0
-
-        d1, d2 = st.columns(2)
-        with d1:
-            if src_cols:
-                kwargs_dict["core_insert_date_col"] = st.selectbox(
-                    "Source Date Col", src_cols,
-                    index=_date_idx(src_cols, "INSERT_DATE_TIME"), key="rc_cdate").upper()
-            else:
-                kwargs_dict["core_insert_date_col"] = (st.text_input(
-                    "Source Date Col", value="INSERT_DATE_TIME", key="rc_cdate") or "INSERT_DATE_TIME").upper()
-        with d2:
-            if tgt_cols:
-                kwargs_dict["conformed_update_date_col"] = st.selectbox(
-                    "Comparison Date Col", tgt_cols,
-                    index=_date_idx(tgt_cols, "UPDATE_DATE_TIME"), key="rc_udate").upper()
-            else:
-                kwargs_dict["conformed_update_date_col"] = (st.text_input(
-                    "Comparison Date Col", value="UPDATE_DATE_TIME", key="rc_udate") or "UPDATE_DATE_TIME").upper()
-        if scd == 2:
-            f1, f2, f3 = st.columns(3)
-            with f1:
-                kwargs_dict["active_flag_col"] = (st.text_input(
-                    "Active Flag Col", value="IS_ACTIVE", key="rc_flagc") or "IS_ACTIVE").upper()
-            with f2:
-                kwargs_dict["active_value"] = st.text_input("Active Value", value="Y", key="rc_av") or "Y"
-            with f3:
-                kwargs_dict["inactive_value"] = st.text_input("Inactive Value", value="N", key="rc_iv") or "N"
-
-
-def _render_srcfile_args(kwargs_dict, ds_row, r_dataset):
-    st.caption(f"\U0001f3af  Validates CORE table **{r_dataset}** against source-file counts "
-               f"recorded in an audit-control table.")
-    DEF_DB, DEF_SCH, DEF_TBL = "PRISM_META_PROD", "META", "AUDIT_CONTROL"
-
-    def _sel_idx(opts, default):
-        return opts.index(default) if default in opts else 0
-
-    dbs = get_databases()
-    a1, a2, a3 = st.columns(3)
-    with a1:
-        a_db = st.selectbox("Audit Database", dbs, index=_sel_idx(dbs, DEF_DB), key="sf_db")
-    with a2:
-        a_schs = get_schemas(a_db) if a_db else []
-        a_sch = st.selectbox("Audit Schema", a_schs, index=_sel_idx(a_schs, DEF_SCH), key="sf_sch")
-    with a3:
-        a_tbls = get_tables(a_db, a_sch) if a_db and a_sch else []
-        a_tbl = st.selectbox("Audit Table", a_tbls, index=_sel_idx(a_tbls, DEF_TBL), key="sf_tbl")
-    if a_db and a_sch and a_tbl:
-        kwargs_dict["audit_control_table"] = f"{a_db}.{a_sch}.{a_tbl}".upper()
-
-    a_cols = _safe_columns(a_db, a_sch, a_tbl) if (a_db and a_sch and a_tbl) else []
-    cc1, cc2 = st.columns(2)
-    with cc1:
-        if a_cols:
-            kwargs_dict["source_count_col"] = st.selectbox(
-                "Source Count Column", a_cols,
-                index=_sel_idx(a_cols, "NUMBER_OF_RECORDS_SOURCE"), key="sf_srccol").upper()
-        else:
-            kwargs_dict["source_count_col"] = (st.text_input(
-                "Source Count Column", value="NUMBER_OF_RECORDS_SOURCE",
-                key="sf_srccol") or "NUMBER_OF_RECORDS_SOURCE").upper()
-    with cc2:
-        if a_cols:
-            kwargs_dict["target_count_col"] = st.selectbox(
-                "Target (CORE) Count Column", a_cols,
-                index=_sel_idx(a_cols, "NUMBER_OF_RECORDS_TARGET"), key="sf_tgtcol").upper()
-        else:
-            kwargs_dict["target_count_col"] = (st.text_input(
-                "Target (CORE) Count Column", value="NUMBER_OF_RECORDS_TARGET",
-                key="sf_tgtcol") or "NUMBER_OF_RECORDS_TARGET").upper()
-
-
-def _render_generic_args(args_df, kwargs_dict, col_list, ds_df, r_dataset):
-    arg_rows = list(args_df.iterrows())
-    for i in range(0, len(arg_rows), 2):
-        cols = st.columns(2)
-        for j, col_ctx in enumerate(cols):
-            if i + j >= len(arg_rows):
-                break
-            _, arg = arg_rows[i + j]
-            aname = arg["ARGUMENT_NAME"]
-            atype = str(arg["ARGUMENT_TYPE"] or "str").lower()
-            mand = arg["IS_MANDATORY"]
-            defv = str(arg["DEFAULT_VALUE"] or "").strip()
-            help_t = str(arg["HELP_TEXT"] or "").strip()
-            desc = str(arg["ARGUMENT_DESC"] or "").strip()
-            label = f"{aname.upper()} {'*' if mand else ''}"
-            is_col = aname.lower() in ("column", "column_a", "column_b") and col_list
-            is_cols = aname.lower() in ("column_set", "column_list", "columns") and col_list
-            is_bool = "bool" in atype
-            is_num = any(t in atype for t in ("int", "float", "number", "comparable"))
-            is_pct = "mostly" in aname.lower()
-            is_list = any(t in atype for t in ("list", "set"))
-            is_other_ds = aname.lower() == "other_dataset_name"
-            with col_ctx:
-                if is_other_ds:
-                    other_opts = [n for n in ds_df["DATASET_NAME"].tolist() if n != r_dataset]
-                    v = st.selectbox(label, [""] + other_opts, key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v or None
-                elif is_cols:
-                    v = st.multiselect(label, col_list, key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v or None
-                elif is_col:
-                    v = st.selectbox(label, [""] + col_list, key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v or None
-                elif is_bool:
-                    v = st.selectbox(label, ["TRUE", "FALSE"],
-                                     index=0 if defv.lower() in ("true", "1") else 1,
-                                     key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v == "TRUE"
-                elif is_pct:
-                    v = st.number_input(label, 0.0, 1.0,
-                                        float(defv) if defv else 1.0,
-                                        step=0.01, format="%.2f",
-                                        key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v
-                elif is_num:
-                    v = st.number_input(label, value=float(defv) if defv else 0.0,
-                                        key=f"a_{aname}", help=desc)
-                    kwargs_dict[aname] = v
-                elif is_list:
-                    v = st.text_input(label, value=defv, key=f"a_{aname}",
-                                      help=desc, placeholder=help_t or "Comma-separated values")
-                    kwargs_dict[aname] = (
-                        "[" + ",".join(f"'{x.strip()}'" for x in v.split(",") if x.strip()) + "]"
-                        if v else None
-                    )
-                else:
-                    v = st.text_input(label, value=defv, key=f"a_{aname}",
-                                      help=desc, placeholder=help_t)
-                    kwargs_dict[aname] = v or None
-*
-‡œùŸ 90cc290c5543a854aeab4373dc922b73
-Ãú
-app/pages/schedules.pyÑú# Schedules page: manage Snowflake Task-based scheduled DQ runs
-# Co-authored with CoCo
-
-import streamlit as st
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header
-
-
-CRON_PRESETS = {
-    "Daily at 6 AM": "0 6 * * *",
-    "Daily at 9 AM": "0 9 * * *",
-    "Daily at midnight": "0 0 * * *",
-    "Every hour": "0 * * * *",
-    "Weekdays at 8 AM": "0 8 * * 1-5",
-    "Every Monday at 7 AM": "0 7 * * 1",
-    "First of month at 6 AM": "0 6 1 * *",
-    "Custom": "",
-}
-
-
-def page():
-    sticky_header("Execution &rsaquo; Schedules", "Automate DQ runs with Snowflake Tasks")
-    flush_toast()
-
-    @st.cache_data(ttl=30)
-    def load_schedules():
-        return session.sql(
-            f"SELECT s.SCHEDULE_ID, s.SCHEDULE_NAME, s.SCHEDULE_TYPE, s.TARGET_ID, "
-            f"s.CRON_EXPRESSION, s.TIMEZONE, s.WAREHOUSE, s.PARALLEL_JOBS, "
-            f"s.IS_ACTIVE, s.TASK_NAME, s.LAST_RECONCILED_AT, s.CREATED_BY, s.CREATED_AT, "
-            f"CASE WHEN s.SCHEDULE_TYPE = 'PROJECT' THEN p.PROJECT_NAME "
-            f"     ELSE d.DATASET_NAME END AS TARGET_NAME "
-            f"FROM {FQN}.DQ_SCHEDULE_CONFIG s "
-            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON s.SCHEDULE_TYPE = 'PROJECT' AND s.TARGET_ID = p.PROJECT_ID "
-            f"LEFT JOIN {FQN}.DQ_DATASET d ON s.SCHEDULE_TYPE = 'DATASET' AND s.TARGET_ID = d.DATASET_ID "
-            f"ORDER BY s.IS_ACTIVE DESC, s.SCHEDULE_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=30)
-    def load_run_log(schedule_id):
-        return session.sql(
-            f"SELECT SCHEDULE_RUN_ID, RUN_STATUS, RESULT_CODE, BATCH_ID, "
-            f"RUN_STARTED_AT, RUN_COMPLETED_AT, ERROR_MESSAGE "
-            f"FROM {FQN}.DQ_SCHEDULE_RUN_LOG WHERE SCHEDULE_ID = {int(schedule_id)} "
-            f"ORDER BY RUN_STARTED_AT DESC LIMIT 20"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_projects():
-        return session.sql(
-            f"SELECT PROJECT_ID, PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_datasets():
-        return session.sql(
-            f"SELECT DATASET_ID, DATASET_NAME FROM {FQN}.DQ_DATASET ORDER BY DATASET_NAME"
-        ).to_pandas()
-
-    # ‚îÄ‚îÄ Page layout ‚îÄ‚îÄ
-    tab_list, tab_create = st.tabs(["\U0001f4cb  Schedules", "\u2795  Create Schedule"])
-
-    # ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
-    # TAB: List / Manage Schedules
-    # ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
-    with tab_list:
-        st.markdown("## Scheduled DQ Runs")
-        st.caption("Manage Snowflake Task-based schedules for automated DQ execution. "
-                   "Changes take effect after reconciliation.")
-
-        schedules_df = load_schedules()
-        if schedules_df.empty:
-            empty_state("\u23f0", "No schedules configured",
-                        "Create a schedule to automate your DQ runs.")
-        else:
-            # Summary metrics
-            c1, c2, c3 = st.columns(3)
-            active_count = int(schedules_df["IS_ACTIVE"].sum())
-            c1.metric("Total Schedules", len(schedules_df))
-            c2.metric("Active", active_count)
-            c3.metric("Suspended", len(schedules_df) - active_count)
-
-            div()
-
-            # Display schedule table
-            display_df = schedules_df.copy()
-            display_df["STATUS"] = display_df["IS_ACTIVE"].apply(
-                lambda x: "\u2705 Active" if x else "\u23f8\ufe0f Suspended")
-            display_df["CRON"] = display_df.apply(
-                lambda r: f"{r['CRON_EXPRESSION']} ({r['TIMEZONE']})", axis=1)
-
-            st.dataframe(
-                display_df[["SCHEDULE_NAME", "SCHEDULE_TYPE", "TARGET_NAME",
-                            "CRON", "STATUS", "WAREHOUSE", "LAST_RECONCILED_AT"]],
-                use_container_width=True, hide_index=True,
-                column_config={
-                    "SCHEDULE_NAME": st.column_config.TextColumn("Schedule", width=160),
-                    "SCHEDULE_TYPE": st.column_config.TextColumn("Type", width=80),
-                    "TARGET_NAME": st.column_config.TextColumn("Target", width=150),
-                    "CRON": st.column_config.TextColumn("Cron", width=180),
-                    "STATUS": st.column_config.TextColumn("Status", width=120),
-                    "WAREHOUSE": st.column_config.TextColumn("Warehouse", width=130),
-                    "LAST_RECONCILED_AT": st.column_config.DatetimeColumn(
-                        "Last Synced", format="MMM DD HH:mm", width=120),
-                },
-            )
-
-            div()
-
-            # ‚îÄ‚îÄ Manage individual schedule ‚îÄ‚îÄ
-            st.markdown("### Manage Schedule")
-            sched_opts = dict(zip(
-                schedules_df["SCHEDULE_NAME"] + " (" + schedules_df["SCHEDULE_TYPE"] + ")",
-                schedules_df["SCHEDULE_ID"]
-            ))
-            sel_sched_label = st.selectbox("Select schedule", list(sched_opts.keys()),
-                                           key="sched_manage_sel")
-            sel_sched_id = int(sched_opts[sel_sched_label])
-            sel_row = schedules_df[schedules_df["SCHEDULE_ID"] == sel_sched_id].iloc[0]
-
-            col_act, col_del = st.columns([3, 1])
-            with col_act:
-                if sel_row["IS_ACTIVE"]:
-                    if st.button("\u23f8\ufe0f  Suspend", key="sched_suspend"):
-                        session.sql(
-                            f"UPDATE {FQN}.DQ_SCHEDULE_CONFIG SET IS_ACTIVE = FALSE, "
-                            f"UPDATED_AT = CURRENT_TIMESTAMP() WHERE SCHEDULE_ID = {sel_sched_id}"
-                        ).collect()
-                        load_schedules.clear()
-                        st.session_state["_toast_msg"] = "Schedule suspended"
-                        st.rerun()
-                else:
-                    if st.button("\u25b6\ufe0f  Activate", key="sched_activate"):
-                        session.sql(
-                            f"UPDATE {FQN}.DQ_SCHEDULE_CONFIG SET IS_ACTIVE = TRUE, "
-                            f"UPDATED_AT = CURRENT_TIMESTAMP() WHERE SCHEDULE_ID = {sel_sched_id}"
-                        ).collect()
-                        load_schedules.clear()
-                        st.session_state["_toast_msg"] = "Schedule activated"
-                        st.rerun()
-
-            with col_del:
-                if st.button("\U0001f5d1\ufe0f  Delete", key="sched_delete", type="secondary"):
-                    session.sql(
-                        f"DELETE FROM {FQN}.DQ_SCHEDULE_CONFIG WHERE SCHEDULE_ID = {sel_sched_id}"
-                    ).collect()
-                    load_schedules.clear()
-                    st.session_state["_toast_msg"] = "Schedule deleted"
-                    st.rerun()
-
-            div()
-
-            # ‚îÄ‚îÄ Reconcile button ‚îÄ‚îÄ
-            st.markdown("### Reconcile Tasks")
-            st.caption("Sync DQ_SCHEDULE_CONFIG into live Snowflake Tasks "
-                       "(create, update, suspend, or drop tasks).")
-            if st.button("\U0001f504  Reconcile Now", type="primary", key="sched_reconcile"):
-                with st.status("Reconciling schedules with Snowflake Tasks\u2026", expanded=True) as sts:
-                    try:
-                        import json as json_lib
-                        raw = session.call(f"{FQN}.SP_MANAGE_DQ_SCHEDULES")
-                        result = json_lib.loads(raw) if isinstance(raw, str) else raw
-                        created = len(result.get("created", []))
-                        updated = len(result.get("updated", []))
-                        suspended = len(result.get("suspended", []))
-                        dropped = len(result.get("dropped", []))
-                        errors = result.get("errors", [])
-                        st.write(f"\u2705 Created: {created} | Updated: {updated} | "
-                                 f"Suspended: {suspended} | Dropped: {dropped}")
-                        if errors:
-                            for e in errors:
-                                st.warning(f"Error: {e}")
-                        sts.update(label="Reconciliation complete", state="complete")
-                        load_schedules.clear()
-                    except Exception as e:
-                        sts.update(label="Reconciliation failed", state="error")
-                        st.error(f"\u274c {e}")
-
-            div()
-
-            # ‚îÄ‚îÄ Run history for selected schedule ‚îÄ‚îÄ
-            st.markdown("### Run History")
-            run_log = load_run_log(sel_sched_id)
-            if run_log.empty:
-                empty_state("\u23f1\ufe0f", "No scheduled runs yet",
-                            "Runs will appear here after the task executes.")
-            else:
-                run_log["DURATION"] = (
-                    pd.to_datetime(run_log["RUN_COMPLETED_AT"]) -
-                    pd.to_datetime(run_log["RUN_STARTED_AT"])
-                ).dt.total_seconds().apply(lambda x: f"{x:.1f}s" if pd.notna(x) else "\u2014")
-                status_icons = {"SUCCESS": "\u2705", "FAILURE": "\u26a0\ufe0f", "ERROR": "\U0001f534"}
-                _default_icon = "\u2753"
-                run_log["STATUS"] = run_log["RUN_STATUS"].apply(
-                    lambda s: f"{status_icons.get(str(s).upper(), _default_icon)} {s}")
-                st.dataframe(
-                    run_log[["SCHEDULE_RUN_ID", "STATUS", "BATCH_ID", "DURATION",
-                             "RUN_STARTED_AT", "ERROR_MESSAGE"]],
-                    use_container_width=True, hide_index=True,
-                    column_config={
-                        "SCHEDULE_RUN_ID": st.column_config.NumberColumn("Run", width=60),
-                        "STATUS": st.column_config.TextColumn("Status", width=110),
-                        "BATCH_ID": st.column_config.NumberColumn("Batch", width=80),
-                        "DURATION": st.column_config.TextColumn("Duration", width=80),
-                        "RUN_STARTED_AT": st.column_config.DatetimeColumn(
-                            "Started", format="MMM DD HH:mm", width=130),
-                        "ERROR_MESSAGE": st.column_config.TextColumn("Error", width=250),
-                    },
-                )
-
-    # ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
-    # TAB: Create New Schedule
-    # ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
-    with tab_create:
-        st.markdown("## Create New Schedule")
-        st.caption("Configure an automated Snowflake Task to run DQ rules on a cron schedule.")
-
-        # 1. Schedule Level (top)
-        schedule_type = st.radio("Schedule Level", ["PROJECT", "DATASET"],
-                                 horizontal=True, key="sched_type")
-
-        # 2. Target selection ‚Äî dynamic based on level
-        target_id = None
-        target_name = ""
-        if schedule_type == "PROJECT":
-            projects_df = load_projects()
-            if projects_df.empty:
-                st.warning("No projects found. Create a project first.")
-            else:
-                proj_opts = dict(zip(projects_df["PROJECT_NAME"], projects_df["PROJECT_ID"]))
-                sel_target = st.selectbox("Target Project", list(proj_opts.keys()),
-                                          key="sched_target_proj")
-                target_id = int(proj_opts[sel_target]) if sel_target else None
-                target_name = sel_target or ""
-        else:
-            datasets_df = load_datasets()
-            if datasets_df.empty:
-                st.warning("No datasets found. Create a dataset first.")
-            else:
-                ds_opts = dict(zip(datasets_df["DATASET_NAME"], datasets_df["DATASET_ID"]))
-                sel_target = st.selectbox("Target Dataset", list(ds_opts.keys()),
-                                          key="sched_target_ds")
-                target_id = int(ds_opts[sel_target]) if sel_target else None
-                target_name = sel_target or ""
-
-        # 3. Schedule Name ‚Äî auto-populated as TASK_P_<project> or TASK_D_<dataset>
-        # Write directly to session state so Streamlit picks it up (value= is ignored after first interaction)
-        prefix = "TASK_P_" if schedule_type == "PROJECT" else "TASK_D_"
-        auto_name = (prefix + target_name.replace(" ", "_")).upper() if target_name else ""
-        if auto_name:
-            st.session_state["sched_name"] = auto_name
-        schedule_name = st.text_input("Schedule Name", key="sched_name")
-
-        # 4. Cron configuration
-        # Use a callback on the preset selectbox to push the cron value into session state.
-        # This ensures the text_input picks up the new value even after user interaction.
-        def _on_preset_change():
-            selected = st.session_state.get("sched_preset", "")
-            cron_val = CRON_PRESETS.get(selected, "")
-            if cron_val:  # not "Custom"
-                st.session_state["sched_cron"] = cron_val
-
-        col_preset, col_cron = st.columns([1, 1])
-        with col_preset:
-            preset = st.selectbox("Frequency Preset", list(CRON_PRESETS.keys()),
-                                  key="sched_preset", on_change=_on_preset_change)
-        with col_cron:
-            # Initialize cron value if not yet set
-            if "sched_cron" not in st.session_state:
-                st.session_state["sched_cron"] = CRON_PRESETS.get(preset, "0 6 * * *") or "0 6 * * *"
-            cron_expr = st.text_input("Cron Expression (5-field)",
-                                      placeholder="0 6 * * *",
-                                      key="sched_cron")
-
-        # 5. Advanced settings in a popover
-        with st.popover("\u2699\ufe0f Advanced Settings", use_container_width=True):
-            timezone = st.text_input("Timezone", value="UTC", key="sched_tz")
-            warehouse = st.text_input("Warehouse", value="DQ_EXECUTION_WH", key="sched_wh")
-            parallel_jobs = st.number_input("Parallel Jobs", 1, 10, 2, key="sched_par")
-
-        div()
-
-        # Submit button
-        if st.button("\u2795  Create Schedule", type="primary", use_container_width=True,
-                     key="sched_submit"):
-            if not schedule_name or not schedule_name.strip():
-                st.error("Schedule name is required.")
-            elif not cron_expr or not cron_expr.strip():
-                st.error("Cron expression is required.")
-            elif target_id is None:
-                st.error("Select a valid target.")
-            else:
-                try:
-                    session.sql(
-                        f"INSERT INTO {FQN}.DQ_SCHEDULE_CONFIG "
-                        f"(SCHEDULE_NAME, SCHEDULE_TYPE, TARGET_ID, CRON_EXPRESSION, "
-                        f" TIMEZONE, WAREHOUSE, PARALLEL_JOBS, IS_ACTIVE) "
-                        f"VALUES (?, ?, ?, ?, ?, ?, ?, TRUE)",
-                        params=[schedule_name.strip(), schedule_type, target_id,
-                                cron_expr.strip(), timezone.strip(),
-                                warehouse.strip(), int(parallel_jobs)]
-                    ).collect()
-                    load_schedules.clear()
-                    # Clear form state
-                    for k in ["sched_name", "sched_cron", "sched_preset",
-                              "sched_target_proj", "sched_target_ds"]:
-                        st.session_state.pop(k, None)
-                    st.session_state["_toast_msg"] = f"Schedule '{schedule_name}' created"
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"\u274c Failed to create schedule: {e}")
-
-        div()
-        st.markdown("### Cron Reference")
-        st.code(
-            "\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500 minute (0-59)\n"
-            "\u2502 \u250c\u2500\u2500\u2500\u2500\u2500 hour (0-23)\n"
-            "\u2502 \u2502 \u250c\u2500\u2500\u2500 day of month (1-31)\n"
-            "\u2502 \u2502 \u2502 \u250c\u2500 month (1-12)\n"
-            "\u2502 \u2502 \u2502 \u2502 \u250c day of week (0-7, Sun=0 or 7)\n"
-            "\u2502 \u2502 \u2502 \u2502 \u2502\n"
-            "* * * * *\n\n"
-            "Examples:\n"
-            "  0 6 * * *     Daily at 6:00 AM\n"
-            "  0 9 * * 1-5   Weekdays at 9:00 AM\n"
-            "  0 */2 * * *   Every 2 hours\n"
-            "  30 8 1 * *    1st of month at 8:30 AM",
-            language=None,
-        )
-
-    div()
-    _drift_alert_settings()
-
-
-def _drift_alert_settings():
-    """Email recipients for schema drift alerts (DQ_ALERT_CONFIG, V1.9.0)."""
-    st.markdown("### Schema drift alerts")
-    st.caption("Emails when a scheduled run finds a breaking schema change, and from the daily drift scan "
-               "(task TASK_DQ_SCHEMA_DRIFT_SCAN, created suspended). Needs an email notification integration "
-               "created by an ACCOUNTADMIN \u2014 see README \u203a Schema drift.")
-    try:
-        cfg = session.sql(f"SELECT IS_ENABLED, NOTIFICATION_INTEGRATION, RECIPIENTS FROM {FQN}.DQ_ALERT_CONFIG "
-                          f"WHERE ALERT_TYPE = 'SCHEMA_DRIFT'").collect()
-    except Exception as e:
-        st.info(f"Alert settings not available yet (deploy V1.9.0): {str(e).splitlines()[0][:150]}")
-        return
-    cur = cfg[0].as_dict() if cfg else {}
-    a1, a2 = st.columns(2)
-    with a1:
-        integ = st.text_input("Notification integration", value=cur.get("NOTIFICATION_INTEGRATION") or "",
-                              key="alert_integ", placeholder="e.g. DQ_EMAIL_INT")
-    with a2:
-        recips = st.text_input("Recipients (comma-separated)", value=cur.get("RECIPIENTS") or "",
-                               key="alert_recips", placeholder="dq-team@company.com")
-    enabled = st.toggle("Send schema drift emails", value=bool(cur.get("IS_ENABLED")), key="alert_on")
-    b1, b2 = st.columns(2)
-    with b1:
-        if st.button("\U0001f4be  Save alert settings", use_container_width=True, key="alert_save"):
-            if enabled and not (integ.strip() and recips.strip()):
-                st.error("\u274c  Integration and recipients are required to enable alerts.")
-            else:
-                session.sql(
-                    f"MERGE INTO {FQN}.DQ_ALERT_CONFIG t USING (SELECT 'SCHEMA_DRIFT' AS ALERT_TYPE) s "
-                    f"ON t.ALERT_TYPE = s.ALERT_TYPE WHEN MATCHED THEN UPDATE SET IS_ENABLED = ?, "
-                    f"NOTIFICATION_INTEGRATION = ?, RECIPIENTS = ?, UPDATED_BY = CURRENT_USER(), "
-                    f"UPDATED_AT = CURRENT_TIMESTAMP() WHEN NOT MATCHED THEN INSERT "
-                    f"(ALERT_TYPE, IS_ENABLED, NOTIFICATION_INTEGRATION, RECIPIENTS) VALUES (s.ALERT_TYPE, ?, ?, ?)",
-                    params=[enabled, integ.strip() or None, recips.strip() or None,
-                            enabled, integ.strip() or None, recips.strip() or None]).collect()
-                st.success("\u2705  Saved.")
-    with b2:
-        if st.button("\u2709\ufe0f  Send test email", use_container_width=True, key="alert_test"):
-            out = session.sql(f"CALL {FQN}.SP_SEND_DQ_ALERT('SCHEMA_DRIFT', 'DQ framework test alert', "
-                              f"'Test email from the DQ framework schema drift alerts.')").collect()[0][0]
-            (st.success if out == "SENT" else st.warning)(f"Result: {out}")
-*
-‡œùŸ f57aec39bec00be388ca01285eac3448
-n
-app/shared/__init__.py(# DQ Framework shared utilities package
-*
-‡œùŸ 4cb9504407d59dfc8f7256850237d3fd
-ó
-app/shared/charts.py“# Altair chart helpers for DQ Framework dashboard (colours follow the active light/dark theme)
-# Co-authored with CoCo
-
-import altair as alt
-import pandas as pd
-
-from shared.style import palette
-
-
-def _alt_base(chart):
-    p = palette()
-    return (chart.properties(background="transparent")
-                 .configure_view(strokeWidth=0)
-                 .configure_axis(labelColor=p["c-text-sub"], titleColor=p["c-text-sub"],
-                                 gridColor=p["c-border-sub"], domainColor=p["c-border"])
-                 .configure_legend(labelColor=p["c-text-sub"], titleColor=p["c-text-sub"]))
-
-
-def chart_passfail(df: pd.DataFrame, cat_col: str, height: int = 260):
-    melted = df.melt(id_vars=[cat_col], value_vars=["Passed", "Failed"],
-                     var_name="Result", value_name="Count")
-    chart = (
-        alt.Chart(melted)
-        .mark_bar(cornerRadiusEnd=3, height=14)
-        .encode(
-            x=alt.X("Count:Q", title=None, stack=None),
-            y=alt.Y(f"{cat_col}:N", sort="-x", title=None,
-                    axis=alt.Axis(labelColor=palette()["c-text"], labelFontSize=12, labelLimit=180)),
-            yOffset="Result:N",
-            color=alt.Color("Result:N",
-                            scale=alt.Scale(domain=["Passed", "Failed"],
-                                            range=[palette()["c-green"], palette()["c-red"]]),
-                            legend=alt.Legend(orient="top", title=None)),
-            tooltip=[alt.Tooltip(f"{cat_col}:N"), "Result:N", "Count:Q"],
-        )
-        .properties(height=height)
-    )
-    return _alt_base(chart)
-
-
-def chart_donut(df: pd.DataFrame, cat_col: str, val_col: str,
-                palette: dict | None = None, height: int = 260):
-    enc_color = alt.Color(f"{cat_col}:N", legend=alt.Legend(orient="right", title=None))
-    if palette:
-        cats = list(df[cat_col].astype(str))
-        _cycle = ["#F15A22", "#58A6FF", "#3FB950", "#BC8CFF", "#FFA657",
-                  "#FF7B72", "#79C0FF", "#D29922", "#39D353", "#FF4D6A"]
-        rng, used = [], set(palette.values())
-        ci = 0
-        for c in cats:
-            col = palette.get(c)
-            if not col:
-                while ci < len(_cycle) and _cycle[ci] in used:
-                    ci += 1
-                col = _cycle[ci] if ci < len(_cycle) else palette()["c-text-sub"]
-                used.add(col)
-                ci += 1
-            rng.append(col)
-        enc_color = alt.Color(
-            f"{cat_col}:N",
-            scale=alt.Scale(domain=cats, range=rng),
-            legend=alt.Legend(orient="right", title=None))
-    chart = (
-        alt.Chart(df)
-        .mark_arc(innerRadius=58, outerRadius=98, cornerRadius=2)
-        .encode(
-            theta=alt.Theta(f"{val_col}:Q", stack=True),
-            color=enc_color,
-            tooltip=[alt.Tooltip(f"{cat_col}:N"), alt.Tooltip(f"{val_col}:Q")],
-        )
-        .properties(height=height)
-    )
-    return _alt_base(chart)
-
-
-def chart_grouped(df: pd.DataFrame, cat_col: str, series_cols: list,
-                  colors: list, x_title: str = "", height: int = 280):
-    melted = df.melt(id_vars=[cat_col], value_vars=series_cols,
-                     var_name="Series", value_name="Value")
-    chart = (
-        alt.Chart(melted)
-        .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
-        .encode(
-            x=alt.X(f"{cat_col}:N", title=x_title,
-                    axis=alt.Axis(labelColor=palette()["c-text"], labelAngle=0, labelFontSize=12)),
-            xOffset="Series:N",
-            y=alt.Y("Value:Q", title=None),
-            color=alt.Color("Series:N",
-                            scale=alt.Scale(domain=series_cols, range=colors),
-                            legend=alt.Legend(orient="top", title=None)),
-            tooltip=[alt.Tooltip(f"{cat_col}:N"), "Series:N", "Value:Q"],
-        )
-        .properties(height=height)
-    )
-    return _alt_base(chart)
-*
-‡œùŸ 8903f9254da7f81f14493a05c39c4b17
-˚
-app/shared/db.py∫# Shared database connection and Snowflake helper functions for DQ Framework
-# Co-authored with CoCo
-
-import streamlit as st
-import os
-import json as json_lib
-
-conn = st.connection("snowflake", ttl=os.getenv("SNOWFLAKE_CONNECTION_TTL", 3600))
-session = conn.session()
-
-# Label app-issued queries for cost attribution (V_DQ_COST_BY_COMPONENT, component = APP)
-try:
-    session.sql("""ALTER SESSION SET QUERY_TAG = '{"app":"DQ_FRAMEWORK","component":"APP"}'""").collect()
-except Exception:
-    pass
-
-# Read framework location from config table (single source of truth)
-# Falls back to defaults if config table is unreachable (e.g., first deploy)
-_DEFAULT_DB = "DQ_FRAMEWORK"
-_DEFAULT_SCHEMA = "METADATA"
-try:
-    _cfg = session.sql(
-        f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME "
-        f"FROM {_DEFAULT_DB}.{_DEFAULT_SCHEMA}.DQ_JOB_EXEC_CONFIG LIMIT 1"
-    ).to_pandas()
-    DQ_DB = str(_cfg["DQ_DB_NAME"][0])
-    DQ_SCHEMA = str(_cfg["DQ_SCHEMA_NAME"][0])
-except Exception:
-    DQ_DB = _DEFAULT_DB
-    DQ_SCHEMA = _DEFAULT_SCHEMA
-FQN = f"{DQ_DB}.{DQ_SCHEMA}"
-
-
-@st.cache_data(ttl=120)
-def get_columns(db, sch, tbl):
-    df = session.sql(f'SHOW COLUMNS IN "{db}"."{sch}"."{tbl}"').to_pandas()
-    return df[df.columns[2]].tolist()
-
-
-@st.cache_data(ttl=120)
-def get_columns_with_types(db, sch, tbl):
-    df = session.sql(f'SHOW COLUMNS IN "{db}"."{sch}"."{tbl}"').to_pandas()
-    result = {}
-    for _, row in df.iterrows():
-        col = row[df.columns[2]]
-        try:
-            sf_type = json_lib.loads(row[df.columns[3]]).get("type", "TEXT").upper()
-        except Exception:
-            sf_type = "TEXT"
-        result[col] = sf_type
-    return result
-
-
-def filter_cols_by_type(col_type_map, expected_datatype):
-    if not expected_datatype or expected_datatype.strip().upper() in ("", "ALL"):
-        return list(col_type_map.keys())
-    allowed = [t.strip().upper() for t in expected_datatype.split(",")]
-    mapping = {
-        "NUMBER": ["FIXED", "REAL"], "FLOAT": ["FIXED", "REAL"],
-        "TEXT": ["TEXT"], "VARCHAR": ["TEXT"],
-        "TIMESTAMP_LTZ": ["TIMESTAMP_LTZ", "TIMESTAMP_NTZ", "TIMESTAMP_TZ"],
-        "TIMESTAMP_NTZ": ["TIMESTAMP_LTZ", "TIMESTAMP_NTZ", "TIMESTAMP_TZ"],
-        "DATE": ["DATE"],
-    }
-    sf_ok = set()
-    for a in allowed:
-        sf_ok.update(mapping.get(a, [a]))
-    return [c for c, t in col_type_map.items() if t in sf_ok]
-
-
-@st.cache_data(ttl=120)
-def get_databases():
-    df = session.sql("SHOW DATABASES").to_pandas()
-    return sorted([n for n in df[df.columns[1]].tolist()
-                   if n not in (DQ_DB, "SNOWFLAKE", "COST_MANAGEMENT") and not n.startswith("USER$")])
-
-
-@st.cache_data(ttl=120)
-def get_schemas(db):
-    df = session.sql(f'SHOW SCHEMAS IN DATABASE "{db}"').to_pandas()
-    return sorted([n for n in df[df.columns[1]].tolist() if n != "INFORMATION_SCHEMA"])
-
-
-@st.cache_data(ttl=120)
-def get_tables(db, schema):
-    df = session.sql(f'SHOW TABLES IN "{db}"."{schema}"').to_pandas()
-    return sorted(df[df.columns[1]].tolist())
-*
-‡œùŸ 704734a800f4d3c3977b3181323eb115
-¥7
-app/shared/helpers.pyÓ6# Shared UI helper functions for the DQ Framework Streamlit app
-# Co-authored with CoCo
-
-import html
-
-import streamlit as st
-import pandas as pd
-
-from shared.style import palette
-
-
-def sev_badge(s: str) -> str:
-    icons = {"CRITICAL": "\U0001f534", "HIGH": "\U0001f7e0", "MEDIUM": "\U0001f7e1", "LOW": "\U0001f7e2"}
-    cls = {"CRITICAL": "sev-critical", "HIGH": "sev-high",
-           "MEDIUM": "sev-medium", "LOW": "sev-low"}
-    s = (s or "").upper()
-    icon = icons.get(s, "\u26aa")
-    badge_cls = cls.get(s, "sev-low")
-    return f'<span class="sev-badge {badge_cls}">{icon} {s}</span>'
-
-
-def empty_state(icon: str, title: str, desc: str = "", action: str = "") -> None:
-    action_html = (f'<div style="margin-top:.75rem;font-size:.8rem;color:var(--ta-orange);'
-                   f'font-weight:600">{action}</div>') if action else ""
-    st.markdown(
-        f'<div class="empty-state"><div class="empty-state-icon">{icon}</div>'
-        f'<div class="empty-state-title">{title}</div>'
-        f'<div class="empty-state-desc">{desc}</div>{action_html}</div>',
-        unsafe_allow_html=True,
-    )
-
-
-def page_header(title: str, sub: str = "") -> None:
-    sub_html = f'<div class="page-sub">{sub}</div>' if sub else ""
-    st.markdown(
-        f'<div class="page-header"><div>'
-        f'<div class="page-title"><h1>{title}</h1></div>{sub_html}'
-        f'</div></div>',
-        unsafe_allow_html=True,
-    )
-
-
-def sticky_header(breadcrumb: str, sub: str = "", link: tuple[str, str] | None = None) -> None:
-    """link: optional (label, url) shown as a subtle external link at the right of the header."""
-    sub_html = f'<div class="sh-sub">{sub}</div>' if sub else ""
-    link_html = ""
-    if link:
-        label, url = (html.escape(x, quote=True) for x in link)
-        link_html = (f'<a class="sh-link" href="{url}" target="_blank" rel="noopener noreferrer">'
-                     f'{label}<span class="sh-link-icon">&#8599;</span></a>')
-    if "&rsaquo;" in breadcrumb:
-        parent, _, leaf = breadcrumb.rpartition("&rsaquo;")
-        crumb_html = f'{parent}&rsaquo; <span class="sh-page">{leaf.strip()}</span>'
-    else:
-        crumb_html = f'<span class="sh-page">{breadcrumb}</span>'
-    st.markdown(
-        f'<div class="sticky-header">'
-        f'  <div class="sh-top">'
-        f'    <span class="sh-breadcrumb">{crumb_html}</span>'
-        f'    <span class="sh-right">{link_html}<span class="sh-brand">Tiger Analytics</span></span>'
-        f'  </div>'
-        f'  {sub_html}'
-        f'</div>',
-        unsafe_allow_html=True,
-    )
-
-
-def render_stepper(project_name: str, dataset_name: str, rule_count) -> None:
-    st.markdown(
-        f'''<div class="stepper">
-          <div class="step done"><div class="step-num">\u2713</div>
-            <div class="step-info"><div class="step-name">Project</div>
-              <div class="step-sub">{project_name}</div></div></div>
-          <div class="step-connector"></div>
-          <div class="step done"><div class="step-num">\u2713</div>
-            <div class="step-info"><div class="step-name">Dataset</div>
-              <div class="step-sub">{dataset_name}</div></div></div>
-          <div class="step-connector"></div>
-          <div class="step active"><div class="step-num">3</div>
-            <div class="step-info"><div class="step-name">Rule Config</div>
-              <div class="step-sub">{rule_count} rules</div></div></div>
-        </div>''', unsafe_allow_html=True)
-
-
-def pct_bar(pct: float, color: str = "var(--ta-orange)", show_label: bool = False) -> str:
-    label = (f'<span style="font-size:.7rem;color:{color};font-weight:700;'
-             f'margin-top:2px">{pct:.0f}%</span>') if show_label else ""
-    return (f'<div class="progress-wrap">'
-            f'<div class="progress-fill" '
-            f'style="width:{min(pct, 100):.1f}%;background:{color}"></div>'
-            f'</div>{label}')
-
-
-def div() -> None:
-    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
-
-
-def flush_toast() -> None:
-    msg = st.session_state.pop("_toast_msg", None)
-    if msg:
-        st.toast(msg, icon="\u2705")
-
-
-def dialog(title: str):
-    deco = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
-    return deco(title) if deco else (lambda fn: fn)
-
-
-def search_df(df: pd.DataFrame, term: str) -> pd.DataFrame:
-    if not term:
-        return df
-    mask = df.apply(
-        lambda r: r.astype(str).str.contains(term, case=False, na=False)
-    ).any(axis=1)
-    return df[mask]
-
-
-def paginate(df: pd.DataFrame, key: str, page_size: int = 12) -> pd.DataFrame:
-    total = len(df)
-    if total <= page_size:
-        return df
-    pages = (total + page_size - 1) // page_size
-    pg_key = f"_pg_{key}"
-    cur = min(st.session_state.get(pg_key, 1), pages)
-    c_prev, c_mid, c_next = st.columns([1, 3, 1])
-    with c_prev:
-        if st.button("\u2039 Prev", key=f"prev_{key}", use_container_width=True, disabled=cur <= 1):
-            st.session_state[pg_key] = cur - 1
-            st.rerun()
-    with c_next:
-        if st.button("Next \u203a", key=f"next_{key}", use_container_width=True, disabled=cur >= pages):
-            st.session_state[pg_key] = cur + 1
-            st.rerun()
-    st.session_state[pg_key] = cur
-    start, end = (cur - 1) * page_size, (cur - 1) * page_size + page_size
-    with c_mid:
-        st.markdown(
-            f"<div style='text-align:center;color:var(--c-text-sub);font-size:.8rem;"
-            f"padding-top:.45rem'>Page {cur} of {pages} \u00b7 rows {start+1}\u2013{min(end, total)} of {total}</div>",
-            unsafe_allow_html=True)
-    return df.iloc[start:end]
-
-
-# Severity / status colours. CSS variables for HTML snippets (follow the active theme via
-# shared/style.py); hex from palette() where CSS variables can't be used (pandas Styler, Altair).
-SEV_CSS = {"CRITICAL": "var(--c-red)", "HIGH": "var(--ta-orange)", "MEDIUM": "var(--c-amber)", "LOW": "var(--c-green)"}
-
-
-def sev_hex() -> dict:
-    p = palette()
-    return {"CRITICAL": p["c-red"], "HIGH": p["ta-orange"], "MEDIUM": p["c-amber"], "LOW": p["c-green"]}
-
-
-def style_table(df: pd.DataFrame):
-    p = palette()
-    sev = sev_hex()
-
-    def _status(s):
-        out = []
-        for v in s:
-            t = str(v).upper()
-            if "PASS" in t or "SUCCESS" in t or "COMPLETE" in t:
-                out.append(f"color:{p['c-green']};font-weight:700")
-            elif "FAIL" in t or "ERROR" in t:
-                out.append(f"color:{p['c-red']};font-weight:700")
-            elif "PARTIAL" in t:
-                out.append(f"color:{p['c-amber']};font-weight:700")
-            else:
-                out.append("")
-        return out
-
-    def _sev(s):
-        return [f"color:{sev.get(str(v).upper(), p['c-text-sub'])};font-weight:700" for v in s]
-
-    sty = df.style
-    for col in ("STATUS", "RESULT"):
-        if col in df.columns:
-            sty = sty.apply(_status, subset=[col])
-    if "SEVERITY" in df.columns:
-        sty = sty.apply(_sev, subset=["SEVERITY"])
-    return sty
-*
-‡œùŸ f4b44ea9d308589f9a6363ecaf1f260d
-†”
-app/shared/style.py€“# CSS injection and font loading for the DQ Framework Streamlit app
-# Co-authored with CoCo
-
-import streamlit as st
-import os
-
-# Colour palettes for the custom CSS. Keys are CSS variables used throughout inject_css();
-# the set matching the viewer's active Streamlit theme (Light / Dark / system) is emitted.
-DARK = {
-    '--ta-orange': '#F15A22',
-    '--ta-orange-dark': '#D94E1C',
-    '--ta-orange-light': '#7C6DF0',
-    '--ta-navy': '#13161E',
-    '--c-bg': '#0D0F14',
-    '--c-surface': '#13161E',
-    '--c-surface2': '#1A1E29',
-    '--c-surface3': '#222736',
-    '--c-border': '#2A2F3F',
-    '--c-border-sub': '#222736',
-    '--c-text': '#E8ECF4',
-    '--c-text-sub': '#8892A8',
-    '--c-text-muted': '#555F77',
-    '--c-accent2': '#7C6DF0',
-    '--c-green': '#00E5A0',
-    '--c-amber': '#F5C842',
-    '--c-red': '#FF4D6A',
-    '--c-blue': '#58A6FF',
-    '--c-purple': '#7C6DF0',
-    '--c-sev-critical': '#FF4D6A',
-    '--c-sev-high': '#F5C842',
-    '--c-sev-medium': '#7C6DF0',
-    '--c-sev-low': '#58A6FF',
-    '--r-sm': '6px',
-    '--r-md': '10px',
-    '--r-lg': '14px',
-    '--r-full': '9999px',
-    '--sh-sm': '0 1px 3px rgba(0,0,0,.5), 0 1px 2px rgba(0,0,0,.4)',
-    '--sh-md': '0 4px 12px rgba(0,0,0,.6)',
-    '--font': "'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif",
-    '--mono': 'var(--font)',
-    '--c-header-bg': 'rgba(13, 15, 20, 0.97)',
-    '--c-nav-text': 'rgba(230,237,243,.65)',
-    '--c-nav-text-hover': '#FFFFFF',
-    '--c-code-text': '#A5D6FF',
-    '--c-code-keyword': '#FF7B72',
-    '--c-divider': 'rgba(255,255,255,.08)',
-}
-
-LIGHT = {
-    '--ta-orange': '#E0521C',
-    '--ta-orange-dark': '#C2440F',
-    '--ta-orange-light': '#5B4BD6',
-    '--ta-navy': '#FFFFFF',
-    '--c-bg': '#F7F8FA',
-    '--c-surface': '#FFFFFF',
-    '--c-surface2': '#F1F3F6',
-    '--c-surface3': '#E8EBF0',
-    '--c-border': '#DDE1E8',
-    '--c-border-sub': '#E8EBF0',
-    '--c-text': '#1B2230',
-    '--c-text-sub': '#5A6478',
-    '--c-text-muted': '#8A93A6',
-    '--c-accent2': '#5B4BD6',
-    '--c-green': '#0E9F6E',
-    '--c-amber': '#B7791F',
-    '--c-red': '#D6334F',
-    '--c-blue': '#1F6FEB',
-    '--c-purple': '#5B4BD6',
-    '--c-sev-critical': '#D6334F',
-    '--c-sev-high': '#B7791F',
-    '--c-sev-medium': '#5B4BD6',
-    '--c-sev-low': '#1F6FEB',
-    '--r-sm': '6px',
-    '--r-md': '10px',
-    '--r-lg': '14px',
-    '--r-full': '9999px',
-    '--sh-sm': '0 1px 3px rgba(16,24,40,.08), 0 1px 2px rgba(16,24,40,.06)',
-    '--sh-md': '0 4px 12px rgba(16,24,40,.10)',
-    '--font': "'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif",
-    '--mono': 'var(--font)',
-    '--c-header-bg': 'rgba(247, 248, 250, 0.97)',
-    '--c-nav-text': '#4A5468',
-    '--c-nav-text-hover': '#1B2230',
-    '--c-code-text': '#0B4F9C',
-    '--c-code-keyword': '#C4321A',
-    '--c-divider': '#E3E7ED',
-}
-
-
-_WATCH_KEY = "theme_watcher"
-
-# Invisible CCv2 component: Streamlit re-runs its JS whenever the theme changes (e.g. Snowsight
-# appearance switch). It reads the live --st-background-color, decides light/dark, and reports it
-# only when it differs from what Python last rendered, so the app reruns once with the new palette.
-_THEME_WATCHER = st.components.v2.component(
-    "dq_theme_watcher",
-    html="<div class='probe'></div>",
-    js="""
-export default function (component) {
-  const { data, parentElement, setStateValue } = component
-  const probe = parentElement.querySelector(".probe")
-  if (!probe) return
-  const bg = getComputedStyle(probe).getPropertyValue("--st-background-color").trim()
-  let r, g, b
-  const hex = bg.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
-  if (hex) {
-    let h = hex[1]
-    if (h.length === 3) h = h.split("").map((c) => c + c).join("")
-    r = parseInt(h.slice(0, 2), 16); g = parseInt(h.slice(2, 4), 16); b = parseInt(h.slice(4, 6), 16)
-  } else {
-    const m = bg.match(/rgba?\\(\\s*(\\d+)[,\\s]+(\\d+)[,\\s]+(\\d+)/i)
-    if (!m) return
-    r = +m[1]; g = +m[2]; b = +m[3]
-  }
-  const mode = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.5 ? "light" : "dark"
-  if (mode !== (data && data.current)) setStateValue("mode", mode)
-}
-""",
-)
-
-
-def theme_type() -> str:
-    """'light' or 'dark' for the active theme. Prefers the live value reported by the theme
-    watcher (updates as soon as the viewer switches appearance), then st.context, then dark."""
-    try:
-        _state = st.session_state[_WATCH_KEY]
-        mode = getattr(_state, "mode", None) or _state["mode"]
-        if mode in ("light", "dark"):
-            return mode
-    except Exception:
-        pass
-    try:
-        return "light" if st.context.theme.type == "light" else "dark"
-    except Exception:
-        return "dark"
-
-
-def watch_theme() -> None:
-    """Mount the invisible theme watcher (call once per run, after inject_css)."""
-    _THEME_WATCHER(key=_WATCH_KEY, data={"current": theme_type()}, on_mode_change=lambda: None)
-
-
-def palette() -> dict:
-    """Active palette as plain names (e.g. palette()['c-green']) for charts that need hex values."""
-    return {k.lstrip("-"): v for k, v in (LIGHT if theme_type() == "light" else DARK).items()}
-
-
-def inject_fonts():
-    candidates = ["_font_face.css"]
-    try:
-        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_font_face.css"))
-    except Exception:
-        pass
-    for _p in candidates:
-        try:
-            with open(_p, "r") as _fh:
-                st.markdown(f"<style>{_fh.read()}</style>", unsafe_allow_html=True)
-            return
-        except Exception:
-            continue
-
-
-def inject_css():
-    pal = LIGHT if theme_type() == "light" else DARK
-    root = ":root {\n" + "\n".join(f"  {k}: {v};" for k, v in pal.items()) + "\n}"
-    st.markdown(f"<style>{root}</style>", unsafe_allow_html=True)
-    st.markdown("""
-<style>
-/* DQ Framework Admin ‚Äî "Neon Console" design */
-
-
-html, body, [class*="css"] { font-family: var(--font) !important; color: var(--c-text) !important; }
-.stApp, .main, .main > div, [data-testid="stAppViewContainer"] > section { background: var(--c-bg) !important; }
-[data-testid="stAppViewBlockContainer"] { padding-top: 4rem !important; padding-bottom: 4rem !important; max-width: 1300px; }
-/* Theme watcher component: keep it mounted but take no space */
-.st-key-theme_watcher { height: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; }
-
-:root { --sidebar-w: 244px; }
-.sticky-header {
-  position: fixed; top: 0; left: 0; right: 0; z-index: 100;
-  background: var(--c-header-bg); border-bottom: 1px solid var(--c-border);
-  padding: 0.6rem 1.5rem 0.6rem calc(var(--sidebar-w) + 2.5rem);
-  display: flex; flex-direction: column; gap: 2px;
-  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-}
-[data-testid="stSidebar"] { z-index: 101 !important; }
-[data-testid="stSidebarCollapseButton"], [data-testid="collapsedControl"] { display: none !important; }
-[data-testid="stSidebarNav"], [data-testid="stSidebarNavItems"], nav[data-testid="stSidebarNav"] { display: none !important; }
-[data-testid="stSidebar"] ul { display: none !important; }
-.sticky-header .sh-top { display: flex; align-items: baseline; justify-content: space-between; }
-  .sticky-header .sh-right { display: flex; align-items: baseline; gap: 1.25rem; }
-  .sticky-header .sh-link { font-size: 0.78rem; color: var(--c-text-sub) !important; text-decoration: none !important;
-    border: 1px solid var(--c-border); border-radius: 6px; padding: 3px 10px; transition: all .15s ease; }
-  .sticky-header .sh-link:hover { color: var(--c-text) !important; border-color: var(--c-blue); background: rgba(88,166,255,.08); }
-  .sticky-header .sh-link-icon { margin-left: 6px; color: var(--c-blue); }
-  .sticky-header .sh-brand { font-size: 0.7rem; color: var(--c-text-muted); letter-spacing: .04em; text-transform: uppercase; }
-.sticky-header .sh-breadcrumb { font-size: 0.78rem; color: var(--c-text-sub); font-family: var(--mono); letter-spacing: .03em; }
-.sticky-header .sh-page { color: var(--ta-orange); font-weight: 600; }
-.sticky-header .sh-sub { font-size: 0.68rem; color: var(--c-text-muted); margin-top: 1px; }
-
-[data-testid="stSidebar"] { background: var(--ta-navy) !important; border-right: 1px solid var(--c-border) !important; }
-[data-testid="stSidebar"] > div:first-child { border-top: 4px solid var(--ta-orange) !important; padding-top: 0 !important; }
-[data-testid="stSidebarNav"] { display: none !important; }
-[data-testid="stSidebarHeader"] { display: none !important; }
-[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 0 !important; }
-[data-testid="stSidebar"] .stMarkdown, [data-testid="stSidebar"] .stRadio label,
-[data-testid="stSidebar"] .stRadio div[role="radiogroup"] label,
-[data-testid="stSidebar"] .stRadio div[role="radiogroup"] label p,
-[data-testid="stSidebar"] .stCaption, [data-testid="stSidebar"] .stText { color: var(--c-text) !important; }
-
-h1 { font-size: 1.75rem !important; font-weight: 700 !important; letter-spacing: -.02em !important; color: var(--c-text) !important; margin-bottom: .25rem !important; line-height: 1.2 !important; }
-h2 { font-size: 1.15rem !important; font-weight: 600 !important; color: var(--c-text) !important; margin: 1.75rem 0 .75rem !important; letter-spacing: -.01em !important; }
-h3 { font-size: .9rem !important; font-weight: 600 !important; color: var(--c-text-sub) !important; text-transform: uppercase !important; letter-spacing: .08em !important; margin: 1.5rem 0 .5rem !important; }
-
-.stButton > button { background: var(--c-surface2) !important; color: var(--c-text) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; font-family: var(--font) !important; font-weight: 600 !important; font-size: .875rem !important; padding: .55rem 1.25rem !important; transition: background .15s, border-color .15s, box-shadow .15s !important; box-shadow: var(--sh-sm) !important; }
-.stButton > button:hover { background: var(--c-surface) !important; border-color: var(--ta-orange) !important; box-shadow: 0 0 0 3px rgba(241,90,34,.15) !important; }
-.stButton > button[kind="primary"] { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; color: #001018 !important; font-weight: 700 !important; }
-.stButton > button[kind="primary"]:hover { background: var(--ta-orange-dark) !important; border-color: var(--ta-orange-dark) !important; color: #001018 !important; box-shadow: 0 0 0 3px rgba(241,90,34,.25) !important; }
-.stDownloadButton > button { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; color: #001018 !important; border-radius: var(--r-md) !important; font-weight: 700 !important; }
-.stDownloadButton > button:hover { background: var(--ta-orange-dark) !important; border-color: var(--ta-orange-dark) !important; }
-
-.stTextInput div[data-baseweb="base-input"], .stTextInput div[data-baseweb="input"],
-.stNumberInput div[data-baseweb="base-input"], .stNumberInput div[data-baseweb="input"],
-.stTextArea div[data-baseweb="base-input"], .stTextArea div[data-baseweb="textarea"],
-.stSelectbox div[data-baseweb="select"] > div:first-child,
-.stMultiSelect div[data-baseweb="select"] > div:first-child { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; overflow: hidden !important; }
-.stTextInput input, .stNumberInput input, .stTextArea textarea { background: transparent !important; border: none !important; color: var(--c-text) !important; font-family: var(--font) !important; font-size: .875rem !important; }
-.stSelectbox div[data-baseweb="select"], .stMultiSelect div[data-baseweb="select"] { background: transparent !important; }
-.stTextInput div[data-baseweb="base-input"]:focus-within, .stTextInput div[data-baseweb="input"]:focus-within,
-.stNumberInput div[data-baseweb="base-input"]:focus-within, .stTextArea div[data-baseweb="base-input"]:focus-within,
-.stSelectbox div[data-baseweb="select"] > div:first-child:focus-within,
-.stMultiSelect div[data-baseweb="select"] > div:first-child:focus-within { border-color: var(--ta-orange) !important; box-shadow: 0 0 0 3px rgba(241,90,34,.15) !important; }
-.stSelectbox [data-baseweb="popover"], .stMultiSelect [data-baseweb="popover"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
-label, .stSelectbox label, .stTextInput label, .stTextArea label, .stMultiSelect label, .stNumberInput label { font-size: .8125rem !important; font-weight: 600 !important; color: var(--c-text-sub) !important; letter-spacing: .02em !important; margin-bottom: 4px !important; }
-
-[data-testid="stMetric"] { background: var(--c-surface) !important; border: 1px solid var(--c-border) !important; border-top: 2px solid var(--ta-orange) !important; border-radius: var(--r-lg) !important; padding: 1.25rem 1.5rem !important; box-shadow: var(--sh-sm) !important; }
-[data-testid="stMetricLabel"] { font-size: .7rem !important; font-weight: 600 !important; color: var(--c-text-muted) !important; font-family: var(--mono) !important; text-transform: uppercase !important; letter-spacing: .1em !important; }
-[data-testid="stMetricValue"] { font-size: 1.9rem !important; font-weight: 600 !important; font-family: var(--mono) !important; color: var(--c-text) !important; line-height: 1.1 !important; }
-[data-testid="stMetricDelta"] svg { display: none !important; }
-[data-testid="stMetricDelta"] > div { font-size: .8rem !important; font-weight: 600 !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+1) [data-testid="stMetric"] { border-top-color: var(--ta-orange) !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+2) [data-testid="stMetric"] { border-top-color: var(--c-purple) !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+3) [data-testid="stMetric"] { border-top-color: var(--c-green) !important; }
-[data-testid="stHorizontalBlock"] > div:nth-child(4n+4) [data-testid="stMetric"] { border-top-color: var(--c-amber) !important; }
-[data-testid="stDataFrame"] > div { background: var(--c-surface) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-lg) !important; overflow: hidden !important; box-shadow: var(--sh-sm) !important; }
-[data-testid="stDataFrame"] table { background: transparent !important; }
-[data-testid="stDataFrame"] th { background: var(--c-surface2) !important; color: var(--c-text-sub) !important; font-size: .75rem !important; font-weight: 600 !important; text-transform: uppercase !important; letter-spacing: .06em !important; border-bottom: 1px solid var(--c-border) !important; padding: .625rem .875rem !important; }
-[data-testid="stDataFrame"] td { background: transparent !important; color: var(--c-text) !important; font-size: .875rem !important; border-bottom: 1px solid var(--c-border-sub) !important; padding: .6rem .875rem !important; }
-[data-testid="stDataFrame"] tr:hover td { background: rgba(241,90,34,.04) !important; }
-
-[data-testid="stAlert"] { border-radius: var(--r-md) !important; border: 1px solid !important; font-size: .875rem !important; }
-.stInfo { background: rgba(88,166,255,.07) !important; border-color: rgba(88,166,255,.3) !important; color: var(--c-blue) !important; }
-.stSuccess { background: rgba(63,185,80,.07) !important; border-color: rgba(63,185,80,.3) !important; color: var(--c-green) !important; }
-.stWarning { background: rgba(210,153,34,.10) !important; border-color: rgba(210,153,34,.4) !important; color: var(--c-amber) !important; }
-.stError { background: rgba(248,81,73,.07) !important; border-color: rgba(248,81,73,.3) !important; color: var(--c-red) !important; }
-
-.stTabs [data-baseweb="tab-list"] { background: transparent !important; border-bottom: 1px solid var(--c-border) !important; gap: .25rem !important; }
-.stTabs [data-baseweb="tab"] { background: transparent !important; border-radius: var(--r-sm) var(--r-sm) 0 0 !important; color: var(--c-text-sub) !important; font-weight: 600 !important; font-size: .875rem !important; padding: .625rem 1rem !important; border: none !important; transition: color .15s !important; }
-.stTabs [aria-selected="true"] { color: var(--ta-orange) !important; background: var(--c-surface) !important; border-bottom: 2px solid var(--ta-orange) !important; }
-.stTabs [data-baseweb="tab-highlight"] { background-color: var(--ta-orange) !important; }
-.stTabs [data-baseweb="tab-border"] { background-color: transparent !important; }
-
-[data-testid="stExpander"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
-[data-testid="stExpander"] summary { font-weight: 600 !important; color: var(--c-text-sub) !important; font-size: .875rem !important; }
-.stCode, .stCodeBlock, [data-testid="stCode"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; font-family: var(--mono) !important; font-size: .8125rem !important; }
-
-.stCheckbox label { color: var(--c-text) !important; font-size: .875rem !important; font-weight: 500 !important; }
-hr { border-color: var(--c-border) !important; margin: 1.5rem 0 !important; }
-.stSpinner > div { border-top-color: var(--ta-orange) !important; }
-.stCaption, small, .caption { color: var(--c-text-sub) !important; font-size: .8125rem !important; }
-.stSlider [data-baseweb="slider"] [role="slider"] { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; }
-a { color: var(--ta-orange) !important; }
-
-.stRadio > div { gap: .125rem !important; }
-.stRadio label { display: flex !important; align-items: center !important; gap: .625rem !important; padding: .55rem .875rem !important; border-radius: var(--r-md) !important; cursor: pointer !important; color: var(--c-nav-text) !important; font-weight: 500 !important; font-size: .9rem !important; transition: background .12s, color .12s !important; }
-.stRadio label:hover { background: rgba(241,90,34,.12) !important; color: var(--c-nav-text-hover) !important; }
-.stRadio label:has(input:checked) { background: rgba(241,90,34,.18) !important; color: var(--ta-orange-light) !important; }
-.stRadio [data-testid="stMarkdownContainer"] input[type="radio"] { display: none !important; }
-
-.nav-section-label { font-size: 9px; letter-spacing: 2px; text-transform: uppercase; color: var(--c-text-muted); font-family: var(--mono); font-weight: 600; padding: 0 6px; margin: 14px 0 4px; }
-section[data-testid="stSidebar"] .stButton > button { background: transparent !important; border: 1px solid transparent !important; color: var(--c-nav-text) !important; justify-content: flex-start !important; text-align: left !important; font-weight: 500 !important; font-size: .9rem !important; padding: .5rem .75rem !important; box-shadow: none !important; }
-section[data-testid="stSidebar"] .stButton > button:hover { background: var(--c-surface2) !important; border-color: transparent !important; color: var(--c-nav-text-hover) !important; box-shadow: none !important; }
-section[data-testid="stSidebar"] .stButton > button[kind="primary"] { background: rgba(241,90,34,.12) !important; border: 1px solid rgba(241,90,34,.25) !important; color: var(--ta-orange) !important; font-weight: 600 !important; }
-section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover { background: rgba(241,90,34,.18) !important; color: var(--ta-orange) !important; }
-
-[data-testid="stPopover"] > div { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
-
-.page-header { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 1.5rem; padding-bottom: 1rem; border-bottom: 1px solid var(--c-border); }
-.page-title { line-height: 1 !important; margin: 0 !important; }
-.page-sub { font-size: .875rem; color: var(--c-text-sub); margin-top: .25rem; }
-.breadcrumb { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11px; color: var(--c-text-sub); margin-bottom: .35rem; letter-spacing: .04em; }
-.breadcrumb .crumb-sep { color: var(--c-text-muted); }
-.breadcrumb .crumb-active { color: var(--ta-orange); }
-
-.stepper { display: flex; align-items: center; gap: 0; background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 14px 20px; margin-bottom: 1.5rem; }
-.step { display: flex; align-items: center; flex-shrink: 0; }
-.step-num { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--c-border); color: var(--c-text-muted); display: flex; align-items: center; justify-content: center; font-family: var(--mono); font-size: 11px; font-weight: 600; flex-shrink: 0; }
-.step.done .step-num { background: var(--c-green); border-color: var(--c-green); color: #001018; }
-.step.active .step-num { background: var(--ta-orange); border-color: var(--ta-orange); color: #001018; }
-.step-info { margin-left: 10px; }
-.step-name { font-size: 12px; font-weight: 600; color: var(--c-text-sub); font-family: var(--mono); }
-.step.done .step-name, .step.active .step-name { color: var(--c-text); }
-.step-sub { font-size: 10px; color: var(--c-text-muted); margin-top: 1px; }
-.step-connector { flex: 1; height: 1px; background: var(--c-border); margin: 0 14px; min-width: 24px; }
-
-.card { background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 1.5rem; box-shadow: var(--sh-sm); margin-bottom: 1rem; }
-.card-title { font-size: .75rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--c-text-sub); margin-bottom: 1rem; display: flex; align-items: center; gap: .5rem; }
-
-.sev-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: var(--r-full); font-size: .75rem; font-weight: 700; letter-spacing: .04em; }
-.sev-critical { background: rgba(248,81,73,.15); color: var(--c-sev-critical); }
-.sev-high { background: rgba(255,166,87,.15); color: var(--c-sev-high); }
-.sev-medium { background: rgba(210,153,34,.15); color: var(--c-sev-medium); }
-.sev-low { background: rgba(63,185,80,.15); color: var(--c-sev-low); }
-
-.status-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: var(--r-full); font-size: .75rem; font-weight: 700; }
-.status-active { background: rgba(63,185,80,.12); color: var(--c-green); }
-.status-inactive { background: rgba(139,148,158,.12); color: var(--c-text-sub); }
-
-.empty-state { text-align: center; padding: 3rem 1.5rem; color: var(--c-text-sub); }
-.empty-state-icon { font-size: 2.5rem; margin-bottom: .75rem; }
-.empty-state-title { font-weight: 700; color: var(--c-text); margin-bottom: .5rem; font-size: 1rem; }
-.empty-state-desc { font-size: .875rem; color: var(--c-text-sub); }
-
-.info-item { display: flex; justify-content: space-between; align-items: center; padding: .625rem 0; border-bottom: 1px solid var(--c-border-sub); font-size: .875rem; }
-.info-label { color: var(--c-text-sub); font-weight: 500; }
-.info-value { color: var(--c-text); font-weight: 600; font-family: var(--mono); font-size: .8125rem; }
-
-.preflight-item { display: flex; align-items: center; gap: .75rem; padding: .75rem 1rem; border-radius: var(--r-md); background: var(--c-surface2); border: 1px solid var(--c-border-sub); font-size: .875rem; margin-bottom: .5rem; }
-.preflight-ok { border-left: 3px solid var(--c-green) !important; }
-.preflight-warn { border-left: 3px solid var(--c-amber) !important; }
-.preflight-fail { border-left: 3px solid var(--c-red) !important; }
-
-.progress-wrap { background: var(--c-border); border-radius: var(--r-full); height: 8px; overflow: hidden; margin-top: .5rem; }
-.progress-fill { height: 100%; border-radius: var(--r-full); transition: width .6s ease; }
-
-.recon-check-card { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 1.25rem 1.5rem; margin-bottom: .75rem; transition: border-color .2s; }
-.recon-pass { border-left: 4px solid var(--c-green) !important; }
-.recon-fail { border-left: 4px solid var(--c-red) !important; }
-.recon-counts { display: flex; gap: 2rem; align-items: center; margin-top: .5rem; flex-wrap: wrap; }
-.recon-count-item { display: flex; flex-direction: column; gap: .125rem; }
-.recon-count-value { font-size: 1.5rem; font-weight: 800; font-family: var(--mono); color: var(--c-text); }
-.recon-count-label { font-size: .7rem; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--c-text-sub); }
-.recon-delta-pos { color: var(--c-red); font-weight: 700; }
-.recon-delta-zero { color: var(--c-green); font-weight: 700; }
-
-.sql-block { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-md); padding: 1rem 1.25rem; font-family: var(--mono); font-size: .78rem; color: var(--c-code-text); line-height: 1.65; white-space: pre-wrap; overflow-x: auto; max-height: 380px; overflow-y: auto; }
-.sql-keyword { color: var(--c-code-keyword); }
-
-.brand-logo { padding: 1rem 1rem 0; }
-.brand-logo img { width: 140px; max-width: 100%; height: auto; display: block; }
-.sidebar-logo { padding: 1.25rem 1rem .875rem; border-bottom: 1px solid var(--c-divider); margin-bottom: .5rem; }
-.logo-badge { display: flex; align-items: center; gap: 10px; }
-.logo-icon { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; background: linear-gradient(135deg, var(--ta-orange), var(--c-purple)); display: flex; align-items: center; justify-content: center; font-size: 16px; }
-.logo-text { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--c-text); letter-spacing: .5px; }
-.logo-sub { font-size: 10px; color: var(--c-text-muted); font-family: var(--mono); letter-spacing: 1px; margin-top: 2px; }
-.ta-brand-label { font-size: .6rem; font-weight: 700; color: var(--ta-orange); text-transform: uppercase; letter-spacing: .14em; margin-bottom: 1px; }
-.sidebar-logo-title { font-size: 1rem; font-weight: 800; color: var(--c-text); letter-spacing: -.02em; }
-.sidebar-logo-sub { font-size: .7rem; color: var(--c-text-sub); text-transform: uppercase; letter-spacing: .1em; margin-top: 2px; }
-
-.connection-pill { display: flex; align-items: center; gap: 8px; background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: 6px; padding: 8px 10px; margin: 1rem .5rem .5rem; }
-.conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--c-green); box-shadow: 0 0 6px var(--c-green); flex-shrink: 0; }
-
-.stat-row { display: flex; gap: .5rem; align-items: center; font-size: .8125rem; color: var(--c-text-sub); margin-top: .25rem; }
-.stat-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
-
-.section-divider { height: 1px; background: var(--c-border); margin: 1.75rem 0; }
-
-.ta-sidebar-footer { padding: .875rem 1rem; border-top: 1px solid var(--c-divider); }
-</style>
-""", unsafe_allow_html=True)
-*
-‡œùŸ ddf6bdbd3128ebafde65f2b0847951a0
-ˆ/
-app/streamlit_app.py±/# DQ Framework multi-page Streamlit app entry point
+µÉûŸ 9e1435ff1d2527f5615451e27ae51930
+Ö1
+,dq_native_app/app/streamlit/streamlit_app.py®0# DQ Framework multi-page Streamlit app entry point
 
 import streamlit as st
 import sys
@@ -3824,6 +255,7 @@ from pages.jobs import page as jobs_page
 from pages.results import page as results_page
 from pages.reconciliation import page as recon_page
 from pages.schedules import page as schedules_page
+from pages.cost import page as cost_page
 
 # ‚îÄ‚îÄ Page registry ‚îÄ‚îÄ
 PAGE_MAP = {
@@ -3836,6 +268,7 @@ PAGE_MAP = {
     "\U0001f4ca Results": results_page,
     "\U0001f504 Reconciliation": recon_page,
     "\u23f0 Schedules": schedules_page,
+    "\U0001f4b0 Cost": cost_page,
 }
 
 # Grouped navigation definition
@@ -3845,6 +278,7 @@ NAV_GROUPS = [
                        "\U0001f4da Rule Library"]),
     ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
     ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
+    ("Observability", ["\U0001f4b0 Cost"]),
 ]
 
 # ‚îÄ‚îÄ Sidebar ‚îÄ‚îÄ
@@ -3945,11 +379,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 *
-‡œùŸ 46bae1ee7acbd001eed5267222f267f8
-Å
--dq_native_app/app/streamlit/pages/__init__.py$# DQ Framework page modules package
-*
-‡œùŸ 86640e90a5d8ab143d4bc52a0fecc75f
+µÉûŸ efb78bfca294c3dca15059552664f73c
 âl
 )dq_native_app/app/streamlit/pages/cost.pyØk# Cost page (Native App only): credits and cost of profiling, AI recommendations and DQ runs.
 # Mirrors dashboard/dq-cost.dash, which the Workspace app uses instead (Snowsight dashboards can't be packaged).
@@ -4226,652 +656,13 @@ def page():
                 .properties(height=220))
         st.altair_chart(_alt_base(line), use_container_width=True)
 *
-‡œùŸ 24bfac9cac6d1d75c3fb1a150f8dea7d
-Ï¿
--dq_native_app/app/streamlit/pages/datasets.pyç¿# Datasets CRUD page for DQ Framework app
+¥ÉûŸ a3d7f9daa23ab6d0e63c6b34e4b8c981
+ÿ°
+)dq_native_app/app/streamlit/pages/jobs.py˝†# Execution/Jobs page for DQ Framework app
 # Co-authored with CoCo
 
 import streamlit as st
-import json as json_lib
-import pandas as pd
-from shared.db import (session, FQN, get_databases, get_schemas, get_tables, get_columns,
-                       get_columns_with_types)
-from shared.helpers import empty_state, search_df, paginate, sticky_header
-
-
-def page():
-    sticky_header("Configuration &rsaquo; Datasets", "Register and manage datasets")
-
-    @st.cache_data(ttl=60)
-    def load_datasets():
-        return session.sql(
-            f"SELECT d.DATASET_ID,d.PROJECT_ID,p.PROJECT_NAME,"
-            f"d.DATASET_TYPE,d.DATASET_NAME,d.DATABASE_NAME,"
-            f"d.SCHEMA_NAME,d.TABLE_NAME,d.CREATED_BY,d.CREATED_TIMESTAMP "
-            f"FROM {FQN}.DQ_DATASET d "
-            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
-            f"ORDER BY d.CREATED_TIMESTAMP DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def load_projects_for_ds():
-        return session.sql(
-            f"SELECT PROJECT_ID,PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME"
-        ).to_pandas()
-
-    datasets_df = load_datasets()
-    projects_df = load_projects_for_ds()
-    proj_options = (dict(zip(projects_df["PROJECT_NAME"], projects_df["PROJECT_ID"]))
-                    if not projects_df.empty else {})
-
-    # Use session-state-driven view switching instead of st.tabs to prevent
-    # the view from resetting to the dataset list when widgets on Create rerun.
-    if "ds_view" not in st.session_state:
-        st.session_state.ds_view = "list"
-
-    col_list, col_new, col_incr, col_schema = st.columns([1, 1, 1, 1])
-    with col_list:
-        if st.button("\U0001f4cb  All Datasets", use_container_width=True,
-                     type="primary" if st.session_state.ds_view == "list" else "secondary"):
-            st.session_state.ds_view = "list"
-            st.rerun()
-    with col_new:
-        if st.button("\u2795  Create New", use_container_width=True,
-                     type="primary" if st.session_state.ds_view == "create" else "secondary"):
-            st.session_state.ds_view = "create"
-            st.rerun()
-    with col_incr:
-        if st.button("\u23f1\ufe0f  Incremental Settings", use_container_width=True,
-                     type="primary" if st.session_state.ds_view == "incremental" else "secondary"):
-            st.session_state.ds_view = "incremental"
-            st.rerun()
-    with col_schema:
-        if st.button("\U0001f9ec  Schema", use_container_width=True,
-                     type="primary" if st.session_state.ds_view == "schema" else "secondary"):
-            st.session_state.ds_view = "schema"
-            st.rerun()
-
-    st.divider()
-
-    if st.session_state.ds_view == "list":
-        if datasets_df.empty:
-            empty_state("\U0001f4e6", "No datasets yet",
-                        "Link a table or SQL query to start writing rules.")
-        else:
-            srch = st.text_input("\U0001f50d  Search datasets\u2026", label_visibility="collapsed",
-                                 key="ds_search", placeholder="Name, database, table\u2026")
-            filtered = search_df(datasets_df, srch)
-            st.caption(f"{len(filtered)} of {len(datasets_df)} datasets")
-            page_df = paginate(filtered, "datasets")
-            st.dataframe(page_df, use_container_width=True, hide_index=True,
-                column_config={
-                    "DATASET_ID":    st.column_config.NumberColumn("ID", width=55),
-                    "PROJECT_NAME":  st.column_config.TextColumn("Project", width=130),
-                    "DATASET_TYPE":  st.column_config.TextColumn("Type", width=80),
-                    "DATASET_NAME":  st.column_config.TextColumn("Name", width=160),
-                    "DATABASE_NAME": st.column_config.TextColumn("Database", width=120),
-                    "SCHEMA_NAME":   st.column_config.TextColumn("Schema", width=120),
-                    "TABLE_NAME":    st.column_config.TextColumn("Table", width=130),
-                    "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
-                        "Created", format="MMM DD, YYYY"),
-                    "PROJECT_ID":    None,
-                    "CREATED_BY":    None,
-                })
-
-    elif st.session_state.ds_view == "create":
-        if not proj_options:
-            st.warning("\u26a0\ufe0f  No projects found \u2014 create a project first.")
-        else:
-            st.markdown('<div class="card"><div class="card-title">\U0001f4e6  Dataset Details</div>',
-                        unsafe_allow_html=True)
-
-            d_project = st.selectbox("Project *", list(proj_options.keys()), key="ds_project")
-            d_type = st.selectbox(
-                "Dataset Type *", ["TABLE", "QUERY"],
-                help="TABLE = direct table \u00b7 QUERY = custom SQL. "
-                     "(Reconciliation is now a rule: add 'expect_table_row_count_to_equal_other_table'.)",
-            )
-            d_name = st.text_input("Dataset Name *", placeholder="e.g., Customer Master")
-            d_desc = st.text_area("Description", placeholder="What data does this contain?",
-                                  height=70)
-
-            d_db = d_schema_val = d_table = d_custom_sql = None
-            d_pk = []
-
-            if d_type == "TABLE":
-                st.markdown(
-                    '<div class="card-title" style="margin-top:1rem">\U0001f5c4\ufe0f  Source Location</div>',
-                    unsafe_allow_html=True)
-                c1, c2, c3 = st.columns(3)
-                with c1: d_db = st.selectbox("Database *", get_databases(), key="ds_db")
-                with c2:
-                    d_schema_val = st.selectbox("Schema *",
-                        get_schemas(d_db) if d_db else [], key="ds_schema")
-                with c3:
-                    d_table = st.selectbox("Table *",
-                        get_tables(d_db, d_schema_val) if d_db and d_schema_val else [],
-                        key="ds_table")
-                if d_db and d_schema_val and d_table:
-                    d_pk = st.multiselect("Primary Key Columns",
-                                          options=get_columns(d_db, d_schema_val, d_table),
-                                          key="ds_pk",
-                                          help="Columns that uniquely identify each row")
-
-            elif d_type == "QUERY":
-                d_custom_sql = st.text_area("Custom SQL Query *",
-                    placeholder="SELECT * FROM schema.table WHERE \u2026", height=150, key="ds_sql")
-
-            st.markdown('</div>', unsafe_allow_html=True)
-
-            d_incr, d_incr_col, d_lookback, d_full_every = _incremental_inputs(
-                "new", d_type, d_db, d_schema_val, d_table)
-            d_policy = POLICY_OPTIONS[st.selectbox("If the source schema changes", list(POLICY_OPTIONS.keys()),
-                                                   help=POLICY_HELP, key="ds_policy")]
-
-            if st.button("\u2728  Create Dataset", use_container_width=True, type="primary"):
-                if not d_name.strip():
-                    st.error("\u274c  Dataset Name is required.")
-                elif d_type == "TABLE" and not (d_db and d_schema_val and d_table):
-                    st.error("\u274c  Database, Schema, and Table are all required.")
-                elif d_type == "QUERY" and not d_custom_sql:
-                    st.error("\u274c  Custom SQL is required.")
-                elif d_incr and not d_incr_col:
-                    st.error("\u274c  Pick the date / timestamp column for incremental checks.")
-                else:
-                    try:
-                        pid = int(proj_options[d_project])
-                        pk_json = json_lib.dumps({"primary_key": [k.upper() for k in d_pk]}) if d_pk else None
-                        nid = int(session.sql(
-                            f"SELECT COALESCE(MAX(DATASET_ID),0)+1 n FROM {FQN}.DQ_DATASET"
-                        ).to_pandas()["N"][0])
-                        ds_vals = {
-                            "DATASET_NAME": d_name.strip().upper(), "DATASET_TYPE": d_type,
-                            "DATABASE_NAME": (d_db or "").upper() or None,
-                            "SCHEMA_NAME": (d_schema_val or "").upper() or None,
-                            "TABLE_NAME": (d_table or "").upper() or None,
-                            "CUSTOM_SQL": d_custom_sql or None,
-                            "DATASET_DESCRIPTION": d_desc.strip().capitalize() or None,
-                        }
-                        # Final onboarding step: profile first; register the dataset only if profiling succeeds
-                        prof = None
-                        with st.spinner("Profiling dataset\u2026"):
-                            try:
-                                prof = json_lib.loads(session.sql(
-                                    f"CALL {FQN}.SP_DATA_PROFILER(?, 1000000, PARSE_JSON(?))",
-                                    params=[nid, json_lib.dumps(ds_vals)]).collect()[0][0])
-                            except Exception as call_err:
-                                st.error(f"\u274c  Profiling could not start \u2014 dataset not created: {call_err}")
-                        if prof is None:
-                            pass
-                        elif prof.get("status") != "SUCCESS":
-                            run_ref = prof.get("run_id") or "\u2014"
-                            st.error(f"\u274c  Profiling failed at step **{prof.get('step', 'UNKNOWN')}** \u2014 "
-                                     f"dataset not created: {prof.get('error') or prof.get('reason') or prof}"
-                                     f"  \n`run_id: {run_ref}`")
-                            if prof.get("run_id"):
-                                with st.expander("Profiler audit log for this run"):
-                                    st.dataframe(session.sql(
-                                        f"SELECT STEP, STATUS, MESSAGE, LOG_TIMESTAMP "
-                                        f"FROM {FQN}.PROFILER_AUDIT_LOGS WHERE RUN_ID = ? ORDER BY LOG_TIMESTAMP",
-                                        params=[prof["run_id"]]).to_pandas(),
-                                        use_container_width=True, hide_index=True)
-                        else:
-                            session.sql(
-                                f"INSERT INTO {FQN}.DQ_DATASET "
-                                f"(DATASET_ID,PROJECT_ID,DATASET_TYPE,DATASET_NAME,DATABASE_NAME,"
-                                f"SCHEMA_NAME,TABLE_NAME,CUSTOM_SQL,PRIMARY_KEY_COLUMNS,"
-                                f"DATASET_DESCRIPTION,IS_INCREMENTAL,INCR_DATE_COLUMN_1,INCR_LOOKBACK_MINUTES,"
-                                f"FULL_RUN_EVERY_DAYS,DRIFT_POLICY,CREATED_BY,CREATED_TIMESTAMP) "
-                                f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
-                                params=[nid, pid, d_type, ds_vals["DATASET_NAME"], ds_vals["DATABASE_NAME"],
-                                        ds_vals["SCHEMA_NAME"], ds_vals["TABLE_NAME"], ds_vals["CUSTOM_SQL"],
-                                        pk_json, ds_vals["DATASET_DESCRIPTION"],
-                                        d_incr, d_incr_col if d_incr else None,
-                                        d_lookback if d_incr else None,
-                                        (d_full_every or None) if d_incr else None, d_policy],
-                            ).collect()
-                            # Schema baseline for drift detection (V1.9.0); a failure here doesn't block creation
-                            try:
-                                session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, NULL, 'CREATED')",
-                                            params=[nid]).collect()
-                            except Exception as base_err:
-                                st.warning(f"\u26a0\ufe0f  Schema baseline not saved; the first run will create it: {base_err}")
-                            st.success(f"\u2705  Dataset **{d_name.upper()}** created \u2014 ID {nid} \u00b7 "
-                                       f"profiled {prof['columns']} columns over {prof['profiled_rows']:,} rows")
-                            load_datasets.clear()
-                            st.session_state.ds_view = "list"
-                            st.rerun()
-                    except Exception as e:
-                        st.error(f"\u274c  {e}")
-
-    elif st.session_state.ds_view == "incremental":
-        _incremental_settings(datasets_df)
-
-    elif st.session_state.ds_view == "schema":
-        _schema_drift_view(datasets_df)
-
-
-DATE_TYPES = ("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ")
-
-# DQ_DATASET.DRIFT_POLICY (V1.9.0): what a run does when a schema change breaks rules
-POLICY_OPTIONS = {"Skip affected rules (recommended)": "SKIP_BROKEN", "Warn only, run all rules": "WARN",
-                  "Block the whole run": "BLOCK"}
-POLICY_HELP = ("Checked when every run starts. Skip: rules using a dropped, renamed or retyped column are skipped "
-               "and the run is flagged SCHEMA_DRIFT; other rules still run. Warn: everything runs, the change is "
-               "logged. Block: nothing runs until the change is accepted. A changed key or incremental column "
-               "affects every rule.")
-
-
-def _incremental_inputs(key, ds_type, db, sch, tbl, current=None):
-    """Incremental card shared by Create New and Incremental Settings (V1.8.0).
-    Returns (enabled, date column, look-back minutes, full run every N days)."""
-    current = current or {}
-    st.markdown('<div class="card"><div class="card-title">\u23f1\ufe0f  Incremental checks</div>',
-                unsafe_allow_html=True)
-    st.caption("Row-level rules check only rows newer than the watermark (minus the look-back). "
-               "Table-level rules (row count, schema, aggregates) keep checking the whole table. "
-               "The first run always checks the whole table.")
-    enabled = st.toggle("Incremental", value=bool(current.get("IS_INCREMENTAL")), key=f"incr_on_{key}")
-    incr_col, lookback, full_every = None, 0, 0
-    if enabled:
-        current_col = current.get("INCR_DATE_COLUMN_1") or ""
-        if ds_type == "TABLE":
-            date_cols = []
-            if db and sch and tbl:
-                try:
-                    types = get_columns_with_types(db, sch, tbl)
-                    date_cols = [c for c, t in types.items() if t in DATE_TYPES]
-                except Exception:
-                    date_cols = []
-            if current_col and current_col not in date_cols:
-                date_cols.insert(0, current_col)
-            if not (db and sch and tbl):
-                st.caption("Pick the source table first.")
-            elif not date_cols:
-                st.warning("\u26a0\ufe0f  This table has no DATE or TIMESTAMP column, so it can't be checked incrementally.")
-            else:
-                incr_col = st.selectbox("Date / timestamp column *", date_cols,
-                                        index=date_cols.index(current_col) if current_col in date_cols else 0,
-                                        key=f"incr_col_{key}",
-                                        help="Must increase as rows are loaded or updated, e.g. UPDATED_AT or LOAD_TS.")
-        else:
-            incr_col = st.text_input("Date / timestamp column of the query result *", value=current_col,
-                                     key=f"incr_col_{key}").strip() or None
-        c1, c2 = st.columns(2)
-        with c1:
-            lookback = st.number_input("Look-back (minutes)", min_value=0, step=60,
-                                       value=int(current.get("INCR_LOOKBACK_MINUTES") or 0), key=f"incr_lb_{key}",
-                                       help="Re-check this much before the watermark to catch late-arriving rows.")
-        with c2:
-            full_every = st.number_input("Force a full run every N days (0 = never)", min_value=0, step=1,
-                                         value=int(current.get("FULL_RUN_EVERY_DAYS") or 0), key=f"incr_full_{key}")
-    st.markdown('</div>', unsafe_allow_html=True)
-    return enabled, incr_col, int(lookback), int(full_every)
-
-
-def _incremental_settings(datasets_df):
-    """Incremental settings for an existing dataset, plus its watermark (V1.8.0)."""
-    if datasets_df.empty:
-        empty_state("\u23f1\ufe0f", "No datasets yet", "Create a dataset first.")
-        return
-    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
-    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="incr_ds")]
-    ds = session.sql(
-        f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, IS_INCREMENTAL, INCR_DATE_COLUMN_1, "
-        f"INCR_LOOKBACK_MINUTES, FULL_RUN_EVERY_DAYS FROM {FQN}.DQ_DATASET WHERE DATASET_ID = ?",
-        params=[ds_id]).collect()[0].as_dict()
-    wm = session.sql(
-        f"SELECT INCR_COLUMN, WATERMARK_VALUE, LAST_RUN_ID, LAST_RUN_MODE, LAST_FULL_RUN_AT, UPDATED_AT "
-        f"FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).to_pandas()
-
-    st.caption("Change incremental settings of an existing dataset. New datasets set this on Create New.")
-    enabled, incr_col, lookback, full_every = _incremental_inputs(
-        str(ds_id), ds["DATASET_TYPE"], ds["DATABASE_NAME"], ds["SCHEMA_NAME"], ds["TABLE_NAME"], ds)
-
-    if st.button("\U0001f4be  Save incremental settings", type="primary", use_container_width=True):
-        if enabled and not incr_col:
-            st.error("\u274c  Pick the date / timestamp column.")
-        else:
-            session.sql(
-                f"UPDATE {FQN}.DQ_DATASET SET IS_INCREMENTAL = ?, INCR_DATE_COLUMN_1 = ?, "
-                f"INCR_LOOKBACK_MINUTES = ?, FULL_RUN_EVERY_DAYS = ? WHERE DATASET_ID = ?",
-                params=[enabled, incr_col,
-                        int(lookback), int(full_every) or None, ds_id]).collect()
-            st.success("\u2705  Saved. The next run with no watermark checks the whole table and sets it.")
-
-    st.markdown("**Watermark**")
-    if wm.empty or wm["WATERMARK_VALUE"].isna().all():
-        st.caption("No watermark yet \u2014 the first run will check the whole table and set it.")
-    else:
-        st.dataframe(wm, use_container_width=True, hide_index=True)
-        confirm = st.checkbox("I understand the next run will re-check the whole table", key=f"incr_rst_ok_{ds_id}")
-        if st.button("\u267b\ufe0f  Reset watermark", disabled=not confirm):
-            session.sql(f"DELETE FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).collect()
-            st.success("\u2705  Watermark reset.")
-            st.rerun()
-
-
-def _schema_drift_view(datasets_df):
-    """Baseline vs live schema, drift policy, accept-new-schema with rule fix-up, drift history (V1.9.0)."""
-    if datasets_df.empty:
-        empty_state("\U0001f9ec", "No datasets yet", "Create a dataset first.")
-        return
-    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
-    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="drift_ds")]
-    try:
-        res = json_lib.loads(session.sql(f"CALL {FQN}.SP_CHECK_SCHEMA_DRIFT(?, FALSE, 'PREFLIGHT', NULL)",
-                                         params=[ds_id]).collect()[0][0])
-    except Exception as e:
-        st.error(f"\u274c  Schema check failed: {e}")
-        return
-    status, changes = res.get("status"), res.get("changes") or []
-    if status == "BREAKING":
-        st.error(f"\U0001f6a8  Breaking schema change \u2014 rules affected: {res.get('broken_rule_ids') or 'all'}. "
-                 f"Policy: **{res.get('policy')}**.")
-    elif status == "INFO":
-        st.warning("\u26a0\ufe0f  The schema changed, but no rule depends on the changed columns.")
-    elif status == "BASELINE_CREATED":
-        st.info("\u2139\ufe0f  No baseline existed \u2014 the current schema was saved as the baseline.")
-    else:
-        st.success("\u2705  No schema drift: the source matches the baseline.")
-
-    if changes:
-        st.dataframe(pd.DataFrame([{
-            "Change": c.get("change_type"), "Column": c.get("column_name"), "New name": c.get("new_column_name"),
-            "Old type": c.get("old_type"), "New type": c.get("new_type"), "Severity": c.get("severity"),
-            "Rules affected": ", ".join(str(x) for x in c.get("affected_rule_ids") or []),
-            "Also affects": ", ".join(c.get("affects") or []), "Detail": c.get("detail")} for c in changes]),
-            use_container_width=True, hide_index=True)
-
-    cur_policy = session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P FROM {FQN}.DQ_DATASET "
-                             f"WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]["P"]
-    p1, p2 = st.columns([3, 1])
-    with p1:
-        new_policy = POLICY_OPTIONS[st.selectbox(
-            "If the source schema changes", list(POLICY_OPTIONS.keys()), help=POLICY_HELP, key=f"drift_pol_{ds_id}",
-            index=list(POLICY_OPTIONS.values()).index(cur_policy) if cur_policy in POLICY_OPTIONS.values() else 0)]
-    with p2:
-        st.write("")
-        if st.button("Save policy", key=f"drift_pol_save_{ds_id}", use_container_width=True):
-            session.sql(f"UPDATE {FQN}.DQ_DATASET SET DRIFT_POLICY = ? WHERE DATASET_ID = ?",
-                        params=[new_policy, ds_id]).collect()
-            st.success("\u2705  Policy saved.")
-
-    if changes:
-        st.markdown("**Accept the new schema**")
-        st.caption("Makes the current source schema the baseline and closes the open changes. "
-                   "Optionally point rules, key columns and the incremental column at renamed columns.")
-        live_names = [c["name"] for c in res.get("live_columns") or []]
-        col_map = {}
-        for c in changes:
-            if c.get("change_type") == "RENAMED":
-                col_map[c["column_name"]] = st.text_input(
-                    f"Rules on {c['column_name']} should now use", value=c.get("new_column_name") or "",
-                    key=f"drift_map_{ds_id}_{c['column_name']}")
-            elif c.get("change_type") == "DROPPED" and (c.get("affected_rule_ids") or c.get("affects")):
-                pick = st.selectbox(f"Replacement for dropped column {c['column_name']}",
-                                    ["(no replacement)"] + live_names, key=f"drift_map_{ds_id}_{c['column_name']}")
-                if pick != "(no replacement)":
-                    col_map[c["column_name"]] = pick
-        col_map = {k: v.strip() for k, v in col_map.items() if v and v.strip()}
-        ok = st.checkbox("I reviewed the changes above", key=f"drift_ok_{ds_id}")
-        if st.button("\u2705  Accept new schema", type="primary", disabled=not ok, key=f"drift_accept_{ds_id}"):
-            out = json_lib.loads(session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, ?, 'ACCEPTED')",
-                                             params=[ds_id, json_lib.dumps(col_map) if col_map else None]
-                                             ).collect()[0][0])
-            if out.get("status") == "BASELINE_ACCEPTED":
-                st.success(f"\u2705  Baseline updated ({out.get('columns')} columns). "
-                           f"Rules updated: {out.get('rules_updated') or 'none'}.")
-            else:
-                st.error(f"\u274c  {out.get('error') or out}")
-
-    with st.expander("Baseline vs current columns"):
-        base = session.sql(f"SELECT ORDINAL_POSITION AS POS, COLUMN_NAME, DATA_TYPE, BASELINE_SOURCE, CAPTURED_AT "
-                           f"FROM {FQN}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION",
-                           params=[ds_id]).to_pandas()
-        b1, b2 = st.columns(2)
-        with b1:
-            st.caption("Baseline")
-            st.dataframe(base, use_container_width=True, hide_index=True)
-        with b2:
-            st.caption("Current source")
-            st.dataframe(pd.DataFrame(res.get("live_columns") or []), use_container_width=True, hide_index=True)
-    with st.expander("Drift history"):
-        st.dataframe(session.sql(
-            f"SELECT DRIFT_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME, OLD_TYPE, NEW_TYPE, SEVERITY, STATUS, "
-            f"FIRST_SEEN_AT, LAST_SEEN_AT, SEEN_COUNT, RESOLVED_BY, RESOLVED_AT FROM {FQN}.DQ_SCHEMA_DRIFT_LOG "
-            f"WHERE DATASET_ID = ? ORDER BY DRIFT_ID DESC LIMIT 100", params=[ds_id]).to_pandas(),
-            use_container_width=True, hide_index=True)
-*
-‡œùŸ 89d2b5c84ded7cdaa1ebde054a05cd26
-ÀR
-)dq_native_app/app/streamlit/pages/home.pyÒQ# Dashboard/Home page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
-import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header, SEV_CSS
-from shared.charts import chart_donut
-
-# Shared Snowflake dashboard: dashboard/dq-cost.dash
-COST_DASHBOARD_URL = "https://app.snowflake.com/hdfeymr/tigeranalytics_partner/#/artifact/8b008a6e-549d-46b6-9d8c-14d38db53202"
-
-
-def page():
-    sticky_header("Home", "Overview of data quality health",
-                  link=None)
-
-    @st.cache_data(ttl=60)
-    def dash_stats():
-        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
-        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
-        rt = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG").to_pandas()["C"][0])
-        ra = int(session.sql(
-            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
-        ).to_pandas()["C"][0])
-        return p, d, rt, ra
-
-    @st.cache_data(ttl=60)
-    def dash_sev_dist():
-        return session.sql(
-            f"SELECT SEVERITY, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
-            f"WHERE IS_ACTIVE=TRUE GROUP BY SEVERITY ORDER BY CNT DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_dim_dist():
-        return session.sql(
-            f"SELECT DIMENSION, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
-            f"GROUP BY DIMENSION ORDER BY CNT DESC"
-        ).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_recent_runs():
-        return session.sql(f"""
-            SELECT d.DATASET_NAME, l.RUN_STATUS,
-                   l.SUCCESSFULL_EXPECTATIONS, l.UNSUCCESSFULL_EXPECTATIONS,
-                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP,
-                   COALESCE(l.RUN_MODE, 'FULL') AS RUN_MODE, l.ROWS_IN_WINDOW
-            FROM {FQN}.DQ_DATASET_RUN_LOG l
-            LEFT JOIN {FQN}.DQ_DATASET d ON l.DATASET_ID = d.DATASET_ID
-            -- Incremental runs where every rule had no new rows say nothing about health
-            WHERE NOT (COALESCE(l.EVALUATED_EXPECTATIONS, 0) = 0 AND COALESCE(l.RULES_SKIPPED, 0) > 0)
-            ORDER BY l.CREATED_TIMESTAMP DESC LIMIT 8
-        """).to_pandas()
-
-    @st.cache_data(ttl=60)
-    def dash_recon_health():
-        try:
-            return session.sql(f"""
-                SELECT d.DATASET_NAME,
-                       SUM(CASE WHEN rr.RESULT='PASS' THEN 1 ELSE 0 END) AS PASSED,
-                       COUNT(*) AS TOTAL, MAX(rr.AUDIT_TIMESTAMP) AS LAST_RUN
-                FROM {FQN}.DQ_RECON_RESULTS rr
-                LEFT JOIN {FQN}.DQ_DATASET d ON rr.DATASET_ID = d.DATASET_ID
-                WHERE rr.DATASET_RUN_ID IN (
-                    SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS GROUP BY DATASET_ID
-                )
-                GROUP BY d.DATASET_NAME
-            """).to_pandas()
-        except Exception:
-            return pd.DataFrame()
-
-    @st.cache_data(ttl=60)
-    def dash_audit():
-        return session.sql(f"""
-            SELECT CREATED_BY AS "User", CREATED_TIMESTAMP AS "Timestamp",
-                   'Project Created' AS "Action", PROJECT_NAME AS "Detail"
-            FROM {FQN}.DQ_PROJECTS
-            UNION ALL
-            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Dataset Created', DATASET_NAME
-            FROM {FQN}.DQ_DATASET
-            UNION ALL
-            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Rule Created', EXPECTATION_NAME
-            FROM {FQN}.DQ_RULE_CONFIG
-            ORDER BY "Timestamp" DESC LIMIT 20
-        """).to_pandas()
-
-    p, d, rt, ra = dash_stats()
-    active_pct = round(100 * ra / rt) if rt else 0
-
-    k1, k2, k3, k4 = st.columns(4)
-    with k1: st.metric("Projects", p)
-    with k2: st.metric("Datasets", d)
-    with k3: st.metric("Total Rules", rt)
-    with k4: st.metric("Active Rules", ra, delta=f"{active_pct}% activated")
-
-    # Open breaking schema drift (V1.9.0)
-    try:
-        _drift = session.sql(
-            f"SELECT d.DATASET_NAME, COUNT(*) AS N FROM {FQN}.DQ_SCHEMA_DRIFT_LOG l "
-            f"LEFT JOIN {FQN}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
-            f"WHERE l.STATUS = 'OPEN' AND l.SEVERITY = 'BREAKING' GROUP BY d.DATASET_NAME ORDER BY N DESC").to_pandas()
-        if not _drift.empty:
-            st.error("\U0001f9ec  **Breaking schema changes** in: "
-                     + ", ".join(f"{r.DATASET_NAME} ({int(r.N)})" for r in _drift.itertuples())
-                     + " \u2014 review them in Datasets \u203a Schema.")
-    except Exception:
-        pass
-
-    recon_health = dash_recon_health()
-    if not recon_health.empty:
-        failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]
-        if not failed_recon.empty:
-            names = ", ".join(failed_recon["DATASET_NAME"].dropna().tolist())
-            st.error(f"\u26a0\ufe0f  **Reconciliation failures detected** in: {names}")
-        else:
-            st.success(f"\u2705  All reconciliation checks passing across {len(recon_health)} dataset(s).")
-
-    div()
-    col_l, col_r = st.columns([5, 7])
-
-    with col_l:
-        st.markdown("## Severity Distribution")
-        sev_df = dash_sev_dist()
-        sev_colors = SEV_CSS
-        if not sev_df.empty:
-            for _, row in sev_df.iterrows():
-                s = str(row["SEVERITY"]).upper()
-                cnt = int(row["CNT"])
-                pct = round(100 * cnt / rt) if rt else 0
-                c = sev_colors.get(s, "var(--ta-orange)")
-                st.markdown(f"""
-                <div style="margin-bottom:.75rem">
-                  <div style="display:flex;justify-content:space-between;
-                              font-size:.8125rem;font-weight:600;margin-bottom:4px">
-                    <span>{sev_badge(s)}</span>
-                    <span style="color:var(--c-text-sub)">{cnt} rules</span>
-                  </div>
-                  {pct_bar(pct, c)}
-                </div>""", unsafe_allow_html=True)
-        else:
-            empty_state("\U0001f4ca", "No rules yet")
-
-        st.markdown("## By Dimension")
-        dim_df = dash_dim_dist()
-        if not dim_df.empty:
-            dim_pal = {"COMPLETENESS": "#3FB950", "UNIQUENESS": "#58A6FF", "VALIDITY": "#FFA657",
-                       "CONSISTENCY": "#BC8CFF", "ACCURACY": "#FF7B72", "TIMELINESS": "#79C0FF",
-                       "SCHEMA": "#D29922", "RECONCILIATION": "#F15A22", "VOLUME": "#39D353",
-                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72"}
-            st.altair_chart(chart_donut(dim_df, "DIMENSION", "CNT", dim_pal, height=240),
-                            use_container_width=True)
-        else:
-            st.caption("No rules configured yet.")
-
-        if not recon_health.empty:
-            st.markdown("## Reconciliation Health")
-            for _, r in recon_health.iterrows():
-                ok = int(r["PASSED"]) == int(r["TOTAL"])
-                pct = round(100 * int(r["PASSED"]) / int(r["TOTAL"])) if r["TOTAL"] else 0
-                c = "var(--c-green)" if ok else "var(--c-red)"
-                ts = (pd.to_datetime(r["LAST_RUN"]).strftime("%b %d %H:%M")
-                       if pd.notna(r.get("LAST_RUN")) else "")
-                st.markdown(f"""
-                <div class="info-item">
-                  <span class="info-label">{r['DATASET_NAME']}</span>
-                  <span style="display:flex;align-items:center;gap:.75rem">
-                    <span style="font-size:.75rem;color:var(--c-text-muted)">{ts}</span>
-                    <span style="font-weight:800;color:{c}">{pct}%</span>
-                  </span>
-                </div>""", unsafe_allow_html=True)
-
-    with col_r:
-        st.markdown("## Recent Executions")
-        try:
-            runs_df = dash_recent_runs()
-            if not runs_df.empty:
-                for _, r in runs_df.iterrows():
-                    sp = float(r.get("SUCCESS_PERCENT", 0) or 0)
-                    passed = int(r.get("SUCCESSFULL_EXPECTATIONS", 0) or 0)
-                    failed = int(r.get("UNSUCCESSFULL_EXPECTATIONS", 0) or 0)
-                    color = "var(--c-green)" if sp >= 100 else "var(--c-amber)" if sp >= 80 else "var(--c-red)"
-                    ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
-                          if pd.notna(r["CREATED_TIMESTAMP"]) else "")
-                    mode_tag = ""
-                    if r.get("RUN_MODE") == "INCREMENTAL":
-                        _rows = int(r["ROWS_IN_WINDOW"]) if pd.notna(r.get("ROWS_IN_WINDOW")) else "?"
-                        mode_tag = (f' <span style="font-size:.7rem;color:var(--c-text-muted);font-weight:500">'
-                                    f'\u00b7 incremental, {_rows} new rows</span>')
-                    st.markdown(f"""
-                    <div style="background:var(--c-surface2);border:1px solid var(--c-border);
-                                border-radius:var(--r-md);padding:.875rem 1rem;margin-bottom:.5rem">
-                      <div style="display:flex;justify-content:space-between;align-items:center">
-                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}{mode_tag}</span>
-                        <span style="font-size:.75rem;color:var(--c-text-sub)">{ts}</span>
-                      </div>
-                      <div style="display:flex;gap:.75rem;margin-top:.375rem;
-                                  font-size:.8rem;color:var(--c-text-sub)">
-                        <span>\u2713 {passed}</span><span>\u2717 {failed}</span>
-                        <span style="color:{color};font-weight:700">{sp:.1f}%</span>
-                      </div>
-                      {pct_bar(sp, color)}
-                    </div>""", unsafe_allow_html=True)
-            else:
-                empty_state("\u23f1\ufe0f", "No executions yet", "Run DQ rules to see results here")
-        except Exception:
-            st.info("Run history not available yet.")
-
-    div()
-    st.markdown("## Recent Activity")
-    try:
-        audit_df = dash_audit()
-        if not audit_df.empty:
-            st.dataframe(audit_df, use_container_width=True, hide_index=True,
-                column_config={"Timestamp": st.column_config.DatetimeColumn(
-                    format="MMM DD, YYYY HH:mm")})
-        else:
-            empty_state("\U0001f4cb", "No activity yet")
-    except Exception:
-        st.info("Audit log not available.")
-*
-‡œùŸ c42a4feded6fda9a8e91f5b8a36bd119
-ûû
-)dq_native_app/app/streamlit/pages/jobs.py√ù# Execution/Jobs page for DQ Framework app
-# Co-authored with CoCo
-
-import streamlit as st
+import html
 import json as json_lib
 import pandas as pd
 from shared.db import session, FQN
@@ -5035,6 +826,11 @@ def page():
             elif _dr.get("status") in ("NO_DRIFT", "BASELINE_CREATED"):
                 st.markdown('<div class="preflight-item preflight-ok">\u2705  Source schema matches the baseline</div>',
                             unsafe_allow_html=True)
+            elif _dr.get("status") == "CHECK_FAILED":
+                _act = ("rules will still run (policy WARN)" if _dr.get("policy") == "WARN"
+                        else "the run will be blocked")
+                st.markdown(f'<div class="preflight-item preflight-fail">\U0001f6a8  Schema check failed: '
+                            f'{html.escape(str(_dr.get("error"))[:150])} \u2014 {_act}.</div>', unsafe_allow_html=True)
         except Exception as _e:
             st.markdown(f'<div class="preflight-item preflight-fail">\u2753  Schema check unavailable: '
                         f'{str(_e).splitlines()[0][:150]}</div>', unsafe_allow_html=True)
@@ -5183,7 +979,7 @@ def page():
                     },
                 )
 *
-‡œùŸ 38bde6ee0e6a66a8f11d748a35d408e2
+¥ÉûŸ 6323102da1536a0946073136f1502855
 ⁄<
 ,dq_native_app/app/streamlit/pages/library.py˝;# Rule Library page: reusable rule templates, rule sets, usage and template sync
 # Co-authored with CoCo
@@ -5337,7 +1133,7 @@ def _show_sync(out):
             st.warning(f"Rule {r['rule_config_id']} {r['status'].lower()}: {r.get('reason')}")
     _refresh()
 *
-‡œùŸ 63692cf79bc14d8d9e59f17c53f8df74
+¥ÉûŸ 8533b612f262eec6ddadef39d16148c9
 °!
 -dq_native_app/app/streamlit/pages/projects.py√ # Projects CRUD page for DQ Framework app
 # Co-authored with CoCo
@@ -5426,7 +1222,7 @@ def page():
                     "Created", format="MMM DD, YYYY"),
             })
 *
-‡œùŸ f56d84724bb8a32f8e14003ba04f8d80
+¥ÉûŸ 6b430ab64f74cfb558ac6f74c8f6f776
 ¸L
 .dq_native_app/app/streamlit/pages/recommend.pyùL# Rule recommendation tab: profile a dataset, get heuristic + AI rule suggestions, review and accept
 # Co-authored with CoCo
@@ -5603,7 +1399,7 @@ def render_recommend_tab(ds_id, ds_name, on_change=None):
             _reject(sel, reason)
             st.rerun()
 *
-‡œùŸ f37f0eecf32dfba6483b99ba822f4413
+¥ÉûŸ 4aadcc632a0d56bc9f8a738f7ba95dbb
 √9
 3dq_native_app/app/streamlit/pages/reconciliation.pyﬂ8# Reconciliation results page for DQ Framework app
 # Co-authored with CoCo
@@ -5763,9 +1559,9 @@ def page():
                     "Timestamp", format="MMM DD, YYYY HH:mm"),
             })
 *
-‡œùŸ a89550e23d4c297eba6fdb7ccd651361
-ÍV
-,dq_native_app/app/streamlit/pages/results.pyçV# Rule Results page for DQ Framework app
+¥ÉûŸ 7e4b07233a751740f3da78b496a5410d
+ËY
+,dq_native_app/app/streamlit/pages/results.pyãY# Rule Results page for DQ Framework app
 # Co-authored with CoCo
 
 import streamlit as st
@@ -5842,6 +1638,10 @@ def page():
                         for c in _ds.get("changes", []) if c.get("severity") == "BREAKING")
         st.error(f"\U0001f9ec  Schema drift at run start ({_bc}); policy {_ds.get('policy')} \u2014 "
                  f"{'run blocked' if _ds.get('blocked') else 'skipped rules: ' + str(_ds.get('skipped_rule_ids') or 'none')}.")
+    elif run_row.get("DRIFT_STATUS") == "CHECK_FAILED":
+        _ds = json_lib.loads(run_row["DRIFT_SUMMARY"]) if run_row.get("DRIFT_SUMMARY") else {}
+        st.error(f"\U0001f9ec  Schema check failed at run start ({_ds.get('check_error') or 'unknown error'}); "
+                 f"policy {_ds.get('policy')} \u2014 {'run blocked' if _ds.get('blocked') else 'rules ran anyway'}.")
     if run_row["RUN_MODE"] == "INCREMENTAL":
         rows_txt = int(run_row["ROWS_IN_WINDOW"]) if pd.notna(run_row["ROWS_IN_WINDOW"]) else "?"
         st.info(f"\u23f1\ufe0f  Incremental run \u2014 window ({run_row['WINDOW_START']}, {run_row['WINDOW_END']}], "
@@ -5965,7 +1765,7 @@ def page():
             else:
                 st.dataframe(cum, use_container_width=True, hide_index=True)
 *
-‡œùŸ ae580a82d08a9d5deb6e4f43b459e0ff
+¥ÉûŸ 68a70237fba1bcf5b97710cc74070431
 ›:
 *dq_native_app/app/streamlit/pages/reuse.pyÇ:# Reuse rules tab: apply a rule set or another dataset's rules to this dataset, with column mapping and preview
 # Co-authored with CoCo
@@ -6105,9 +1905,9 @@ def render_reuse_tab(ds_id, ds_name, on_change=None):
     if blocked:
         st.caption(f"{len(blocked)} rule(s) can't be applied until mapped or fixed; untick them to skip.")
 *
-‡œùŸ e1acf4fe5d8d701315f6d284abeacf60
-Üæ
-*dq_native_app/app/streamlit/pages/rules.py™Ω# Rule configuration page for DQ Framework app
+¥ÉûŸ 9e4c4ab0cd34dd26834cb10cd8ce0239
+í¡
+*dq_native_app/app/streamlit/pages/rules.py∂¿# Rule configuration page for DQ Framework app
 # Co-authored with CoCo
 
 import streamlit as st
@@ -6121,10 +1921,14 @@ from pages.reuse import render_reuse_tab
 
 
 # Incremental scope (V1.8.0). DEFAULT: row-level rules check new rows, table-level rules the whole table.
-SCOPE_OPTIONS = {"Default (by rule type)": "DEFAULT", "New rows only": "INCREMENTAL", "Whole table": "FULL"}
+SCOPE_OPTIONS = {"Default (by rule type)": "DEFAULT", "New rows only": "INCREMENTAL",
+                 "New rows vs whole table": "NEW_VS_ALL", "Whole table": "FULL"}
 SCOPE_HELP = ("Used when the dataset runs incrementally. Default: row-level rules check only new rows; "
-              "row count, aggregates, freshness and uniqueness check the whole table. Schema checks and "
-              "reconciliation always use the whole table.")
+              "row count, aggregates and freshness check the whole table; uniqueness checks new rows vs whole "
+              "table (keys of the new rows are counted across the whole table, so a new row duplicating an old "
+              "one fails; duplicates among old rows only are reported by full runs). Schema checks and "
+              "reconciliation always use the whole table. 'New rows vs whole table' applies to uniqueness "
+              "checks; other rules treat it as 'New rows only'.")
 
 
 def _safe_columns(db, sch, tbl):
@@ -6562,7 +2366,7 @@ def _render_generic_args(args_df, kwargs_dict, col_list, ds_df, r_dataset):
                                       help=desc, placeholder=help_t)
                     kwargs_dict[aname] = v or None
 *
-‡œùŸ 596912edcf7240770f20f1ce35adfa09
+¥ÉûŸ 03bd81a2a0c3d3b9c0346c725d09872b
 ‰ú
 .dq_native_app/app/streamlit/pages/schedules.pyÑú# Schedules page: manage Snowflake Task-based scheduled DQ runs
 # Co-authored with CoCo
@@ -6941,11 +2745,11 @@ def _drift_alert_settings():
                               f"'Test email from the DQ framework schema drift alerts.')").collect()[0][0]
             (st.success if out == "SENT" else st.warning)(f"Result: {out}")
 *
-‡œùŸ ed32e68823f3b4959f999e1d48a20156
+¥ÉûŸ e5ff8dec09a41c80c7c2a1b49e686910
 Ü
 .dq_native_app/app/streamlit/shared/__init__.py(# DQ Framework shared utilities package
 *
-‡œùŸ 66594d171432b932ecf1c9874d8a4e13
+¥ÉûŸ 9f219dfa27c2be54a1938ec5b5240b96
 Ø
 ,dq_native_app/app/streamlit/shared/charts.py“# Altair chart helpers for DQ Framework dashboard (colours follow the active light/dark theme)
 # Co-authored with CoCo
@@ -7043,7 +2847,7 @@ def chart_grouped(df: pd.DataFrame, cat_col: str, series_cols: list,
     )
     return _alt_base(chart)
 *
-‡œùŸ 71c13535ae974e29c364c56b28627aef
+¥ÉûŸ 5fd351c21384ee23e3fc3af55b930442
 Ω
 (dq_native_app/app/streamlit/shared/db.py‰# Shared database connection and Snowflake helper functions for DQ Framework
 # Co-authored with CoCo
@@ -7133,7 +2937,7 @@ def get_tables(db, schema):
     df = session.sql(f'SHOW TABLES IN "{db}"."{schema}"').to_pandas()
     return sorted(df[df.columns[1]].tolist())
 *
-‡œùŸ af06e2be37da52ecd3e99eaef3f7f5d5
+¥ÉûŸ 498072ac4d9c499df1469972303c55d3
 Ã7
 -dq_native_app/app/streamlit/shared/helpers.pyÓ6# Shared UI helper functions for the DQ Framework Streamlit app
 # Co-authored with CoCo
@@ -7317,7 +3121,7 @@ def style_table(df: pd.DataFrame):
         sty = sty.apply(_sev, subset=["SEVERITY"])
     return sty
 *
-‡œùŸ bb94cca05c4f3b52a39300b7e00a5996
+¥ÉûŸ 9751797bf9e5f1e92ee291a8b999e35a
 ∏”
 +dq_native_app/app/streamlit/shared/style.py€“# CSS injection and font loading for the DQ Framework Streamlit app
 # Co-authored with CoCo
@@ -7690,9 +3494,3932 @@ section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover { back
 </style>
 """, unsafe_allow_html=True)
 *
-‡œùŸ ccbefa4514133b321ddaaaa355969374
-Ö1
-,dq_native_app/app/streamlit/streamlit_app.py®0# DQ Framework multi-page Streamlit app entry point
+¥ÉûŸ 8067eb77bddee951b4c2008d89c9f990
+Å
+-dq_native_app/app/streamlit/pages/__init__.py$# DQ Framework page modules package
+*
+≥ÉûŸ 4eb380277f8d5aab648f83e52303a54f
+‹«
+-dq_native_app/app/streamlit/pages/datasets.py˝∆# Datasets CRUD page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import json as json_lib
+import pandas as pd
+from shared.db import (session, FQN, get_databases, get_schemas, get_tables, get_columns,
+                       get_columns_with_types)
+from shared.helpers import empty_state, search_df, paginate, sticky_header
+
+
+def page():
+    sticky_header("Configuration &rsaquo; Datasets", "Register and manage datasets")
+
+    @st.cache_data(ttl=60)
+    def load_datasets():
+        return session.sql(
+            f"SELECT d.DATASET_ID,d.PROJECT_ID,p.PROJECT_NAME,"
+            f"d.DATASET_TYPE,d.DATASET_NAME,d.DATABASE_NAME,"
+            f"d.SCHEMA_NAME,d.TABLE_NAME,d.CREATED_BY,d.CREATED_TIMESTAMP "
+            f"FROM {FQN}.DQ_DATASET d "
+            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
+            f"ORDER BY d.CREATED_TIMESTAMP DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_projects_for_ds():
+        return session.sql(
+            f"SELECT PROJECT_ID,PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME"
+        ).to_pandas()
+
+    datasets_df = load_datasets()
+    projects_df = load_projects_for_ds()
+    proj_options = (dict(zip(projects_df["PROJECT_NAME"], projects_df["PROJECT_ID"]))
+                    if not projects_df.empty else {})
+
+    # Use session-state-driven view switching instead of st.tabs to prevent
+    # the view from resetting to the dataset list when widgets on Create rerun.
+    if "ds_view" not in st.session_state:
+        st.session_state.ds_view = "list"
+
+    col_list, col_new, col_incr, col_schema = st.columns([1, 1, 1, 1])
+    with col_list:
+        if st.button("\U0001f4cb  All Datasets", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "list" else "secondary"):
+            st.session_state.ds_view = "list"
+            st.rerun()
+    with col_new:
+        if st.button("\u2795  Create New", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "create" else "secondary"):
+            st.session_state.ds_view = "create"
+            st.rerun()
+    with col_incr:
+        if st.button("\u23f1\ufe0f  Incremental Settings", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "incremental" else "secondary"):
+            st.session_state.ds_view = "incremental"
+            st.rerun()
+    with col_schema:
+        if st.button("\U0001f9ec  Schema", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "schema" else "secondary"):
+            st.session_state.ds_view = "schema"
+            st.rerun()
+
+    st.divider()
+
+    if st.session_state.ds_view == "list":
+        if datasets_df.empty:
+            empty_state("\U0001f4e6", "No datasets yet",
+                        "Link a table or SQL query to start writing rules.")
+        else:
+            srch = st.text_input("\U0001f50d  Search datasets\u2026", label_visibility="collapsed",
+                                 key="ds_search", placeholder="Name, database, table\u2026")
+            filtered = search_df(datasets_df, srch)
+            st.caption(f"{len(filtered)} of {len(datasets_df)} datasets")
+            page_df = paginate(filtered, "datasets")
+            st.dataframe(page_df, use_container_width=True, hide_index=True,
+                column_config={
+                    "DATASET_ID":    st.column_config.NumberColumn("ID", width=55),
+                    "PROJECT_NAME":  st.column_config.TextColumn("Project", width=130),
+                    "DATASET_TYPE":  st.column_config.TextColumn("Type", width=80),
+                    "DATASET_NAME":  st.column_config.TextColumn("Name", width=160),
+                    "DATABASE_NAME": st.column_config.TextColumn("Database", width=120),
+                    "SCHEMA_NAME":   st.column_config.TextColumn("Schema", width=120),
+                    "TABLE_NAME":    st.column_config.TextColumn("Table", width=130),
+                    "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
+                        "Created", format="MMM DD, YYYY"),
+                    "PROJECT_ID":    None,
+                    "CREATED_BY":    None,
+                })
+
+    elif st.session_state.ds_view == "create":
+        if not proj_options:
+            st.warning("\u26a0\ufe0f  No projects found \u2014 create a project first.")
+        else:
+            st.markdown('<div class="card"><div class="card-title">\U0001f4e6  Dataset Details</div>',
+                        unsafe_allow_html=True)
+
+            d_project = st.selectbox("Project *", list(proj_options.keys()), key="ds_project")
+            d_type = st.selectbox(
+                "Dataset Type *", ["TABLE", "QUERY"],
+                help="TABLE = direct table \u00b7 QUERY = custom SQL. "
+                     "(Reconciliation is now a rule: add 'expect_table_row_count_to_equal_other_table'.)",
+            )
+            d_name = st.text_input("Dataset Name *", placeholder="e.g., Customer Master")
+            d_desc = st.text_area("Description", placeholder="What data does this contain?",
+                                  height=70)
+
+            d_db = d_schema_val = d_table = d_custom_sql = None
+            d_pk = []
+
+            if d_type == "TABLE":
+                st.markdown(
+                    '<div class="card-title" style="margin-top:1rem">\U0001f5c4\ufe0f  Source Location</div>',
+                    unsafe_allow_html=True)
+                c1, c2, c3 = st.columns(3)
+                with c1: d_db = st.selectbox("Database *", get_databases(), key="ds_db")
+                with c2:
+                    d_schema_val = st.selectbox("Schema *",
+                        get_schemas(d_db) if d_db else [], key="ds_schema")
+                with c3:
+                    d_table = st.selectbox("Table *",
+                        get_tables(d_db, d_schema_val) if d_db and d_schema_val else [],
+                        key="ds_table")
+                if d_db and d_schema_val and d_table:
+                    d_pk = st.multiselect("Primary Key Columns",
+                                          options=get_columns(d_db, d_schema_val, d_table),
+                                          key="ds_pk",
+                                          help="Columns that uniquely identify each row")
+
+            elif d_type == "QUERY":
+                d_custom_sql = st.text_area("Custom SQL Query *",
+                    placeholder="SELECT * FROM schema.table WHERE \u2026", height=150, key="ds_sql")
+
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            d_incr, d_incr_col, d_lookback, d_full_every = _incremental_inputs(
+                "new", d_type, d_db, d_schema_val, d_table)
+            d_policy = POLICY_OPTIONS[st.selectbox("If the source schema changes", list(POLICY_OPTIONS.keys()),
+                                                   help=POLICY_HELP, key="ds_policy")]
+
+            if st.button("\u2728  Create Dataset", use_container_width=True, type="primary"):
+                if not d_name.strip():
+                    st.error("\u274c  Dataset Name is required.")
+                elif d_type == "TABLE" and not (d_db and d_schema_val and d_table):
+                    st.error("\u274c  Database, Schema, and Table are all required.")
+                elif d_type == "QUERY" and not d_custom_sql:
+                    st.error("\u274c  Custom SQL is required.")
+                elif d_incr and not d_incr_col:
+                    st.error("\u274c  Pick the date / timestamp column for incremental checks.")
+                else:
+                    try:
+                        pid = int(proj_options[d_project])
+                        pk_json = json_lib.dumps({"primary_key": [k.upper() for k in d_pk]}) if d_pk else None
+                        nid = int(session.sql(
+                            f"SELECT COALESCE(MAX(DATASET_ID),0)+1 n FROM {FQN}.DQ_DATASET"
+                        ).to_pandas()["N"][0])
+                        ds_vals = {
+                            "DATASET_NAME": d_name.strip().upper(), "DATASET_TYPE": d_type,
+                            "DATABASE_NAME": (d_db or "").upper() or None,
+                            "SCHEMA_NAME": (d_schema_val or "").upper() or None,
+                            "TABLE_NAME": (d_table or "").upper() or None,
+                            "CUSTOM_SQL": d_custom_sql or None,
+                            "DATASET_DESCRIPTION": d_desc.strip().capitalize() or None,
+                        }
+                        # Final onboarding step: profile first; register the dataset only if profiling succeeds
+                        prof = None
+                        with st.spinner("Profiling dataset\u2026"):
+                            try:
+                                prof = json_lib.loads(session.sql(
+                                    f"CALL {FQN}.SP_DATA_PROFILER(?, 1000000, PARSE_JSON(?))",
+                                    params=[nid, json_lib.dumps(ds_vals)]).collect()[0][0])
+                            except Exception as call_err:
+                                st.error(f"\u274c  Profiling could not start \u2014 dataset not created: {call_err}")
+                        if prof is None:
+                            pass
+                        elif prof.get("status") != "SUCCESS":
+                            run_ref = prof.get("run_id") or "\u2014"
+                            st.error(f"\u274c  Profiling failed at step **{prof.get('step', 'UNKNOWN')}** \u2014 "
+                                     f"dataset not created: {prof.get('error') or prof.get('reason') or prof}"
+                                     f"  \n`run_id: {run_ref}`")
+                            if prof.get("run_id"):
+                                with st.expander("Profiler audit log for this run"):
+                                    st.dataframe(session.sql(
+                                        f"SELECT STEP, STATUS, MESSAGE, LOG_TIMESTAMP "
+                                        f"FROM {FQN}.PROFILER_AUDIT_LOGS WHERE RUN_ID = ? ORDER BY LOG_TIMESTAMP",
+                                        params=[prof["run_id"]]).to_pandas(),
+                                        use_container_width=True, hide_index=True)
+                        else:
+                            session.sql(
+                                f"INSERT INTO {FQN}.DQ_DATASET "
+                                f"(DATASET_ID,PROJECT_ID,DATASET_TYPE,DATASET_NAME,DATABASE_NAME,"
+                                f"SCHEMA_NAME,TABLE_NAME,CUSTOM_SQL,PRIMARY_KEY_COLUMNS,"
+                                f"DATASET_DESCRIPTION,IS_INCREMENTAL,INCR_DATE_COLUMN_1,INCR_LOOKBACK_MINUTES,"
+                                f"FULL_RUN_EVERY_DAYS,DRIFT_POLICY,CREATED_BY,CREATED_TIMESTAMP) "
+                                f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
+                                params=[nid, pid, d_type, ds_vals["DATASET_NAME"], ds_vals["DATABASE_NAME"],
+                                        ds_vals["SCHEMA_NAME"], ds_vals["TABLE_NAME"], ds_vals["CUSTOM_SQL"],
+                                        pk_json, ds_vals["DATASET_DESCRIPTION"],
+                                        d_incr, d_incr_col if d_incr else None,
+                                        d_lookback if d_incr else None,
+                                        (d_full_every or None) if d_incr else None, d_policy],
+                            ).collect()
+                            # Schema baseline for drift detection (V1.9.0); a failure here doesn't block creation
+                            try:
+                                session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, NULL, 'CREATED')",
+                                            params=[nid]).collect()
+                            except Exception as base_err:
+                                st.warning(f"\u26a0\ufe0f  Schema baseline not saved; the first run will create it: {base_err}")
+                            st.success(f"\u2705  Dataset **{d_name.upper()}** created \u2014 ID {nid} \u00b7 "
+                                       f"profiled {prof['columns']} columns over {prof['profiled_rows']:,} rows")
+                            load_datasets.clear()
+                            st.session_state.ds_view = "list"
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"\u274c  {e}")
+
+    elif st.session_state.ds_view == "incremental":
+        _incremental_settings(datasets_df)
+
+    elif st.session_state.ds_view == "schema":
+        _schema_drift_view(datasets_df)
+
+
+DATE_TYPES = ("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ")
+
+# DQ_DATASET.DRIFT_POLICY (V1.9.0): what a run does when a schema change breaks rules
+POLICY_OPTIONS = {"Skip affected rules (recommended)": "SKIP_BROKEN", "Warn only, run all rules": "WARN",
+                  "Block the whole run": "BLOCK"}
+POLICY_HELP = ("Checked when every run starts. Skip: rules using a dropped, renamed or retyped column are skipped "
+               "and the run is flagged SCHEMA_DRIFT; other rules still run. Warn: everything runs, the change is "
+               "logged. Block: nothing runs until the change is accepted. A changed key or incremental column "
+               "affects every rule. If the schema check itself fails, Skip and Block do not run any rule; "
+               "Warn runs them anyway.")
+
+
+def _incremental_inputs(key, ds_type, db, sch, tbl, current=None):
+    """Incremental card shared by Create New and Incremental Settings (V1.8.0).
+    Returns (enabled, date column, look-back minutes, full run every N days)."""
+    current = current or {}
+    st.markdown('<div class="card"><div class="card-title">\u23f1\ufe0f  Incremental checks</div>',
+                unsafe_allow_html=True)
+    st.caption("Row-level rules check only rows newer than the watermark (minus the look-back). "
+               "Table-level rules (row count, schema, aggregates) keep checking the whole table. "
+               "The first run always checks the whole table.")
+    enabled = st.toggle("Incremental", value=bool(current.get("IS_INCREMENTAL")), key=f"incr_on_{key}")
+    incr_col, lookback, full_every = None, 0, 0
+    if enabled:
+        current_col = current.get("INCR_DATE_COLUMN_1") or ""
+        if ds_type == "TABLE":
+            date_cols = []
+            if db and sch and tbl:
+                try:
+                    types = get_columns_with_types(db, sch, tbl)
+                    date_cols = [c for c, t in types.items() if t in DATE_TYPES]
+                except Exception:
+                    date_cols = []
+            if current_col and current_col not in date_cols:
+                date_cols.insert(0, current_col)
+            if not (db and sch and tbl):
+                st.caption("Pick the source table first.")
+            elif not date_cols:
+                st.warning("\u26a0\ufe0f  This table has no DATE or TIMESTAMP column, so it can't be checked incrementally.")
+            else:
+                incr_col = st.selectbox("Date / timestamp column *", date_cols,
+                                        index=date_cols.index(current_col) if current_col in date_cols else 0,
+                                        key=f"incr_col_{key}",
+                                        help="Must increase as rows are loaded or updated, e.g. UPDATED_AT or LOAD_TS.")
+        else:
+            incr_col = st.text_input("Date / timestamp column of the query result *", value=current_col,
+                                     key=f"incr_col_{key}").strip() or None
+        c1, c2 = st.columns(2)
+        with c1:
+            lookback = st.number_input("Look-back (minutes)", min_value=0, step=60,
+                                       value=int(current.get("INCR_LOOKBACK_MINUTES") or 0), key=f"incr_lb_{key}",
+                                       help="Re-check this much before the watermark to catch late-arriving rows.")
+        with c2:
+            full_every = st.number_input("Force a full run every N days (0 = never)", min_value=0, step=1,
+                                         value=int(current.get("FULL_RUN_EVERY_DAYS") or 0), key=f"incr_full_{key}")
+    st.markdown('</div>', unsafe_allow_html=True)
+    return enabled, incr_col, int(lookback), int(full_every)
+
+
+def _incremental_settings(datasets_df):
+    """Incremental settings for an existing dataset, plus its watermark (V1.8.0)."""
+    if datasets_df.empty:
+        empty_state("\u23f1\ufe0f", "No datasets yet", "Create a dataset first.")
+        return
+    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
+    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="incr_ds")]
+    ds = session.sql(
+        f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, IS_INCREMENTAL, INCR_DATE_COLUMN_1, "
+        f"INCR_LOOKBACK_MINUTES, FULL_RUN_EVERY_DAYS FROM {FQN}.DQ_DATASET WHERE DATASET_ID = ?",
+        params=[ds_id]).collect()[0].as_dict()
+    wm = session.sql(
+        f"SELECT INCR_COLUMN, WATERMARK_VALUE, LAST_RUN_ID, LAST_RUN_MODE, LAST_FULL_RUN_AT, UPDATED_AT "
+        f"FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).to_pandas()
+
+    st.caption("Change incremental settings of an existing dataset. New datasets set this on Create New.")
+    enabled, incr_col, lookback, full_every = _incremental_inputs(
+        str(ds_id), ds["DATASET_TYPE"], ds["DATABASE_NAME"], ds["SCHEMA_NAME"], ds["TABLE_NAME"], ds)
+
+    if st.button("\U0001f4be  Save incremental settings", type="primary", use_container_width=True):
+        if enabled and not incr_col:
+            st.error("\u274c  Pick the date / timestamp column.")
+        else:
+            session.sql(
+                f"UPDATE {FQN}.DQ_DATASET SET IS_INCREMENTAL = ?, INCR_DATE_COLUMN_1 = ?, "
+                f"INCR_LOOKBACK_MINUTES = ?, FULL_RUN_EVERY_DAYS = ? WHERE DATASET_ID = ?",
+                params=[enabled, incr_col,
+                        int(lookback), int(full_every) or None, ds_id]).collect()
+            st.success("\u2705  Saved. The next run with no watermark checks the whole table and sets it.")
+
+    st.markdown("**Watermark**")
+    if wm.empty or wm["WATERMARK_VALUE"].isna().all():
+        st.caption("No watermark yet \u2014 the first run will check the whole table and set it.")
+    else:
+        st.dataframe(wm, use_container_width=True, hide_index=True)
+        confirm = st.checkbox("I understand the next run will re-check the whole table", key=f"incr_rst_ok_{ds_id}")
+        if st.button("\u267b\ufe0f  Reset watermark", disabled=not confirm):
+            session.sql(f"DELETE FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).collect()
+            st.success("\u2705  Watermark reset.")
+            st.rerun()
+
+
+def _schema_drift_view(datasets_df):
+    """Baseline vs live schema, drift policy, accept-new-schema with rule fix-up, drift history (V1.9.0)."""
+    if datasets_df.empty:
+        empty_state("\U0001f9ec", "No datasets yet", "Create a dataset first.")
+        return
+    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
+    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="drift_ds")]
+    try:
+        res = json_lib.loads(session.sql(f"CALL {FQN}.SP_CHECK_SCHEMA_DRIFT(?, FALSE, 'PREFLIGHT', NULL)",
+                                         params=[ds_id]).collect()[0][0])
+    except Exception as e:
+        st.error(f"\u274c  Schema check failed: {e}")
+        return
+    status, changes = res.get("status"), res.get("changes") or []
+    if status == "BREAKING":
+        st.error(f"\U0001f6a8  Breaking schema change \u2014 rules affected: {res.get('broken_rule_ids') or 'all'}. "
+                 f"Policy: **{res.get('policy')}**.")
+    elif status == "INFO":
+        st.warning("\u26a0\ufe0f  The schema changed, but no rule depends on the changed columns. "
+                   "If auto-accept is on, the next run or scan makes it the new baseline.")
+    elif status == "BASELINE_CREATED":
+        st.info("\u2139\ufe0f  No baseline existed \u2014 the current schema was saved as the baseline.")
+    elif status == "CHECK_FAILED":
+        st.error(f"\u274c  The schema check failed: {res.get('error')}. Runs are blocked until it works again "
+                 f"(policy WARN runs the rules anyway).")
+    else:
+        st.success("\u2705  No schema drift: the source matches the baseline.")
+
+    if changes:
+        st.dataframe(pd.DataFrame([{
+            "Change": c.get("change_type"), "Column": c.get("column_name"), "New name": c.get("new_column_name"),
+            "Old type": c.get("old_type"), "New type": c.get("new_type"), "Severity": c.get("severity"),
+            "Rules affected": ", ".join(str(x) for x in c.get("affected_rule_ids") or []),
+            "Also affects": ", ".join(c.get("affects") or []), "Detail": c.get("detail")} for c in changes]),
+            use_container_width=True, hide_index=True)
+
+    cur = session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P, COALESCE(AUTO_ACCEPT_INFO_DRIFT, TRUE) AS A "
+                      f"FROM {FQN}.DQ_DATASET WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]
+    cur_policy = cur["P"]
+    p1, p2 = st.columns([3, 1])
+    with p1:
+        new_policy = POLICY_OPTIONS[st.selectbox(
+            "If the source schema changes", list(POLICY_OPTIONS.keys()), help=POLICY_HELP, key=f"drift_pol_{ds_id}",
+            index=list(POLICY_OPTIONS.values()).index(cur_policy) if cur_policy in POLICY_OPTIONS.values() else 0)]
+        new_auto = st.toggle(
+            "Auto-accept changes that affect no rule", value=bool(cur["A"]), key=f"drift_auto_{ds_id}",
+            help="When a run or the daily scan finds only INFO changes (e.g. a new column), the current schema "
+                 "becomes the baseline and the changes are closed as accepted by AUTO_INFO.")
+    with p2:
+        st.write("")
+        if st.button("Save policy", key=f"drift_pol_save_{ds_id}", use_container_width=True):
+            session.sql(f"UPDATE {FQN}.DQ_DATASET SET DRIFT_POLICY = ?, AUTO_ACCEPT_INFO_DRIFT = ? WHERE DATASET_ID = ?",
+                        params=[new_policy, new_auto, ds_id]).collect()
+            st.success("\u2705  Policy saved.")
+
+    if changes and status != "CHECK_FAILED":
+        st.markdown("**Accept the new schema**")
+        st.caption("Makes the current source schema the baseline and closes the open changes. "
+                   "Optionally point rules, key columns and the incremental column at renamed columns.")
+        live_names = [c["name"] for c in res.get("live_columns") or []]
+        col_map = {}
+        for c in changes:
+            if c.get("change_type") == "RENAMED":
+                col_map[c["column_name"]] = st.text_input(
+                    f"Rules on {c['column_name']} should now use", value=c.get("new_column_name") or "",
+                    key=f"drift_map_{ds_id}_{c['column_name']}")
+            elif c.get("change_type") == "DROPPED" and (c.get("affected_rule_ids") or c.get("affects")):
+                pick = st.selectbox(f"Replacement for dropped column {c['column_name']}",
+                                    ["(no replacement)"] + live_names, key=f"drift_map_{ds_id}_{c['column_name']}")
+                if pick != "(no replacement)":
+                    col_map[c["column_name"]] = pick
+        col_map = {k: v.strip() for k, v in col_map.items() if v and v.strip()}
+        ok = st.checkbox("I reviewed the changes above", key=f"drift_ok_{ds_id}")
+        if st.button("\u2705  Accept new schema", type="primary", disabled=not ok, key=f"drift_accept_{ds_id}"):
+            out = json_lib.loads(session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, ?, 'ACCEPTED')",
+                                             params=[ds_id, json_lib.dumps(col_map) if col_map else None]
+                                             ).collect()[0][0])
+            if out.get("status") == "BASELINE_ACCEPTED":
+                st.success(f"\u2705  Baseline updated ({out.get('columns')} columns). "
+                           f"Rules updated: {out.get('rules_updated') or 'none'}.")
+            else:
+                st.error(f"\u274c  {out.get('error') or out}")
+
+    with st.expander("Baseline vs current columns"):
+        base = session.sql(f"SELECT ORDINAL_POSITION AS POS, COLUMN_NAME, DATA_TYPE, BASELINE_SOURCE, CAPTURED_AT "
+                           f"FROM {FQN}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION",
+                           params=[ds_id]).to_pandas()
+        b1, b2 = st.columns(2)
+        with b1:
+            st.caption("Baseline")
+            st.dataframe(base, use_container_width=True, hide_index=True)
+        with b2:
+            st.caption("Current source")
+            st.dataframe(pd.DataFrame(res.get("live_columns") or []), use_container_width=True, hide_index=True)
+    with st.expander("Drift history"):
+        st.dataframe(session.sql(
+            f"SELECT DRIFT_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME, OLD_TYPE, NEW_TYPE, SEVERITY, STATUS, "
+            f"FIRST_SEEN_AT, LAST_SEEN_AT, SEEN_COUNT, ALERTED_AT, RESOLVED_BY, RESOLVED_AT FROM {FQN}.DQ_SCHEMA_DRIFT_LOG "
+            f"WHERE DATASET_ID = ? ORDER BY DRIFT_ID DESC LIMIT 100", params=[ds_id]).to_pandas(),
+            use_container_width=True, hide_index=True)
+*
+≥ÉûŸ 4a5ad3788b939c4ed309ab1524222239
+˙¿
+app/pages/rules.py∂¿# Rule configuration page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import json as json_lib
+from shared.db import (session, FQN, get_databases, get_schemas, get_tables,
+                       get_columns, get_columns_with_types, filter_cols_by_type)
+from shared.helpers import (empty_state, search_df, paginate, style_table,
+                            render_stepper, sticky_header)
+from pages.recommend import render_recommend_tab
+from pages.reuse import render_reuse_tab
+
+
+# Incremental scope (V1.8.0). DEFAULT: row-level rules check new rows, table-level rules the whole table.
+SCOPE_OPTIONS = {"Default (by rule type)": "DEFAULT", "New rows only": "INCREMENTAL",
+                 "New rows vs whole table": "NEW_VS_ALL", "Whole table": "FULL"}
+SCOPE_HELP = ("Used when the dataset runs incrementally. Default: row-level rules check only new rows; "
+              "row count, aggregates and freshness check the whole table; uniqueness checks new rows vs whole "
+              "table (keys of the new rows are counted across the whole table, so a new row duplicating an old "
+              "one fails; duplicates among old rows only are reported by full runs). Schema checks and "
+              "reconciliation always use the whole table. 'New rows vs whole table' applies to uniqueness "
+              "checks; other rules treat it as 'New rows only'.")
+
+
+def _safe_columns(db, sch, tbl):
+    """Column list for a table, or [] with a warning if it doesn't exist / isn't accessible."""
+    try:
+        return get_columns(db, sch, tbl)
+    except Exception as e:
+        st.warning(f"Table {db}.{sch}.{tbl} is not accessible: {str(e).splitlines()[0][:200]}")
+        return []
+
+
+def page():
+    sticky_header("Configuration &rsaquo; Rules", "Configure DQ rule checks")
+
+    @st.cache_data(ttl=60)
+    def load_datasets_for_rules():
+        return session.sql(
+            f"SELECT d.DATASET_ID,d.DATASET_NAME,d.DATABASE_NAME,d.SCHEMA_NAME,"
+            f"d.TABLE_NAME,d.DATASET_TYPE,COALESCE(p.PROJECT_NAME,'\u2014') AS PROJECT_NAME,"
+            f"COALESCE(d.IS_INCREMENTAL, FALSE) AS IS_INCREMENTAL,d.INCR_DATE_COLUMN_1 "
+            f"FROM {FQN}.DQ_DATASET d "
+            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
+            f"ORDER BY d.DATASET_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_expectations():
+        return session.sql(
+            f"SELECT EXPECTATION_ID,VALIDATION_NAME,DESCRIPTION,DIMENSION,"
+            f"CHECK_TYPE,CHECK_LEVEL,EXPECTED_DATATYPE "
+            f"FROM {FQN}.DQ_EXPECTATION_MASTER WHERE IS_ACTIVE='Y' ORDER BY VALIDATION_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_exp_args(eid):
+        return session.sql(
+            f"SELECT ARGUMENT_NAME,ARGUMENT_TYPE,ARGUMENT_DESC,IS_MANDATORY,"
+            f"DEFAULT_VALUE,HELP_TEXT FROM {FQN}.DQ_EXPECTATION_ARGUMENTS "
+            f"WHERE EXPECTATION_ID=?", params=[int(eid)]
+        ).to_pandas()
+
+    @st.cache_data(ttl=30)
+    def load_rules(dsid):
+        return session.sql(
+            f"SELECT RULE_CONFIG_ID,EXPECTATION_NAME,COLUMN_NAME,KWARGS,"
+            f"DIMENSION,SEVERITY,IS_ACTIVE,COALESCE(INCR_SCOPE,'DEFAULT') AS INCR_SCOPE FROM {FQN}.DQ_RULE_CONFIG "
+            f"WHERE DATASET_ID=? ORDER BY RULE_CONFIG_ID", params=[int(dsid)]
+        ).to_pandas()
+
+    ds_df = load_datasets_for_rules()
+    if ds_df.empty:
+        empty_state("\U0001f4e6", "No datasets found", "Create a dataset before configuring rules.")
+        return
+
+    ds_opts = dict(zip(ds_df["DATASET_NAME"], ds_df["DATASET_ID"]))
+    r_dataset = st.selectbox("Dataset", list(ds_opts.keys()),
+                             help="Select a dataset to view or add rules")
+    ds_id = int(ds_opts[r_dataset])
+    ds_row = ds_df[ds_df["DATASET_ID"] == ds_id].iloc[0]
+
+    rule_count = int(session.sql(
+        f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=?",
+        params=[ds_id]).to_pandas()["C"][0])
+    render_stepper(ds_row["PROJECT_NAME"], r_dataset, rule_count)
+
+    tab_view, tab_add, tab_rec, tab_reuse = st.tabs(["\U0001f4cb  Existing Rules", "\u2795  Add Rule",
+                                                     "\u2728  Recommend", "\u267b\ufe0f  Reuse rules"])
+
+    with tab_rec:
+        render_recommend_tab(ds_id, r_dataset, on_change=load_rules.clear)
+
+    with tab_reuse:
+        render_reuse_tab(ds_id, r_dataset, on_change=load_rules.clear)
+
+    with tab_view:
+        rules_df = load_rules(ds_id)
+        if rules_df.empty:
+            empty_state("\u2705", "No rules yet",
+                        f"Dataset \u201c{r_dataset}\u201d has no validation rules configured.",
+                        "\u2192  Open the \u2018\u2795  Add Rule\u2019 tab above to create your first rule.")
+        else:
+            bar_l, bar_r = st.columns([5, 1])
+            with bar_l:
+                srch_r = st.text_input("\U0001f50d  Search rules\u2026",
+                                       label_visibility="collapsed", key="r_search")
+            with bar_r:
+                with st.popover("\u2699\ufe0f  Filters", use_container_width=True):
+                    fs = st.multiselect("Severity", ["CRITICAL", "HIGH", "MEDIUM", "LOW"], key="rf_sev")
+                    fx = st.multiselect("Status", ["Active", "Inactive"], key="rf_stat")
+                    fd = st.multiselect("Dimension", sorted(rules_df["DIMENSION"].dropna().unique()), key="rf_dim")
+                    fc = st.multiselect("Column", sorted(rules_df["COLUMN_NAME"].dropna().unique()), key="rf_col")
+
+            disp = rules_df.copy()
+            if fs: disp = disp[disp["SEVERITY"].isin(fs)]
+            if fx: disp = disp[disp["IS_ACTIVE"].isin(
+                [{"Active": True, "Inactive": False}[s] for s in fx])]
+            if fd: disp = disp[disp["DIMENSION"].isin(fd)]
+            if fc: disp = disp[disp["COLUMN_NAME"].isin(fc)]
+            disp = search_df(disp, srch_r)
+            st.caption(f"{len(disp)} of {len(rules_df)} rules")
+            page_df = paginate(disp, "rules")
+            st.dataframe(style_table(page_df), use_container_width=True, hide_index=True,
+                column_config={
+                    "RULE_CONFIG_ID":   st.column_config.NumberColumn("ID", width=55),
+                    "EXPECTATION_NAME": st.column_config.TextColumn("Expectation", width=200),
+                    "COLUMN_NAME":      st.column_config.TextColumn("Column", width=130),
+                    "DIMENSION":        st.column_config.TextColumn("Dimension", width=120),
+                    "SEVERITY":         st.column_config.TextColumn("Severity", width=90),
+                    "IS_ACTIVE":        st.column_config.CheckboxColumn("Active", width=65),
+                    "KWARGS":           st.column_config.TextColumn("Config", width=200),
+                    "INCR_SCOPE":       (st.column_config.TextColumn("Scope", width=95)
+                                         if bool(ds_row["IS_INCREMENTAL"]) else None),
+                })
+            if bool(ds_row["IS_INCREMENTAL"]):
+                with st.expander("\u23f1\ufe0f  Incremental scope per rule"):
+                    st.caption(SCOPE_HELP)
+                    e1, e2, e3 = st.columns([2, 2, 1])
+                    with e1:
+                        sc_rule = st.selectbox("Rule", rules_df["RULE_CONFIG_ID"].tolist(), key="sc_rule",
+                            format_func=lambda i: f"{i} \u00b7 " + str(rules_df.loc[
+                                rules_df["RULE_CONFIG_ID"] == i, "EXPECTATION_NAME"].iloc[0]))
+                    with e2:
+                        cur = rules_df.loc[rules_df["RULE_CONFIG_ID"] == sc_rule, "INCR_SCOPE"].iloc[0]
+                        sc_val = st.selectbox("Scope", list(SCOPE_OPTIONS.keys()), key="sc_val",
+                            index=list(SCOPE_OPTIONS.values()).index(cur) if cur in SCOPE_OPTIONS.values() else 0)
+                    with e3:
+                        st.write("")
+                        if st.button("Save", key="sc_save", use_container_width=True):
+                            session.sql(f"UPDATE {FQN}.DQ_RULE_CONFIG SET INCR_SCOPE = ? WHERE RULE_CONFIG_ID = ?",
+                                        params=[SCOPE_OPTIONS[sc_val], int(sc_rule)]).collect()
+                            load_rules.clear()
+                            st.rerun()
+
+    with tab_add:
+        exp_df = load_expectations()
+        if exp_df.empty:
+            st.warning("\u26a0\ufe0f  No active expectations found \u2014 contact administrator.")
+            return
+
+        st.markdown('<div class="card"><div class="card-title">\U0001f3af  Choose Expectation</div>',
+                    unsafe_allow_html=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            dims = sorted(exp_df["DIMENSION"].dropna().unique().tolist())
+            r_dim = st.selectbox("Quality Dimension *", dims)
+        with c2:
+            fexp = exp_df[exp_df["DIMENSION"] == r_dim]
+            exp_opts = dict(zip(fexp["VALIDATION_NAME"], fexp["EXPECTATION_ID"]))
+            r_exp = st.selectbox("Expectation *", list(exp_opts.keys()))
+
+        eid = int(exp_opts[r_exp])
+        exp_row = fexp[fexp["EXPECTATION_ID"] == eid].iloc[0]
+        if exp_row["DESCRIPTION"]:
+            st.info(f"\U0001f4d6  {exp_row['DESCRIPTION']}")
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        st.markdown('<div class="card"><div class="card-title">\u2699\ufe0f  Arguments</div>',
+                    unsafe_allow_html=True)
+        args_df = load_exp_args(eid)
+        col_list = []
+        if (ds_row["DATASET_TYPE"] == "TABLE"
+                and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"]):
+            try:
+                col_type_map = get_columns_with_types(
+                    ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
+            except Exception as e:
+                st.warning(f"Source table {ds_row['DATABASE_NAME']}.{ds_row['SCHEMA_NAME']}."
+                           f"{ds_row['TABLE_NAME']} is not accessible, so its columns can't be listed: "
+                           f"{str(e).splitlines()[0][:200]}")
+                col_type_map = {}
+            col_list = filter_cols_by_type(
+                col_type_map, exp_row.get("EXPECTED_DATATYPE", "ALL"))
+
+        kwargs_dict = {}
+        RECON_EXP = "expect_table_row_count_to_equal_other_table"
+        SRCFILE_EXP = "expect_table_row_count_to_equal_source_file"
+
+        if r_exp == RECON_EXP:
+            _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset)
+        elif r_exp == SRCFILE_EXP:
+            _render_srcfile_args(kwargs_dict, ds_row, r_dataset)
+        elif not args_df.empty:
+            _render_generic_args(args_df, kwargs_dict, col_list, ds_df, r_dataset)
+        else:
+            st.caption("No arguments required for this expectation.")
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        st.markdown('<div class="card"><div class="card-title">\U0001f3f7\ufe0f  Rule Settings</div>',
+                    unsafe_allow_html=True)
+        s1, s2 = st.columns(2)
+        with s1: r_sev = st.selectbox("Severity *", ["CRITICAL", "HIGH", "MEDIUM", "LOW"])
+        with s2: r_act = st.checkbox("Enable Immediately", value=True)
+        r_scope = "DEFAULT"
+        if bool(ds_row["IS_INCREMENTAL"]):
+            r_scope = SCOPE_OPTIONS[st.selectbox("Incremental scope", list(SCOPE_OPTIONS.keys()),
+                                                 help=SCOPE_HELP, key="r_scope")]
+        r_desc = st.text_area("Rule Description",
+                              placeholder="Why this validation matters\u2026", height=80)
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        if st.button("\u2728  Create Rule", use_container_width=True, type="primary"):
+            if r_exp == RECON_EXP:
+                missing = ["SOURCE_TABLE"] if not kwargs_dict.get("source_table") else []
+                if kwargs_dict.get("scd_type") in (1, 2) and not kwargs_dict.get("partition_keys"):
+                    missing.append("BUSINESS / PARTITION KEYS")
+            else:
+                missing = ([r["ARGUMENT_NAME"].upper()
+                            for _, r in args_df.iterrows()
+                            if r["IS_MANDATORY"] and not kwargs_dict.get(r["ARGUMENT_NAME"])]
+                           if not args_df.empty else [])
+            if missing:
+                st.error(f"\u274c  Missing required arguments: {', '.join(missing)}")
+            else:
+                try:
+                    kw_json = json_lib.dumps(kwargs_dict) if kwargs_dict else None
+                    col_name = (kwargs_dict.get("column")
+                                or kwargs_dict.get("column_name")
+                                or kwargs_dict.get("COLUMN"))
+                    if not col_name:
+                        parts = [v for k, v in kwargs_dict.items()
+                                 if k.lower() in ("column_a", "column_b") and v]
+                        col_name = ",".join(parts) if parts else None
+                    nid = int(session.sql(
+                        f"SELECT COALESCE(MAX(RULE_CONFIG_ID),0)+1 n "
+                        f"FROM {FQN}.DQ_RULE_CONFIG"
+                    ).to_pandas()["N"][0])
+                    session.sql(
+                        f"INSERT INTO {FQN}.DQ_RULE_CONFIG "
+                        f"(RULE_CONFIG_ID,EXPECTATION_ID,DATASET_ID,EXPECTATION_NAME,"
+                        f"EXPECTATION_TYPE,CHECK_TYPE,KWARGS,DIMENSION,COLUMN_NAME,"
+                        f"RULE_DESCRIPTION,SEVERITY,IS_ACTIVE,INCR_SCOPE,CREATED_BY,CREATED_TIMESTAMP) "
+                        f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
+                        params=[nid, eid, ds_id, r_exp.upper(),
+                                str(exp_row["CHECK_TYPE"]).upper(),
+                                str(exp_row["CHECK_TYPE"]).upper(),
+                                kw_json, r_dim.upper(),
+                                col_name.upper() if col_name else None,
+                                r_desc.strip().capitalize() or None,
+                                r_sev.upper(), r_act,
+                                None if r_scope == "DEFAULT" else r_scope],
+                    ).collect()
+                    st.success(f"\u2705  Rule **{r_exp.upper()}** created \u2014 ID {nid}")
+                    load_rules.clear()
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"\u274c  {e}")
+
+
+def _render_recon_args(kwargs_dict, ds_row, col_list, r_dataset):
+    st.caption(f"\U0001f3af  Target (validated) = **{r_dataset}** \u00b7 pick the SOURCE table below.")
+    sc1, sc2, sc3 = st.columns(3)
+    with sc1:
+        s_db = st.selectbox("Source Database *", get_databases(), key="rc_sdb")
+    with sc2:
+        s_sch = st.selectbox("Source Schema *",
+                             get_schemas(s_db) if s_db else [], key="rc_ssch")
+    with sc3:
+        src_tbls = get_tables(s_db, s_sch) if s_db and s_sch else []
+        if s_db == ds_row["DATABASE_NAME"] and s_sch == ds_row["SCHEMA_NAME"]:
+            src_tbls = [t for t in src_tbls if t != ds_row["TABLE_NAME"]]
+        s_tbl = st.selectbox("Source Table *", src_tbls, key="rc_stbl")
+    kwargs_dict["source_database"] = (s_db or "").upper() or None
+    kwargs_dict["source_schema"] = (s_sch or "").upper() or None
+    kwargs_dict["source_table"] = (s_tbl or "").upper() or None
+    TYPE_OPTS = {
+        "Simple count": (0, "Total rows in source must equal total rows in target. No keys or dates used."),
+        "SCD Type 1": (1, "Target overwrites changes in place. Source is de-duplicated on business keys, then counts are compared."),
+        "SCD Type 2": (2, "Target keeps history with an active flag. Active and inactive counts are checked separately."),
+    }
+    rc_mode = st.radio("1. How does the target table store data?", list(TYPE_OPTS),
+                       index=2, horizontal=True, key="rc_mode")
+    scd, type_help = TYPE_OPTS[rc_mode]
+    st.caption(type_help)
+    kwargs_dict["scd_type"] = scd
+
+    if scd in (1, 2):
+        SCOPE_OPTS = {
+            "Latest load": ("latest_load", "Compares only the most recent load on each side, "
+                                           "matching rows on business keys. Recommended."),
+            "All rows": ("full", "Compares the complete tables every run (counts only). "
+                                 "For SCD Type 2 only the active count is checked."),
+        }
+        scope = st.radio("2. Which rows should be compared?", list(SCOPE_OPTS),
+                         horizontal=True, key="rc_recon_mode")
+        kwargs_dict["recon_mode"], scope_help = SCOPE_OPTS[scope]
+        st.caption(scope_help)
+    else:
+        kwargs_dict["recon_mode"] = "full"
+    kwargs_dict["data_source"] = (st.text_input(
+        "Data Source label", value="MDM", key="rc_dsrc",
+        help="Shown as DATA_SOURCE in recon results (e.g. MDM)") or "").strip().upper() or None
+    if scd in (1, 2):
+        if col_list:
+            pkeys = st.multiselect("Business / Partition Keys *", col_list, key="rc_pk")
+            kwargs_dict["partition_keys"] = [k.upper() for k in pkeys]
+        else:
+            pk_txt = st.text_input("Business / Partition Keys * (comma-separated)", key="rc_pk_txt")
+            kwargs_dict["partition_keys"] = [k.strip().upper() for k in pk_txt.split(",") if k.strip()]
+        src_cols = _safe_columns(s_db, s_sch, s_tbl) if (s_db and s_sch and s_tbl) else []
+        tgt_cols = (_safe_columns(ds_row["DATABASE_NAME"], ds_row["SCHEMA_NAME"], ds_row["TABLE_NAME"])
+                    if ds_row["DATASET_TYPE"] == "TABLE"
+                    and ds_row["DATABASE_NAME"] and ds_row["TABLE_NAME"] else [])
+
+        def _date_idx(cols, default):
+            return cols.index(default) if default in cols else 0
+
+        d1, d2 = st.columns(2)
+        with d1:
+            if src_cols:
+                kwargs_dict["core_insert_date_col"] = st.selectbox(
+                    "Source Date Col", src_cols,
+                    index=_date_idx(src_cols, "INSERT_DATE_TIME"), key="rc_cdate").upper()
+            else:
+                kwargs_dict["core_insert_date_col"] = (st.text_input(
+                    "Source Date Col", value="INSERT_DATE_TIME", key="rc_cdate") or "INSERT_DATE_TIME").upper()
+        with d2:
+            if tgt_cols:
+                kwargs_dict["conformed_update_date_col"] = st.selectbox(
+                    "Comparison Date Col", tgt_cols,
+                    index=_date_idx(tgt_cols, "UPDATE_DATE_TIME"), key="rc_udate").upper()
+            else:
+                kwargs_dict["conformed_update_date_col"] = (st.text_input(
+                    "Comparison Date Col", value="UPDATE_DATE_TIME", key="rc_udate") or "UPDATE_DATE_TIME").upper()
+        if scd == 2:
+            f1, f2, f3 = st.columns(3)
+            with f1:
+                kwargs_dict["active_flag_col"] = (st.text_input(
+                    "Active Flag Col", value="IS_ACTIVE", key="rc_flagc") or "IS_ACTIVE").upper()
+            with f2:
+                kwargs_dict["active_value"] = st.text_input("Active Value", value="Y", key="rc_av") or "Y"
+            with f3:
+                kwargs_dict["inactive_value"] = st.text_input("Inactive Value", value="N", key="rc_iv") or "N"
+
+
+def _render_srcfile_args(kwargs_dict, ds_row, r_dataset):
+    st.caption(f"\U0001f3af  Validates CORE table **{r_dataset}** against source-file counts "
+               f"recorded in an audit-control table.")
+    DEF_DB, DEF_SCH, DEF_TBL = "PRISM_META_PROD", "META", "AUDIT_CONTROL"
+
+    def _sel_idx(opts, default):
+        return opts.index(default) if default in opts else 0
+
+    dbs = get_databases()
+    a1, a2, a3 = st.columns(3)
+    with a1:
+        a_db = st.selectbox("Audit Database", dbs, index=_sel_idx(dbs, DEF_DB), key="sf_db")
+    with a2:
+        a_schs = get_schemas(a_db) if a_db else []
+        a_sch = st.selectbox("Audit Schema", a_schs, index=_sel_idx(a_schs, DEF_SCH), key="sf_sch")
+    with a3:
+        a_tbls = get_tables(a_db, a_sch) if a_db and a_sch else []
+        a_tbl = st.selectbox("Audit Table", a_tbls, index=_sel_idx(a_tbls, DEF_TBL), key="sf_tbl")
+    if a_db and a_sch and a_tbl:
+        kwargs_dict["audit_control_table"] = f"{a_db}.{a_sch}.{a_tbl}".upper()
+
+    a_cols = _safe_columns(a_db, a_sch, a_tbl) if (a_db and a_sch and a_tbl) else []
+    cc1, cc2 = st.columns(2)
+    with cc1:
+        if a_cols:
+            kwargs_dict["source_count_col"] = st.selectbox(
+                "Source Count Column", a_cols,
+                index=_sel_idx(a_cols, "NUMBER_OF_RECORDS_SOURCE"), key="sf_srccol").upper()
+        else:
+            kwargs_dict["source_count_col"] = (st.text_input(
+                "Source Count Column", value="NUMBER_OF_RECORDS_SOURCE",
+                key="sf_srccol") or "NUMBER_OF_RECORDS_SOURCE").upper()
+    with cc2:
+        if a_cols:
+            kwargs_dict["target_count_col"] = st.selectbox(
+                "Target (CORE) Count Column", a_cols,
+                index=_sel_idx(a_cols, "NUMBER_OF_RECORDS_TARGET"), key="sf_tgtcol").upper()
+        else:
+            kwargs_dict["target_count_col"] = (st.text_input(
+                "Target (CORE) Count Column", value="NUMBER_OF_RECORDS_TARGET",
+                key="sf_tgtcol") or "NUMBER_OF_RECORDS_TARGET").upper()
+
+
+def _render_generic_args(args_df, kwargs_dict, col_list, ds_df, r_dataset):
+    arg_rows = list(args_df.iterrows())
+    for i in range(0, len(arg_rows), 2):
+        cols = st.columns(2)
+        for j, col_ctx in enumerate(cols):
+            if i + j >= len(arg_rows):
+                break
+            _, arg = arg_rows[i + j]
+            aname = arg["ARGUMENT_NAME"]
+            atype = str(arg["ARGUMENT_TYPE"] or "str").lower()
+            mand = arg["IS_MANDATORY"]
+            defv = str(arg["DEFAULT_VALUE"] or "").strip()
+            help_t = str(arg["HELP_TEXT"] or "").strip()
+            desc = str(arg["ARGUMENT_DESC"] or "").strip()
+            label = f"{aname.upper()} {'*' if mand else ''}"
+            is_col = aname.lower() in ("column", "column_a", "column_b") and col_list
+            is_cols = aname.lower() in ("column_set", "column_list", "columns") and col_list
+            is_bool = "bool" in atype
+            is_num = any(t in atype for t in ("int", "float", "number", "comparable"))
+            is_pct = "mostly" in aname.lower()
+            is_list = any(t in atype for t in ("list", "set"))
+            is_other_ds = aname.lower() == "other_dataset_name"
+            with col_ctx:
+                if is_other_ds:
+                    other_opts = [n for n in ds_df["DATASET_NAME"].tolist() if n != r_dataset]
+                    v = st.selectbox(label, [""] + other_opts, key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v or None
+                elif is_cols:
+                    v = st.multiselect(label, col_list, key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v or None
+                elif is_col:
+                    v = st.selectbox(label, [""] + col_list, key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v or None
+                elif is_bool:
+                    v = st.selectbox(label, ["TRUE", "FALSE"],
+                                     index=0 if defv.lower() in ("true", "1") else 1,
+                                     key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v == "TRUE"
+                elif is_pct:
+                    v = st.number_input(label, 0.0, 1.0,
+                                        float(defv) if defv else 1.0,
+                                        step=0.01, format="%.2f",
+                                        key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v
+                elif is_num:
+                    v = st.number_input(label, value=float(defv) if defv else 0.0,
+                                        key=f"a_{aname}", help=desc)
+                    kwargs_dict[aname] = v
+                elif is_list:
+                    v = st.text_input(label, value=defv, key=f"a_{aname}",
+                                      help=desc, placeholder=help_t or "Comma-separated values")
+                    kwargs_dict[aname] = (
+                        "[" + ",".join(f"'{x.strip()}'" for x in v.split(",") if x.strip()) + "]"
+                        if v else None
+                    )
+                else:
+                    v = st.text_input(label, value=defv, key=f"a_{aname}",
+                                      help=desc, placeholder=help_t)
+                    kwargs_dict[aname] = v or None
+*
+”ÇûŸ a6a05ada44306ac3c190cc078cc27ba2
+¿°
+app/pages/jobs.py˝†# Execution/Jobs page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import html
+import json as json_lib
+import pandas as pd
+from shared.db import session, FQN
+from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header, SEV_CSS
+
+# Passed as P_MODE (V1.8.0). Only affects datasets marked incremental.
+RUN_MODES = {"Auto": "AUTO", "Full (ignore watermark)": "FULL", "Incremental": "INCREMENTAL"}
+RUN_MODE_HELP = ("Auto: incremental when the dataset has a watermark and no periodic full run is due. "
+                 "Full: checks the whole table and resets the watermark to its latest value. "
+                 "Incremental: new rows only, even if a periodic full run is due.")
+
+
+def page():
+    sticky_header("Execution &rsaquo; Jobs", "Run DQ checks")
+    flush_toast()
+
+    @st.cache_data(ttl=60)
+    def load_exec_datasets():
+        return session.sql(
+            f"SELECT DATASET_ID,DATASET_NAME,DATABASE_NAME,SCHEMA_NAME,TABLE_NAME,"
+            f"COALESCE(IS_INCREMENTAL, FALSE) AS IS_INCREMENTAL "
+            f"FROM {FQN}.DQ_DATASET ORDER BY DATASET_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=30)
+    def rule_counts(dsid):
+        total = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=?",
+            params=[dsid]).to_pandas()["C"][0])
+        active = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID=? AND IS_ACTIVE=TRUE",
+            params=[dsid]).to_pandas()["C"][0])
+        sev_df = session.sql(
+            f"SELECT SEVERITY,COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG "
+            f"WHERE DATASET_ID=? AND IS_ACTIVE=TRUE GROUP BY SEVERITY",
+            params=[dsid]).to_pandas()
+        return total, active, sev_df
+
+    @st.cache_data(ttl=30)
+    def run_history(dsid):
+        return session.sql(
+            f"SELECT DATASET_RUN_ID,RUN_STATUS,EVALUATED_EXPECTATIONS,"
+            f"SUCCESSFULL_EXPECTATIONS,UNSUCCESSFULL_EXPECTATIONS,"
+            f"SUCCESS_PERCENT,RUN_TIME,CREATED_TIMESTAMP,COALESCE(RUN_MODE,'FULL') AS RUN_MODE,"
+            f"WINDOW_START,WINDOW_END,ROWS_IN_WINDOW "
+            f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID=? "
+            f"ORDER BY CREATED_TIMESTAMP DESC LIMIT 10",
+            params=[int(dsid)],
+        ).to_pandas()
+
+    exec_ds = load_exec_datasets()
+
+    tab_proj, tab_ds = st.tabs(["\U0001f4e6  Project", "\U0001f4cb  Dataset"])
+
+    with tab_proj:
+        st.markdown("## Run all datasets in a project")
+        st.caption("Runs every dataset in the selected project; rules parallelize per dataset. "
+                   "All dataset runs share one BATCH_ID.")
+        _pj = session.sql(f"SELECT PROJECT_ID, PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME").to_pandas()
+        if _pj.empty:
+            empty_state("\U0001f4c1", "No projects", "Create a project first.")
+        else:
+            _popts = dict(zip(_pj["PROJECT_NAME"], _pj["PROJECT_ID"]))
+            _psel = st.selectbox("Project", list(_popts.keys()), key="jobs_proj_sel")
+            _pmode = RUN_MODES[st.radio("Run mode", list(RUN_MODES.keys()), horizontal=True,
+                                        key="jobs_proj_mode", help=RUN_MODE_HELP)]
+            if _psel and st.button("\U0001f680  Run All Datasets", type="primary", key="jobs_proj_btn"):
+                _pid = int(_popts[_psel])
+                with st.status(f"Running all datasets in {_psel}\u2026", expanded=True) as _ps:
+                    try:
+                        _raw = session.call(f"{FQN}.EXECUTE_DQ_RULES_PROJECT", _pid, 2, _pmode)
+                        _su = json_lib.loads(_raw) if isinstance(_raw, str) else _raw
+                        st.write(f"\U0001f4e6  Batch ID: **{_su.get('batch_id')}**")
+                        st.write(f"\U0001f4ca  {_su.get('datasets_run',0)} run \u00b7 "
+                                 f"{_su.get('datasets_skipped',0)} skipped \u00b7 of {_su.get('datasets_total',0)} total")
+                        st.write(f"\u2705  {_su.get('passed',0)} passed \u00b7 \u26a0\ufe0f  {_su.get('failed',0)} failed \u00b7 \U0001f534  {_su.get('errored',0)} errored")
+                        _state = "error" if _su.get("status") == "ERROR" else "complete"
+                        _ps.update(label=f"Project run complete \u2014 {_su.get('status')}", state=_state, expanded=True)
+                        _det = _su.get("details", [])
+                        if _det:
+                            st.dataframe(pd.DataFrame(_det), use_container_width=True, hide_index=True)
+                        rule_counts.clear(); run_history.clear()
+                    except Exception as e:
+                        _ps.update(label="Project run failed", state="error", expanded=True)
+                        st.error(f"\u274c  Couldn't run the project: {e}")
+
+            div()
+            st.markdown("### Project Run History")
+            _hist = session.sql(
+                f"SELECT PROJECT_RUN_ID, BATCH_ID, DATASETS_RUN, DATASETS_SKIPPED, "
+                f"PASSED, FAILED, ERRORED, RUN_STATUS, SUCCESS_PERCENT, RUN_TIME, CREATED_TIMESTAMP "
+                f"FROM {FQN}.DQ_PROJECT_RUN_LOG WHERE PROJECT_ID = {int(_popts[_psel])} "
+                f"ORDER BY PROJECT_RUN_ID DESC LIMIT 10"
+            ).to_pandas()
+            if _hist.empty:
+                empty_state("\U0001f4dc", "No project runs yet", "Run the project to see history here.")
+            else:
+                _icons = {"SUCCESS": "\u2705", "FAILURE": "\u26a0\ufe0f", "ERROR": "\U0001f534", "NO_DATASETS": "\u2205"}
+                _default_icon = "\u2753"
+                _hist["STATUS"] = _hist["RUN_STATUS"].apply(lambda s: f"{_icons.get(str(s).upper(), _default_icon)}  {s}")
+                _hist["PASS %"] = _hist["SUCCESS_PERCENT"].apply(lambda x: f"{float(x):.1f}%" if pd.notna(x) else "\u2014")
+                _hist["RUN TIME"] = _hist["RUN_TIME"].apply(lambda x: f"{float(x):.1f}s" if pd.notna(x) else "\u2014")
+                st.dataframe(
+                    _hist[["PROJECT_RUN_ID", "BATCH_ID", "STATUS", "DATASETS_RUN", "DATASETS_SKIPPED",
+                           "PASSED", "FAILED", "ERRORED", "PASS %", "RUN TIME", "CREATED_TIMESTAMP"]],
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "PROJECT_RUN_ID":   st.column_config.NumberColumn("Run", width=55),
+                        "BATCH_ID":         st.column_config.NumberColumn("Batch", width=70),
+                        "STATUS":           st.column_config.TextColumn("Status", width=110),
+                        "DATASETS_RUN":     st.column_config.NumberColumn("Datasets", width=75),
+                        "DATASETS_SKIPPED": st.column_config.NumberColumn("Skipped", width=70),
+                        "PASSED":           st.column_config.NumberColumn("Pass", width=55),
+                        "FAILED":           st.column_config.NumberColumn("Fail", width=55),
+                        "ERRORED":          st.column_config.NumberColumn("Err", width=55),
+                        "PASS %":           st.column_config.TextColumn("Pass %", width=70),
+                        "RUN TIME":         st.column_config.TextColumn("Run Time", width=80),
+                        "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
+                            "Timestamp", format="MMM DD, YYYY HH:mm"),
+                    },
+                )
+
+    with tab_ds:
+        if exec_ds.empty:
+            empty_state("\U0001f4e6", "No datasets found", "Create a dataset first.")
+            return
+
+        exec_opts = dict(zip(exec_ds["DATASET_NAME"], exec_ds["DATASET_ID"]))
+        sel_ds = st.selectbox("Select Dataset", list(exec_opts.keys()))
+        sel_id = int(exec_opts[sel_ds])
+        total_r, active_r, sev_dist = rule_counts(sel_id)
+
+        st.markdown("## Pre-flight Check")
+        for ok, msg_ok, msg_fail in [
+            (active_r > 0, f"{active_r} active rules ready", "No active rules \u2014 configure rules first"),
+            (total_r > 0, f"{total_r} total rules configured", "Add at least one rule"),
+        ]:
+            cls = "preflight-ok" if ok else "preflight-fail"
+            icon = "\u2705" if ok else "\u274c"
+            st.markdown(
+                f'<div class="preflight-item {cls}">{icon}  {msg_ok if ok else msg_fail}</div>',
+                unsafe_allow_html=True)
+
+        # Schema drift (V1.9.0): same check the run does first, without logging it
+        try:
+            _dr = json_lib.loads(session.sql(f"CALL {FQN}.SP_CHECK_SCHEMA_DRIFT(?, FALSE, 'PREFLIGHT', NULL)",
+                                             params=[sel_id]).collect()[0][0])
+            _chg = _dr.get("changes") or []
+            _txt = ", ".join(f"{c.get('change_type')} {c.get('column_name') or ''}".strip()
+                             + (f" \u2192 {c.get('new_column_name')}" if c.get("new_column_name") else "")
+                             for c in _chg[:8])
+            if _dr.get("status") == "BREAKING":
+                _act = {"BLOCK": "the run will be blocked",
+                        "WARN": "all rules will still run (policy WARN)"}.get(
+                    _dr.get("policy"), f"rules {_dr.get('broken_rule_ids')} will be skipped")
+                st.markdown(f'<div class="preflight-item preflight-fail">\U0001f6a8  Breaking schema change: {_txt} '
+                            f'\u2014 {_act}. Review it in Datasets \u203a Schema.</div>', unsafe_allow_html=True)
+            elif _dr.get("status") == "INFO":
+                st.markdown(f'<div class="preflight-item preflight-ok">\u26a0\ufe0f  Schema changed (no rule affected): '
+                            f'{_txt}</div>', unsafe_allow_html=True)
+            elif _dr.get("status") in ("NO_DRIFT", "BASELINE_CREATED"):
+                st.markdown('<div class="preflight-item preflight-ok">\u2705  Source schema matches the baseline</div>',
+                            unsafe_allow_html=True)
+            elif _dr.get("status") == "CHECK_FAILED":
+                _act = ("rules will still run (policy WARN)" if _dr.get("policy") == "WARN"
+                        else "the run will be blocked")
+                st.markdown(f'<div class="preflight-item preflight-fail">\U0001f6a8  Schema check failed: '
+                            f'{html.escape(str(_dr.get("error"))[:150])} \u2014 {_act}.</div>', unsafe_allow_html=True)
+        except Exception as _e:
+            st.markdown(f'<div class="preflight-item preflight-fail">\u2753  Schema check unavailable: '
+                        f'{str(_e).splitlines()[0][:150]}</div>', unsafe_allow_html=True)
+
+        if not sev_dist.empty:
+            sev_colors = SEV_CSS
+            parts = "  ".join(
+                f'<span style="color:{sev_colors.get(str(r["SEVERITY"]).upper(),"var(--c-text-sub)")};'
+                f'font-weight:700">{r["SEVERITY"]}: {int(r["C"])}</span>'
+                for _, r in sev_dist.iterrows()
+            )
+            st.markdown(f'<div class="preflight-item preflight-ok">\U0001f3f7\ufe0f  {parts}</div>',
+                        unsafe_allow_html=True)
+
+        div()
+        col_ctrl, col_hist = st.columns([4, 6])
+
+        with col_ctrl:
+            st.markdown("## Execution Settings")
+            parallel = st.slider("Parallel Jobs", 1, 10, 2, key="exec_parallel")
+            run_mode = "AUTO"
+            if bool(exec_ds.loc[exec_ds["DATASET_ID"] == sel_id, "IS_INCREMENTAL"].iloc[0]):
+                run_mode = RUN_MODES[st.radio("Run mode", list(RUN_MODES.keys()), horizontal=True,
+                                              key="exec_mode", help=RUN_MODE_HELP)]
+                _wm = session.sql(f"SELECT INCR_COLUMN, WATERMARK_VALUE FROM {FQN}.DQ_DATASET_WATERMARK "
+                                  f"WHERE DATASET_ID = ?", params=[sel_id]).to_pandas()
+                if _wm.empty or pd.isna(_wm["WATERMARK_VALUE"].iloc[0]):
+                    st.caption("\u23f1\ufe0f  No watermark yet \u2014 the next run checks the whole table.")
+                else:
+                    st.caption(f"\u23f1\ufe0f  Watermark: {_wm['INCR_COLUMN'].iloc[0]} = {_wm['WATERMARK_VALUE'].iloc[0]}")
+            scope_choice = st.radio(
+                "Run Scope", ["All active rules", "Selected rules", "Retry last failed"],
+                horizontal=True, key="exec_scope")
+            rule_ids_param = None
+            if scope_choice == "Selected rules":
+                _ar = session.sql(
+                    f"SELECT RULE_CONFIG_ID, EXPECTATION_NAME, COALESCE(COLUMN_NAME,'') AS COLUMN_NAME "
+                    f"FROM {FQN}.DQ_RULE_CONFIG WHERE DATASET_ID = {sel_id} AND IS_ACTIVE = TRUE "
+                    f"ORDER BY RULE_CONFIG_ID"
+                ).to_pandas()
+                _opts = {f"#{int(r.RULE_CONFIG_ID)} \u00b7 {r.EXPECTATION_NAME}"
+                         + (f" ({r.COLUMN_NAME})" if r.COLUMN_NAME else ""): int(r.RULE_CONFIG_ID)
+                         for r in _ar.itertuples()}
+                _picked = st.multiselect("Rules to run", list(_opts.keys()), key="exec_rule_pick")
+                rule_ids_param = ",".join(str(_opts[p]) for p in _picked) if _picked else None
+                if not _picked:
+                    st.warning("Pick at least one rule, or switch scope to 'All active rules'.")
+            elif scope_choice == "Retry last failed":
+                _ff = session.sql(
+                    f"SELECT DISTINCT RULE_CONFIG_ID FROM {FQN}.DQ_RULE_RESULTS "
+                    f"WHERE DATASET_ID = {sel_id} AND IS_SUCCESS = FALSE "
+                    f"AND DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RULE_RESULTS WHERE DATASET_ID = {sel_id})"
+                ).to_pandas()
+                _failed_ids = [int(x) for x in _ff["RULE_CONFIG_ID"].tolist()]
+                if _failed_ids:
+                    rule_ids_param = ",".join(str(i) for i in _failed_ids)
+                    st.info(f"Will re-run {len(_failed_ids)} failed rule(s): {rule_ids_param}")
+                else:
+                    st.success("No failed rules in the last run \u2014 nothing to retry.")
+
+            if active_r == 0:
+                st.button("\U0001f680  Execute", disabled=True, use_container_width=True)
+                st.warning("\u26a0\ufe0f  Configure active rules before executing.")
+            else:
+                if st.button("\U0001f680  Run DQ Rules", use_container_width=True,
+                             type="primary", key="exec_run_btn"):
+                    with st.status(f"Running {active_r} rules for {sel_ds}\u2026",
+                                   expanded=True) as status:
+                        try:
+                            st.write("\U0001f4e5  Fetching active rules\u2026")
+                            st.write(f"\U0001f9f5  Distributing across {parallel} parallel job(s)\u2026")
+                            if rule_ids_param:
+                                st.write(f"\U0001f3af  Scope: selective ({rule_ids_param})")
+                                result = int(session.call(
+                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel, rule_ids_param, run_mode))
+                            else:
+                                result = int(session.call(
+                                    f"{FQN}.EXECUTE_DQ_RULES_MASTER", sel_id, parallel, None, run_mode))
+                            _last = session.sql(
+                                f"SELECT RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW, RULES_SKIPPED "
+                                f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID = ? "
+                                f"ORDER BY DATASET_RUN_ID DESC LIMIT 1", params=[sel_id]).collect()
+                            if _last and _last[0]["RUN_MODE"] == "INCREMENTAL":
+                                st.write(f"\u23f1\ufe0f  Incremental window ({_last[0]['WINDOW_START']}, "
+                                         f"{_last[0]['WINDOW_END']}]: {_last[0]['ROWS_IN_WINDOW']} row(s); "
+                                         f"{_last[0]['RULES_SKIPPED'] or 0} rule(s) had no new rows")
+                            run_history.clear(); rule_counts.clear()
+                            if result == 200:
+                                st.write("\u2705  All rules passed.")
+                                status.update(label="Complete \u2014 all rules passed",
+                                              state="complete", expanded=False)
+                                st.session_state["_toast_msg"] = "DQ run complete \u2014 all rules passed"
+                            elif result == 300:
+                                st.write("\u26a0\ufe0f  Some rules failed \u2014 open **Rule Results** for details.")
+                                status.update(label="Complete \u2014 some failures",
+                                              state="complete", expanded=False)
+                                st.session_state["_toast_msg"] = "DQ run complete \u2014 some rules failed"
+                            elif result == 409:
+                                st.write("\U0001f9ec  Schema drift: some or all rules were skipped \u2014 "
+                                         "see **Datasets \u203a Schema** and **Rule Results**.")
+                                status.update(label="Complete \u2014 schema drift", state="error", expanded=True)
+                            else:
+                                st.write(f"\U0001f534  One or more rules **errored** (code {result}).")
+                                status.update(label=f"Execution error (code {result})",
+                                              state="error", expanded=True)
+                            if result in (200, 300):
+                                st.rerun()
+                        except Exception as e:
+                            status.update(label="Execution failed", state="error", expanded=True)
+                            st.error(f"\u274c  Couldn't run the DQ procedure: {e}")
+
+        with col_hist:
+            st.markdown("## Run History")
+            hist_df = run_history(sel_id)
+            if hist_df.empty:
+                empty_state("\u23f1\ufe0f", "No runs yet", "Execute to see history here.")
+            else:
+                status_icons = {"SUCCESS": "\u2705", "FAILURE": "\u274c", "ERROR": "\U0001f534", "PARTIAL_SUCCESS": "\u26a0\ufe0f",
+                                "SCHEMA_DRIFT": "\U0001f9ec"}
+                _fallback_icon = "\u2753"
+                hist_df["STATUS"] = hist_df["RUN_STATUS"].apply(
+                    lambda s: f"{status_icons.get(str(s).upper(), _fallback_icon)}  {s}")
+                hist_df["PASS %"] = hist_df["SUCCESS_PERCENT"].apply(
+                    lambda x: f"{float(x):.1f}%" if pd.notna(x) else "\u2014")
+                hist_df["RUN TIME"] = hist_df["RUN_TIME"].apply(
+                    lambda x: f"{float(x):.1f}s" if pd.notna(x) else "\u2014")
+                hist_df["MODE"] = hist_df.apply(
+                    lambda r: (f"INCR \u00b7 {int(r['ROWS_IN_WINDOW'])} rows" if r["RUN_MODE"] == "INCREMENTAL"
+                               and pd.notna(r["ROWS_IN_WINDOW"]) else r["RUN_MODE"]), axis=1)
+                st.dataframe(
+                    style_table(hist_df[["DATASET_RUN_ID", "STATUS", "MODE", "EVALUATED_EXPECTATIONS",
+                              "SUCCESSFULL_EXPECTATIONS", "UNSUCCESSFULL_EXPECTATIONS",
+                              "PASS %", "RUN TIME", "CREATED_TIMESTAMP"]]),
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "DATASET_RUN_ID":              st.column_config.NumberColumn("Run ID", width=70),
+                        "STATUS":                      st.column_config.TextColumn("Status", width=120),
+                        "MODE":                        st.column_config.TextColumn("Mode", width=110),
+                        "EVALUATED_EXPECTATIONS":      st.column_config.NumberColumn("Total", width=60),
+                        "SUCCESSFULL_EXPECTATIONS":    st.column_config.NumberColumn("Passed", width=65),
+                        "UNSUCCESSFULL_EXPECTATIONS":  st.column_config.NumberColumn("Failed", width=65),
+                        "PASS %":                      st.column_config.TextColumn("Pass %", width=70),
+                        "RUN TIME":                    st.column_config.TextColumn("Run Time", width=80),
+                        "CREATED_TIMESTAMP":           st.column_config.DatetimeColumn(
+                            "Timestamp", format="MMM DD, YYYY HH:mm"),
+                    },
+                )
+*
+ÆıùŸ 598c6c4bc1412c36bb15abe913d34efe
+–Y
+app/pages/results.pyãY# Rule Results page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import json as json_lib
+import pandas as pd
+from shared.db import session, FQN
+from shared.helpers import empty_state, sev_badge, div, search_df, paginate, style_table, sticky_header
+from shared.charts import chart_passfail
+
+
+def page():
+    sticky_header("Results &rsaquo; Rule Results", "Inspect DQ rule outcomes")
+
+    @st.cache_data(ttl=60)
+    def load_result_datasets():
+        return session.sql(
+            f"SELECT DISTINCT d.DATASET_ID, d.DATASET_NAME "
+            f"FROM {FQN}.DQ_DATASET d "
+            f"INNER JOIN {FQN}.DQ_DATASET_RUN_LOG l ON d.DATASET_ID = l.DATASET_ID "
+            f"ORDER BY d.DATASET_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=30)
+    def load_results(dsid, run_id=None):
+        filt = f"AND r.DATASET_RUN_ID = {int(run_id)}" if run_id else ""
+        if not run_id:
+            filt = (f"AND r.DATASET_RUN_ID = "
+                    f"(SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RULE_RESULTS WHERE DATASET_ID = {int(dsid)})")
+        return session.sql(f"""
+            SELECT r.RULE_CONFIG_ID, r.DATASET_RUN_ID, r.EXPECTATION_NAME,
+                   r.IS_SUCCESS, r.ELEMENT_COUNT, r.UNEXPECTED_COUNT,
+                   r.UNEXPECTED_PERCENT, r.RUN_TIMESTAMP,
+                   COALESCE(r.RUN_MODE, 'FULL') AS RUN_MODE, r.WINDOW_START, r.WINDOW_END,
+                   COALESCE(r.NO_NEW_ROWS, FALSE) AS NO_NEW_ROWS, r.SKIP_REASON,
+                   rc.COLUMN_NAME, rc.SEVERITY, rc.DIMENSION
+            FROM {FQN}.DQ_RULE_RESULTS r
+            LEFT JOIN {FQN}.DQ_RULE_CONFIG rc ON r.RULE_CONFIG_ID = rc.RULE_CONFIG_ID
+            WHERE r.DATASET_ID = {int(dsid)} {filt}
+            ORDER BY r.IS_SUCCESS ASC, r.RULE_CONFIG_ID
+        """).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_runs_for_dataset(dsid):
+        return session.sql(
+            f"SELECT DATASET_RUN_ID, RUN_STATUS, SUCCESS_PERCENT, CREATED_TIMESTAMP, "
+            f"COALESCE(RUN_MODE, 'FULL') AS RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW, "
+            f"DRIFT_STATUS, DRIFT_SUMMARY "
+            f"FROM {FQN}.DQ_DATASET_RUN_LOG WHERE DATASET_ID = {int(dsid)} "
+            f"ORDER BY CREATED_TIMESTAMP DESC LIMIT 30"
+        ).to_pandas()
+
+    res_ds = load_result_datasets()
+    if res_ds.empty:
+        empty_state("\U0001f4ca", "No results yet", "Execute DQ rules to see results here.")
+        return
+
+    res_opts = dict(zip(res_ds["DATASET_NAME"], res_ds["DATASET_ID"]))
+    sel_name = st.selectbox("Dataset", list(res_opts.keys()), key="res_ds_sel")
+    sel_id = int(res_opts[sel_name])
+
+    runs_df = load_runs_for_dataset(sel_id)
+    run_labels = {}
+    for _, r in runs_df.iterrows():
+        ts = pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M") if pd.notna(r["CREATED_TIMESTAMP"]) else "?"
+        label = f"#{int(r['DATASET_RUN_ID'])} \u2014 {r['RUN_STATUS']} \u2014 {r['RUN_MODE']} \u2014 {ts}"
+        run_labels[label] = int(r["DATASET_RUN_ID"])
+
+    sel_run_label = st.selectbox("Run", list(run_labels.keys()), key="res_run_sel")
+    sel_run_id = run_labels[sel_run_label]
+    run_row = runs_df[runs_df["DATASET_RUN_ID"] == sel_run_id].iloc[0]
+    if run_row.get("DRIFT_STATUS") == "BREAKING":
+        _ds = json_lib.loads(run_row["DRIFT_SUMMARY"]) if run_row.get("DRIFT_SUMMARY") else {}
+        _bc = ", ".join(f"{c.get('change_type')} {c.get('column_name') or ''}".strip()
+                        for c in _ds.get("changes", []) if c.get("severity") == "BREAKING")
+        st.error(f"\U0001f9ec  Schema drift at run start ({_bc}); policy {_ds.get('policy')} \u2014 "
+                 f"{'run blocked' if _ds.get('blocked') else 'skipped rules: ' + str(_ds.get('skipped_rule_ids') or 'none')}.")
+    elif run_row.get("DRIFT_STATUS") == "CHECK_FAILED":
+        _ds = json_lib.loads(run_row["DRIFT_SUMMARY"]) if run_row.get("DRIFT_SUMMARY") else {}
+        st.error(f"\U0001f9ec  Schema check failed at run start ({_ds.get('check_error') or 'unknown error'}); "
+                 f"policy {_ds.get('policy')} \u2014 {'run blocked' if _ds.get('blocked') else 'rules ran anyway'}.")
+    if run_row["RUN_MODE"] == "INCREMENTAL":
+        rows_txt = int(run_row["ROWS_IN_WINDOW"]) if pd.notna(run_row["ROWS_IN_WINDOW"]) else "?"
+        st.info(f"\u23f1\ufe0f  Incremental run \u2014 window ({run_row['WINDOW_START']}, {run_row['WINDOW_END']}], "
+                f"{rows_txt} row(s). Row-level rule counts cover this window only; rules marked FULL "
+                f"checked the whole table.")
+
+    results_df = load_results(sel_id, sel_run_id)
+
+    if results_df.empty:
+        empty_state("\U0001f4cb", "No rule results for this run")
+        return
+
+    # Rules with no new rows in the window are shown but kept out of the pass rate
+    no_new = int(results_df["NO_NEW_ROWS"].sum())
+    drift_skipped = int((results_df["SKIP_REASON"] == "SCHEMA_DRIFT").sum())
+    checked_df = results_df[~results_df["NO_NEW_ROWS"].astype(bool) & results_df["SKIP_REASON"].isna()]
+    total = len(checked_df)
+    passed = int(checked_df["IS_SUCCESS"].sum())
+    failed = total - passed
+    pass_pct = round(100 * passed / total) if total else 0
+
+    k1, k2, k3, k4 = st.columns(4)
+    _skip_help = "; ".join(x for x in [f"{no_new} rule(s) had no new rows" if no_new else "",
+                                        f"{drift_skipped} rule(s) skipped by schema drift" if drift_skipped else ""] if x)
+    with k1: st.metric("Rules Checked", total, help=_skip_help or None)
+    with k2: st.metric("Passed", passed)
+    with k3: st.metric("Failed", failed)
+    with k4: st.metric("Pass Rate", f"{pass_pct}%" if total else "\u2014")
+
+    div()
+
+    tab_all, tab_failed, tab_chart = st.tabs(["\U0001f4cb  All Results", "\u274c  Failures Only", "\U0001f4ca  Charts"])
+
+    with tab_all:
+        disp = results_df.copy()
+        disp["STATUS"] = disp.apply(lambda r: "SKIPPED (DRIFT)" if r["SKIP_REASON"] == "SCHEMA_DRIFT"
+                                    else "NO NEW ROWS" if r["NO_NEW_ROWS"]
+                                    else ("PASS" if r["IS_SUCCESS"] else "FAIL"), axis=1)
+        disp["UNEXPECTED_%"] = disp["UNEXPECTED_PERCENT"].apply(
+            lambda x: f"{float(x):.2f}%" if pd.notna(x) else "\u2014")
+        srch = st.text_input("\U0001f50d  Search\u2026", key="res_search", label_visibility="collapsed")
+        show_df = search_df(disp, srch)
+        st.caption(f"{len(show_df)} results")
+        page_df = paginate(show_df, "results_all")
+        st.dataframe(style_table(page_df[["RULE_CONFIG_ID", "EXPECTATION_NAME", "COLUMN_NAME",
+                                          "DIMENSION", "SEVERITY", "STATUS", "RUN_MODE",
+                                          "ELEMENT_COUNT", "UNEXPECTED_COUNT", "UNEXPECTED_%"]]),
+                     use_container_width=True, hide_index=True,
+                     column_config={
+                         "RULE_CONFIG_ID":  st.column_config.NumberColumn("Rule ID", width=65),
+                         "EXPECTATION_NAME": st.column_config.TextColumn("Expectation", width=200),
+                         "COLUMN_NAME":     st.column_config.TextColumn("Column", width=120),
+                         "DIMENSION":       st.column_config.TextColumn("Dim", width=100),
+                         "SEVERITY":        st.column_config.TextColumn("Sev", width=85),
+                         "STATUS":          st.column_config.TextColumn("Result", width=90),
+                         "RUN_MODE":        st.column_config.TextColumn("Scope", width=95),
+                         "ELEMENT_COUNT":   st.column_config.NumberColumn("Rows", width=80),
+                         "UNEXPECTED_COUNT": st.column_config.NumberColumn("Unexpected", width=95),
+                         "UNEXPECTED_%":    st.column_config.TextColumn("Unexp %", width=75),
+                     })
+
+    with tab_failed:
+        fail_df = results_df[results_df["IS_SUCCESS"] == False].copy()
+        if fail_df.empty:
+            empty_state("\u2705", "All rules passed!", "No failures in this run.")
+        else:
+            for _, r in fail_df.iterrows():
+                ue_pct = f"{float(r['UNEXPECTED_PERCENT']):.2f}%" if pd.notna(r['UNEXPECTED_PERCENT']) else "\u2014"
+                col_name = r['COLUMN_NAME'] or "\u2014"
+                st.markdown(f"""
+                <div style="background:var(--c-surface2);border:1px solid var(--c-border);
+                            border-left:4px solid var(--c-red);border-radius:var(--r-md);
+                            padding:.875rem 1rem;margin-bottom:.5rem">
+                  <div style="display:flex;justify-content:space-between;align-items:center">
+                    <span style="font-weight:700;font-size:.875rem">{r['EXPECTATION_NAME']}</span>
+                    {sev_badge(str(r['SEVERITY']))}
+                  </div>
+                  <div style="display:flex;gap:1rem;margin-top:.375rem;
+                              font-size:.8rem;color:var(--c-text-sub)">
+                    <span>Column: <b>{col_name}</b></span>
+                    <span>Unexpected: <b style="color:var(--c-red)">{int(r['UNEXPECTED_COUNT'] or 0)}</b></span>
+                    <span>{ue_pct}</span>
+                  </div>
+                </div>""", unsafe_allow_html=True)
+
+    with tab_chart:
+        if "DIMENSION" in checked_df.columns:
+            by_dim = checked_df.groupby("DIMENSION").agg(
+                Passed=("IS_SUCCESS", "sum"),
+                Total=("IS_SUCCESS", "count")
+            ).reset_index()
+            by_dim["Failed"] = by_dim["Total"] - by_dim["Passed"]
+            if not by_dim.empty:
+                st.markdown("### Pass / Fail by Dimension")
+                st.altair_chart(chart_passfail(by_dim, "DIMENSION"), use_container_width=True)
+
+        if "SEVERITY" in checked_df.columns:
+            by_sev = checked_df.groupby("SEVERITY").agg(
+                Passed=("IS_SUCCESS", "sum"),
+                Total=("IS_SUCCESS", "count")
+            ).reset_index()
+            by_sev["Failed"] = by_sev["Total"] - by_sev["Passed"]
+            if not by_sev.empty:
+                st.markdown("### Pass / Fail by Severity")
+                st.altair_chart(chart_passfail(by_sev, "SEVERITY", height=200), use_container_width=True)
+
+        if run_row["RUN_MODE"] == "INCREMENTAL" or (results_df["RUN_MODE"] == "INCREMENTAL").any():
+            st.markdown("### Since the last full run")
+            st.caption("Totals of incremental results per rule since that rule's last whole-table check "
+                       "(VW_DQ_RULE_RESULTS_CUMULATIVE). The look-back can count a few rows twice.")
+            cum = session.sql(
+                f"SELECT c.RULE_CONFIG_ID, rc.EXPECTATION_NAME, rc.COLUMN_NAME, c.LAST_FULL_RUN_AT, "
+                f"c.INCREMENTAL_RUNS, c.INCREMENTAL_ELEMENT_COUNT, c.INCREMENTAL_UNEXPECTED_COUNT, "
+                f"c.INCREMENTAL_UNEXPECTED_PERCENT, c.LAST_WINDOW_END "
+                f"FROM {FQN}.VW_DQ_RULE_RESULTS_CUMULATIVE c "
+                f"LEFT JOIN {FQN}.DQ_RULE_CONFIG rc ON rc.RULE_CONFIG_ID = c.RULE_CONFIG_ID "
+                f"WHERE c.DATASET_ID = ? AND c.INCREMENTAL_RUNS > 0 ORDER BY c.RULE_CONFIG_ID",
+                params=[sel_id]).to_pandas()
+            if cum.empty:
+                st.caption("No incremental results yet.")
+            else:
+                st.dataframe(cum, use_container_width=True, hide_index=True)
+*
+ÆıùŸ 02f5072c2c68a26f2723479ab902dc37
+ƒ«
+app/pages/datasets.py˝∆# Datasets CRUD page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import json as json_lib
+import pandas as pd
+from shared.db import (session, FQN, get_databases, get_schemas, get_tables, get_columns,
+                       get_columns_with_types)
+from shared.helpers import empty_state, search_df, paginate, sticky_header
+
+
+def page():
+    sticky_header("Configuration &rsaquo; Datasets", "Register and manage datasets")
+
+    @st.cache_data(ttl=60)
+    def load_datasets():
+        return session.sql(
+            f"SELECT d.DATASET_ID,d.PROJECT_ID,p.PROJECT_NAME,"
+            f"d.DATASET_TYPE,d.DATASET_NAME,d.DATABASE_NAME,"
+            f"d.SCHEMA_NAME,d.TABLE_NAME,d.CREATED_BY,d.CREATED_TIMESTAMP "
+            f"FROM {FQN}.DQ_DATASET d "
+            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON d.PROJECT_ID = p.PROJECT_ID "
+            f"ORDER BY d.CREATED_TIMESTAMP DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_projects_for_ds():
+        return session.sql(
+            f"SELECT PROJECT_ID,PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME"
+        ).to_pandas()
+
+    datasets_df = load_datasets()
+    projects_df = load_projects_for_ds()
+    proj_options = (dict(zip(projects_df["PROJECT_NAME"], projects_df["PROJECT_ID"]))
+                    if not projects_df.empty else {})
+
+    # Use session-state-driven view switching instead of st.tabs to prevent
+    # the view from resetting to the dataset list when widgets on Create rerun.
+    if "ds_view" not in st.session_state:
+        st.session_state.ds_view = "list"
+
+    col_list, col_new, col_incr, col_schema = st.columns([1, 1, 1, 1])
+    with col_list:
+        if st.button("\U0001f4cb  All Datasets", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "list" else "secondary"):
+            st.session_state.ds_view = "list"
+            st.rerun()
+    with col_new:
+        if st.button("\u2795  Create New", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "create" else "secondary"):
+            st.session_state.ds_view = "create"
+            st.rerun()
+    with col_incr:
+        if st.button("\u23f1\ufe0f  Incremental Settings", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "incremental" else "secondary"):
+            st.session_state.ds_view = "incremental"
+            st.rerun()
+    with col_schema:
+        if st.button("\U0001f9ec  Schema", use_container_width=True,
+                     type="primary" if st.session_state.ds_view == "schema" else "secondary"):
+            st.session_state.ds_view = "schema"
+            st.rerun()
+
+    st.divider()
+
+    if st.session_state.ds_view == "list":
+        if datasets_df.empty:
+            empty_state("\U0001f4e6", "No datasets yet",
+                        "Link a table or SQL query to start writing rules.")
+        else:
+            srch = st.text_input("\U0001f50d  Search datasets\u2026", label_visibility="collapsed",
+                                 key="ds_search", placeholder="Name, database, table\u2026")
+            filtered = search_df(datasets_df, srch)
+            st.caption(f"{len(filtered)} of {len(datasets_df)} datasets")
+            page_df = paginate(filtered, "datasets")
+            st.dataframe(page_df, use_container_width=True, hide_index=True,
+                column_config={
+                    "DATASET_ID":    st.column_config.NumberColumn("ID", width=55),
+                    "PROJECT_NAME":  st.column_config.TextColumn("Project", width=130),
+                    "DATASET_TYPE":  st.column_config.TextColumn("Type", width=80),
+                    "DATASET_NAME":  st.column_config.TextColumn("Name", width=160),
+                    "DATABASE_NAME": st.column_config.TextColumn("Database", width=120),
+                    "SCHEMA_NAME":   st.column_config.TextColumn("Schema", width=120),
+                    "TABLE_NAME":    st.column_config.TextColumn("Table", width=130),
+                    "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
+                        "Created", format="MMM DD, YYYY"),
+                    "PROJECT_ID":    None,
+                    "CREATED_BY":    None,
+                })
+
+    elif st.session_state.ds_view == "create":
+        if not proj_options:
+            st.warning("\u26a0\ufe0f  No projects found \u2014 create a project first.")
+        else:
+            st.markdown('<div class="card"><div class="card-title">\U0001f4e6  Dataset Details</div>',
+                        unsafe_allow_html=True)
+
+            d_project = st.selectbox("Project *", list(proj_options.keys()), key="ds_project")
+            d_type = st.selectbox(
+                "Dataset Type *", ["TABLE", "QUERY"],
+                help="TABLE = direct table \u00b7 QUERY = custom SQL. "
+                     "(Reconciliation is now a rule: add 'expect_table_row_count_to_equal_other_table'.)",
+            )
+            d_name = st.text_input("Dataset Name *", placeholder="e.g., Customer Master")
+            d_desc = st.text_area("Description", placeholder="What data does this contain?",
+                                  height=70)
+
+            d_db = d_schema_val = d_table = d_custom_sql = None
+            d_pk = []
+
+            if d_type == "TABLE":
+                st.markdown(
+                    '<div class="card-title" style="margin-top:1rem">\U0001f5c4\ufe0f  Source Location</div>',
+                    unsafe_allow_html=True)
+                c1, c2, c3 = st.columns(3)
+                with c1: d_db = st.selectbox("Database *", get_databases(), key="ds_db")
+                with c2:
+                    d_schema_val = st.selectbox("Schema *",
+                        get_schemas(d_db) if d_db else [], key="ds_schema")
+                with c3:
+                    d_table = st.selectbox("Table *",
+                        get_tables(d_db, d_schema_val) if d_db and d_schema_val else [],
+                        key="ds_table")
+                if d_db and d_schema_val and d_table:
+                    d_pk = st.multiselect("Primary Key Columns",
+                                          options=get_columns(d_db, d_schema_val, d_table),
+                                          key="ds_pk",
+                                          help="Columns that uniquely identify each row")
+
+            elif d_type == "QUERY":
+                d_custom_sql = st.text_area("Custom SQL Query *",
+                    placeholder="SELECT * FROM schema.table WHERE \u2026", height=150, key="ds_sql")
+
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            d_incr, d_incr_col, d_lookback, d_full_every = _incremental_inputs(
+                "new", d_type, d_db, d_schema_val, d_table)
+            d_policy = POLICY_OPTIONS[st.selectbox("If the source schema changes", list(POLICY_OPTIONS.keys()),
+                                                   help=POLICY_HELP, key="ds_policy")]
+
+            if st.button("\u2728  Create Dataset", use_container_width=True, type="primary"):
+                if not d_name.strip():
+                    st.error("\u274c  Dataset Name is required.")
+                elif d_type == "TABLE" and not (d_db and d_schema_val and d_table):
+                    st.error("\u274c  Database, Schema, and Table are all required.")
+                elif d_type == "QUERY" and not d_custom_sql:
+                    st.error("\u274c  Custom SQL is required.")
+                elif d_incr and not d_incr_col:
+                    st.error("\u274c  Pick the date / timestamp column for incremental checks.")
+                else:
+                    try:
+                        pid = int(proj_options[d_project])
+                        pk_json = json_lib.dumps({"primary_key": [k.upper() for k in d_pk]}) if d_pk else None
+                        nid = int(session.sql(
+                            f"SELECT COALESCE(MAX(DATASET_ID),0)+1 n FROM {FQN}.DQ_DATASET"
+                        ).to_pandas()["N"][0])
+                        ds_vals = {
+                            "DATASET_NAME": d_name.strip().upper(), "DATASET_TYPE": d_type,
+                            "DATABASE_NAME": (d_db or "").upper() or None,
+                            "SCHEMA_NAME": (d_schema_val or "").upper() or None,
+                            "TABLE_NAME": (d_table or "").upper() or None,
+                            "CUSTOM_SQL": d_custom_sql or None,
+                            "DATASET_DESCRIPTION": d_desc.strip().capitalize() or None,
+                        }
+                        # Final onboarding step: profile first; register the dataset only if profiling succeeds
+                        prof = None
+                        with st.spinner("Profiling dataset\u2026"):
+                            try:
+                                prof = json_lib.loads(session.sql(
+                                    f"CALL {FQN}.SP_DATA_PROFILER(?, 1000000, PARSE_JSON(?))",
+                                    params=[nid, json_lib.dumps(ds_vals)]).collect()[0][0])
+                            except Exception as call_err:
+                                st.error(f"\u274c  Profiling could not start \u2014 dataset not created: {call_err}")
+                        if prof is None:
+                            pass
+                        elif prof.get("status") != "SUCCESS":
+                            run_ref = prof.get("run_id") or "\u2014"
+                            st.error(f"\u274c  Profiling failed at step **{prof.get('step', 'UNKNOWN')}** \u2014 "
+                                     f"dataset not created: {prof.get('error') or prof.get('reason') or prof}"
+                                     f"  \n`run_id: {run_ref}`")
+                            if prof.get("run_id"):
+                                with st.expander("Profiler audit log for this run"):
+                                    st.dataframe(session.sql(
+                                        f"SELECT STEP, STATUS, MESSAGE, LOG_TIMESTAMP "
+                                        f"FROM {FQN}.PROFILER_AUDIT_LOGS WHERE RUN_ID = ? ORDER BY LOG_TIMESTAMP",
+                                        params=[prof["run_id"]]).to_pandas(),
+                                        use_container_width=True, hide_index=True)
+                        else:
+                            session.sql(
+                                f"INSERT INTO {FQN}.DQ_DATASET "
+                                f"(DATASET_ID,PROJECT_ID,DATASET_TYPE,DATASET_NAME,DATABASE_NAME,"
+                                f"SCHEMA_NAME,TABLE_NAME,CUSTOM_SQL,PRIMARY_KEY_COLUMNS,"
+                                f"DATASET_DESCRIPTION,IS_INCREMENTAL,INCR_DATE_COLUMN_1,INCR_LOOKBACK_MINUTES,"
+                                f"FULL_RUN_EVERY_DAYS,DRIFT_POLICY,CREATED_BY,CREATED_TIMESTAMP) "
+                                f"VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
+                                params=[nid, pid, d_type, ds_vals["DATASET_NAME"], ds_vals["DATABASE_NAME"],
+                                        ds_vals["SCHEMA_NAME"], ds_vals["TABLE_NAME"], ds_vals["CUSTOM_SQL"],
+                                        pk_json, ds_vals["DATASET_DESCRIPTION"],
+                                        d_incr, d_incr_col if d_incr else None,
+                                        d_lookback if d_incr else None,
+                                        (d_full_every or None) if d_incr else None, d_policy],
+                            ).collect()
+                            # Schema baseline for drift detection (V1.9.0); a failure here doesn't block creation
+                            try:
+                                session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, NULL, 'CREATED')",
+                                            params=[nid]).collect()
+                            except Exception as base_err:
+                                st.warning(f"\u26a0\ufe0f  Schema baseline not saved; the first run will create it: {base_err}")
+                            st.success(f"\u2705  Dataset **{d_name.upper()}** created \u2014 ID {nid} \u00b7 "
+                                       f"profiled {prof['columns']} columns over {prof['profiled_rows']:,} rows")
+                            load_datasets.clear()
+                            st.session_state.ds_view = "list"
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"\u274c  {e}")
+
+    elif st.session_state.ds_view == "incremental":
+        _incremental_settings(datasets_df)
+
+    elif st.session_state.ds_view == "schema":
+        _schema_drift_view(datasets_df)
+
+
+DATE_TYPES = ("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP_TZ")
+
+# DQ_DATASET.DRIFT_POLICY (V1.9.0): what a run does when a schema change breaks rules
+POLICY_OPTIONS = {"Skip affected rules (recommended)": "SKIP_BROKEN", "Warn only, run all rules": "WARN",
+                  "Block the whole run": "BLOCK"}
+POLICY_HELP = ("Checked when every run starts. Skip: rules using a dropped, renamed or retyped column are skipped "
+               "and the run is flagged SCHEMA_DRIFT; other rules still run. Warn: everything runs, the change is "
+               "logged. Block: nothing runs until the change is accepted. A changed key or incremental column "
+               "affects every rule. If the schema check itself fails, Skip and Block do not run any rule; "
+               "Warn runs them anyway.")
+
+
+def _incremental_inputs(key, ds_type, db, sch, tbl, current=None):
+    """Incremental card shared by Create New and Incremental Settings (V1.8.0).
+    Returns (enabled, date column, look-back minutes, full run every N days)."""
+    current = current or {}
+    st.markdown('<div class="card"><div class="card-title">\u23f1\ufe0f  Incremental checks</div>',
+                unsafe_allow_html=True)
+    st.caption("Row-level rules check only rows newer than the watermark (minus the look-back). "
+               "Table-level rules (row count, schema, aggregates) keep checking the whole table. "
+               "The first run always checks the whole table.")
+    enabled = st.toggle("Incremental", value=bool(current.get("IS_INCREMENTAL")), key=f"incr_on_{key}")
+    incr_col, lookback, full_every = None, 0, 0
+    if enabled:
+        current_col = current.get("INCR_DATE_COLUMN_1") or ""
+        if ds_type == "TABLE":
+            date_cols = []
+            if db and sch and tbl:
+                try:
+                    types = get_columns_with_types(db, sch, tbl)
+                    date_cols = [c for c, t in types.items() if t in DATE_TYPES]
+                except Exception:
+                    date_cols = []
+            if current_col and current_col not in date_cols:
+                date_cols.insert(0, current_col)
+            if not (db and sch and tbl):
+                st.caption("Pick the source table first.")
+            elif not date_cols:
+                st.warning("\u26a0\ufe0f  This table has no DATE or TIMESTAMP column, so it can't be checked incrementally.")
+            else:
+                incr_col = st.selectbox("Date / timestamp column *", date_cols,
+                                        index=date_cols.index(current_col) if current_col in date_cols else 0,
+                                        key=f"incr_col_{key}",
+                                        help="Must increase as rows are loaded or updated, e.g. UPDATED_AT or LOAD_TS.")
+        else:
+            incr_col = st.text_input("Date / timestamp column of the query result *", value=current_col,
+                                     key=f"incr_col_{key}").strip() or None
+        c1, c2 = st.columns(2)
+        with c1:
+            lookback = st.number_input("Look-back (minutes)", min_value=0, step=60,
+                                       value=int(current.get("INCR_LOOKBACK_MINUTES") or 0), key=f"incr_lb_{key}",
+                                       help="Re-check this much before the watermark to catch late-arriving rows.")
+        with c2:
+            full_every = st.number_input("Force a full run every N days (0 = never)", min_value=0, step=1,
+                                         value=int(current.get("FULL_RUN_EVERY_DAYS") or 0), key=f"incr_full_{key}")
+    st.markdown('</div>', unsafe_allow_html=True)
+    return enabled, incr_col, int(lookback), int(full_every)
+
+
+def _incremental_settings(datasets_df):
+    """Incremental settings for an existing dataset, plus its watermark (V1.8.0)."""
+    if datasets_df.empty:
+        empty_state("\u23f1\ufe0f", "No datasets yet", "Create a dataset first.")
+        return
+    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
+    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="incr_ds")]
+    ds = session.sql(
+        f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, IS_INCREMENTAL, INCR_DATE_COLUMN_1, "
+        f"INCR_LOOKBACK_MINUTES, FULL_RUN_EVERY_DAYS FROM {FQN}.DQ_DATASET WHERE DATASET_ID = ?",
+        params=[ds_id]).collect()[0].as_dict()
+    wm = session.sql(
+        f"SELECT INCR_COLUMN, WATERMARK_VALUE, LAST_RUN_ID, LAST_RUN_MODE, LAST_FULL_RUN_AT, UPDATED_AT "
+        f"FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).to_pandas()
+
+    st.caption("Change incremental settings of an existing dataset. New datasets set this on Create New.")
+    enabled, incr_col, lookback, full_every = _incremental_inputs(
+        str(ds_id), ds["DATASET_TYPE"], ds["DATABASE_NAME"], ds["SCHEMA_NAME"], ds["TABLE_NAME"], ds)
+
+    if st.button("\U0001f4be  Save incremental settings", type="primary", use_container_width=True):
+        if enabled and not incr_col:
+            st.error("\u274c  Pick the date / timestamp column.")
+        else:
+            session.sql(
+                f"UPDATE {FQN}.DQ_DATASET SET IS_INCREMENTAL = ?, INCR_DATE_COLUMN_1 = ?, "
+                f"INCR_LOOKBACK_MINUTES = ?, FULL_RUN_EVERY_DAYS = ? WHERE DATASET_ID = ?",
+                params=[enabled, incr_col,
+                        int(lookback), int(full_every) or None, ds_id]).collect()
+            st.success("\u2705  Saved. The next run with no watermark checks the whole table and sets it.")
+
+    st.markdown("**Watermark**")
+    if wm.empty or wm["WATERMARK_VALUE"].isna().all():
+        st.caption("No watermark yet \u2014 the first run will check the whole table and set it.")
+    else:
+        st.dataframe(wm, use_container_width=True, hide_index=True)
+        confirm = st.checkbox("I understand the next run will re-check the whole table", key=f"incr_rst_ok_{ds_id}")
+        if st.button("\u267b\ufe0f  Reset watermark", disabled=not confirm):
+            session.sql(f"DELETE FROM {FQN}.DQ_DATASET_WATERMARK WHERE DATASET_ID = ?", params=[ds_id]).collect()
+            st.success("\u2705  Watermark reset.")
+            st.rerun()
+
+
+def _schema_drift_view(datasets_df):
+    """Baseline vs live schema, drift policy, accept-new-schema with rule fix-up, drift history (V1.9.0)."""
+    if datasets_df.empty:
+        empty_state("\U0001f9ec", "No datasets yet", "Create a dataset first.")
+        return
+    labels = {f"{r.DATASET_ID} \u00b7 {r.DATASET_NAME}": int(r.DATASET_ID) for r in datasets_df.itertuples()}
+    ds_id = labels[st.selectbox("Dataset", list(labels.keys()), key="drift_ds")]
+    try:
+        res = json_lib.loads(session.sql(f"CALL {FQN}.SP_CHECK_SCHEMA_DRIFT(?, FALSE, 'PREFLIGHT', NULL)",
+                                         params=[ds_id]).collect()[0][0])
+    except Exception as e:
+        st.error(f"\u274c  Schema check failed: {e}")
+        return
+    status, changes = res.get("status"), res.get("changes") or []
+    if status == "BREAKING":
+        st.error(f"\U0001f6a8  Breaking schema change \u2014 rules affected: {res.get('broken_rule_ids') or 'all'}. "
+                 f"Policy: **{res.get('policy')}**.")
+    elif status == "INFO":
+        st.warning("\u26a0\ufe0f  The schema changed, but no rule depends on the changed columns. "
+                   "If auto-accept is on, the next run or scan makes it the new baseline.")
+    elif status == "BASELINE_CREATED":
+        st.info("\u2139\ufe0f  No baseline existed \u2014 the current schema was saved as the baseline.")
+    elif status == "CHECK_FAILED":
+        st.error(f"\u274c  The schema check failed: {res.get('error')}. Runs are blocked until it works again "
+                 f"(policy WARN runs the rules anyway).")
+    else:
+        st.success("\u2705  No schema drift: the source matches the baseline.")
+
+    if changes:
+        st.dataframe(pd.DataFrame([{
+            "Change": c.get("change_type"), "Column": c.get("column_name"), "New name": c.get("new_column_name"),
+            "Old type": c.get("old_type"), "New type": c.get("new_type"), "Severity": c.get("severity"),
+            "Rules affected": ", ".join(str(x) for x in c.get("affected_rule_ids") or []),
+            "Also affects": ", ".join(c.get("affects") or []), "Detail": c.get("detail")} for c in changes]),
+            use_container_width=True, hide_index=True)
+
+    cur = session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P, COALESCE(AUTO_ACCEPT_INFO_DRIFT, TRUE) AS A "
+                      f"FROM {FQN}.DQ_DATASET WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]
+    cur_policy = cur["P"]
+    p1, p2 = st.columns([3, 1])
+    with p1:
+        new_policy = POLICY_OPTIONS[st.selectbox(
+            "If the source schema changes", list(POLICY_OPTIONS.keys()), help=POLICY_HELP, key=f"drift_pol_{ds_id}",
+            index=list(POLICY_OPTIONS.values()).index(cur_policy) if cur_policy in POLICY_OPTIONS.values() else 0)]
+        new_auto = st.toggle(
+            "Auto-accept changes that affect no rule", value=bool(cur["A"]), key=f"drift_auto_{ds_id}",
+            help="When a run or the daily scan finds only INFO changes (e.g. a new column), the current schema "
+                 "becomes the baseline and the changes are closed as accepted by AUTO_INFO.")
+    with p2:
+        st.write("")
+        if st.button("Save policy", key=f"drift_pol_save_{ds_id}", use_container_width=True):
+            session.sql(f"UPDATE {FQN}.DQ_DATASET SET DRIFT_POLICY = ?, AUTO_ACCEPT_INFO_DRIFT = ? WHERE DATASET_ID = ?",
+                        params=[new_policy, new_auto, ds_id]).collect()
+            st.success("\u2705  Policy saved.")
+
+    if changes and status != "CHECK_FAILED":
+        st.markdown("**Accept the new schema**")
+        st.caption("Makes the current source schema the baseline and closes the open changes. "
+                   "Optionally point rules, key columns and the incremental column at renamed columns.")
+        live_names = [c["name"] for c in res.get("live_columns") or []]
+        col_map = {}
+        for c in changes:
+            if c.get("change_type") == "RENAMED":
+                col_map[c["column_name"]] = st.text_input(
+                    f"Rules on {c['column_name']} should now use", value=c.get("new_column_name") or "",
+                    key=f"drift_map_{ds_id}_{c['column_name']}")
+            elif c.get("change_type") == "DROPPED" and (c.get("affected_rule_ids") or c.get("affects")):
+                pick = st.selectbox(f"Replacement for dropped column {c['column_name']}",
+                                    ["(no replacement)"] + live_names, key=f"drift_map_{ds_id}_{c['column_name']}")
+                if pick != "(no replacement)":
+                    col_map[c["column_name"]] = pick
+        col_map = {k: v.strip() for k, v in col_map.items() if v and v.strip()}
+        ok = st.checkbox("I reviewed the changes above", key=f"drift_ok_{ds_id}")
+        if st.button("\u2705  Accept new schema", type="primary", disabled=not ok, key=f"drift_accept_{ds_id}"):
+            out = json_lib.loads(session.sql(f"CALL {FQN}.SP_ACCEPT_SCHEMA_BASELINE(?, ?, 'ACCEPTED')",
+                                             params=[ds_id, json_lib.dumps(col_map) if col_map else None]
+                                             ).collect()[0][0])
+            if out.get("status") == "BASELINE_ACCEPTED":
+                st.success(f"\u2705  Baseline updated ({out.get('columns')} columns). "
+                           f"Rules updated: {out.get('rules_updated') or 'none'}.")
+            else:
+                st.error(f"\u274c  {out.get('error') or out}")
+
+    with st.expander("Baseline vs current columns"):
+        base = session.sql(f"SELECT ORDINAL_POSITION AS POS, COLUMN_NAME, DATA_TYPE, BASELINE_SOURCE, CAPTURED_AT "
+                           f"FROM {FQN}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION",
+                           params=[ds_id]).to_pandas()
+        b1, b2 = st.columns(2)
+        with b1:
+            st.caption("Baseline")
+            st.dataframe(base, use_container_width=True, hide_index=True)
+        with b2:
+            st.caption("Current source")
+            st.dataframe(pd.DataFrame(res.get("live_columns") or []), use_container_width=True, hide_index=True)
+    with st.expander("Drift history"):
+        st.dataframe(session.sql(
+            f"SELECT DRIFT_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME, OLD_TYPE, NEW_TYPE, SEVERITY, STATUS, "
+            f"FIRST_SEEN_AT, LAST_SEEN_AT, SEEN_COUNT, ALERTED_AT, RESOLVED_BY, RESOLVED_AT FROM {FQN}.DQ_SCHEMA_DRIFT_LOG "
+            f"WHERE DATASET_ID = ? ORDER BY DRIFT_ID DESC LIMIT 100", params=[ds_id]).to_pandas(),
+            use_container_width=True, hide_index=True)
+*
+¢ıùŸ ab250f36360d1e13c6e42d7da646973a
+i
+app/pages/__init__.py$# DQ Framework page modules package
+*
+õËùŸ f871c1e7e9747fb5cda919bd98881da1
+’R
+app/pages/home.pyìR# Dashboard/Home page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import pandas as pd
+from shared.db import session, FQN
+from shared.helpers import sev_badge, pct_bar, empty_state, div, sticky_header, SEV_CSS
+from shared.charts import chart_donut
+
+# Shared Snowflake dashboard: dashboard/dq-cost.dash
+COST_DASHBOARD_URL = "https://app.snowflake.com/hdfeymr/tigeranalytics_partner/#/artifact/8b008a6e-549d-46b6-9d8c-14d38db53202"
+
+
+def page():
+    sticky_header("Home", "Overview of data quality health",
+                  link=("Cost dashboard", COST_DASHBOARD_URL))
+
+    @st.cache_data(ttl=60)
+    def dash_stats():
+        p = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_PROJECTS").to_pandas()["C"][0])
+        d = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_DATASET").to_pandas()["C"][0])
+        rt = int(session.sql(f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG").to_pandas()["C"][0])
+        ra = int(session.sql(
+            f"SELECT COUNT(*) c FROM {FQN}.DQ_RULE_CONFIG WHERE IS_ACTIVE=TRUE"
+        ).to_pandas()["C"][0])
+        return p, d, rt, ra
+
+    @st.cache_data(ttl=60)
+    def dash_sev_dist():
+        return session.sql(
+            f"SELECT SEVERITY, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
+            f"WHERE IS_ACTIVE=TRUE GROUP BY SEVERITY ORDER BY CNT DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_dim_dist():
+        return session.sql(
+            f"SELECT DIMENSION, COUNT(*) CNT FROM {FQN}.DQ_RULE_CONFIG "
+            f"GROUP BY DIMENSION ORDER BY CNT DESC"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_recent_runs():
+        return session.sql(f"""
+            SELECT d.DATASET_NAME, l.RUN_STATUS,
+                   l.SUCCESSFULL_EXPECTATIONS, l.UNSUCCESSFULL_EXPECTATIONS,
+                   l.SUCCESS_PERCENT, l.CREATED_TIMESTAMP,
+                   COALESCE(l.RUN_MODE, 'FULL') AS RUN_MODE, l.ROWS_IN_WINDOW
+            FROM {FQN}.DQ_DATASET_RUN_LOG l
+            LEFT JOIN {FQN}.DQ_DATASET d ON l.DATASET_ID = d.DATASET_ID
+            -- Incremental runs where every rule had no new rows say nothing about health
+            WHERE NOT (COALESCE(l.EVALUATED_EXPECTATIONS, 0) = 0 AND COALESCE(l.RULES_SKIPPED, 0) > 0)
+            ORDER BY l.CREATED_TIMESTAMP DESC LIMIT 8
+        """).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def dash_recon_health():
+        try:
+            return session.sql(f"""
+                SELECT d.DATASET_NAME,
+                       SUM(CASE WHEN rr.RESULT='PASS' THEN 1 ELSE 0 END) AS PASSED,
+                       COUNT(*) AS TOTAL, MAX(rr.AUDIT_TIMESTAMP) AS LAST_RUN
+                FROM {FQN}.DQ_RECON_RESULTS rr
+                LEFT JOIN {FQN}.DQ_DATASET d ON rr.DATASET_ID = d.DATASET_ID
+                WHERE rr.DATASET_RUN_ID IN (
+                    SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS GROUP BY DATASET_ID
+                )
+                GROUP BY d.DATASET_NAME
+            """).to_pandas()
+        except Exception:
+            return pd.DataFrame()
+
+    @st.cache_data(ttl=60)
+    def dash_audit():
+        return session.sql(f"""
+            SELECT CREATED_BY AS "User", CREATED_TIMESTAMP AS "Timestamp",
+                   'Project Created' AS "Action", PROJECT_NAME AS "Detail"
+            FROM {FQN}.DQ_PROJECTS
+            UNION ALL
+            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Dataset Created', DATASET_NAME
+            FROM {FQN}.DQ_DATASET
+            UNION ALL
+            SELECT CREATED_BY, CREATED_TIMESTAMP, 'Rule Created', EXPECTATION_NAME
+            FROM {FQN}.DQ_RULE_CONFIG
+            ORDER BY "Timestamp" DESC LIMIT 20
+        """).to_pandas()
+
+    p, d, rt, ra = dash_stats()
+    active_pct = round(100 * ra / rt) if rt else 0
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1: st.metric("Projects", p)
+    with k2: st.metric("Datasets", d)
+    with k3: st.metric("Total Rules", rt)
+    with k4: st.metric("Active Rules", ra, delta=f"{active_pct}% activated")
+
+    # Open breaking schema drift (V1.9.0)
+    try:
+        _drift = session.sql(
+            f"SELECT d.DATASET_NAME, COUNT(*) AS N FROM {FQN}.DQ_SCHEMA_DRIFT_LOG l "
+            f"LEFT JOIN {FQN}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
+            f"WHERE l.STATUS = 'OPEN' AND l.SEVERITY = 'BREAKING' GROUP BY d.DATASET_NAME ORDER BY N DESC").to_pandas()
+        if not _drift.empty:
+            st.error("\U0001f9ec  **Breaking schema changes** in: "
+                     + ", ".join(f"{r.DATASET_NAME} ({int(r.N)})" for r in _drift.itertuples())
+                     + " \u2014 review them in Datasets \u203a Schema.")
+    except Exception:
+        pass
+
+    recon_health = dash_recon_health()
+    if not recon_health.empty:
+        failed_recon = recon_health[recon_health["PASSED"] < recon_health["TOTAL"]]
+        if not failed_recon.empty:
+            names = ", ".join(failed_recon["DATASET_NAME"].dropna().tolist())
+            st.error(f"\u26a0\ufe0f  **Reconciliation failures detected** in: {names}")
+        else:
+            st.success(f"\u2705  All reconciliation checks passing across {len(recon_health)} dataset(s).")
+
+    div()
+    col_l, col_r = st.columns([5, 7])
+
+    with col_l:
+        st.markdown("## Severity Distribution")
+        sev_df = dash_sev_dist()
+        sev_colors = SEV_CSS
+        if not sev_df.empty:
+            for _, row in sev_df.iterrows():
+                s = str(row["SEVERITY"]).upper()
+                cnt = int(row["CNT"])
+                pct = round(100 * cnt / rt) if rt else 0
+                c = sev_colors.get(s, "var(--ta-orange)")
+                st.markdown(f"""
+                <div style="margin-bottom:.75rem">
+                  <div style="display:flex;justify-content:space-between;
+                              font-size:.8125rem;font-weight:600;margin-bottom:4px">
+                    <span>{sev_badge(s)}</span>
+                    <span style="color:var(--c-text-sub)">{cnt} rules</span>
+                  </div>
+                  {pct_bar(pct, c)}
+                </div>""", unsafe_allow_html=True)
+        else:
+            empty_state("\U0001f4ca", "No rules yet")
+
+        st.markdown("## By Dimension")
+        dim_df = dash_dim_dist()
+        if not dim_df.empty:
+            dim_pal = {"COMPLETENESS": "#3FB950", "UNIQUENESS": "#58A6FF", "VALIDITY": "#FFA657",
+                       "CONSISTENCY": "#BC8CFF", "ACCURACY": "#FF7B72", "TIMELINESS": "#79C0FF",
+                       "SCHEMA": "#D29922", "RECONCILIATION": "#F15A22", "VOLUME": "#39D353",
+                       "NUMERIC": "#A371F7", "FRESHNESS": "#56D4DD", "CONFORMITY": "#E3B341", "SQL": "#FF7B72"}
+            st.altair_chart(chart_donut(dim_df, "DIMENSION", "CNT", dim_pal, height=240),
+                            use_container_width=True)
+        else:
+            st.caption("No rules configured yet.")
+
+        if not recon_health.empty:
+            st.markdown("## Reconciliation Health")
+            for _, r in recon_health.iterrows():
+                ok = int(r["PASSED"]) == int(r["TOTAL"])
+                pct = round(100 * int(r["PASSED"]) / int(r["TOTAL"])) if r["TOTAL"] else 0
+                c = "var(--c-green)" if ok else "var(--c-red)"
+                ts = (pd.to_datetime(r["LAST_RUN"]).strftime("%b %d %H:%M")
+                       if pd.notna(r.get("LAST_RUN")) else "")
+                st.markdown(f"""
+                <div class="info-item">
+                  <span class="info-label">{r['DATASET_NAME']}</span>
+                  <span style="display:flex;align-items:center;gap:.75rem">
+                    <span style="font-size:.75rem;color:var(--c-text-muted)">{ts}</span>
+                    <span style="font-weight:800;color:{c}">{pct}%</span>
+                  </span>
+                </div>""", unsafe_allow_html=True)
+
+    with col_r:
+        st.markdown("## Recent Executions")
+        try:
+            runs_df = dash_recent_runs()
+            if not runs_df.empty:
+                for _, r in runs_df.iterrows():
+                    sp = float(r.get("SUCCESS_PERCENT", 0) or 0)
+                    passed = int(r.get("SUCCESSFULL_EXPECTATIONS", 0) or 0)
+                    failed = int(r.get("UNSUCCESSFULL_EXPECTATIONS", 0) or 0)
+                    color = "var(--c-green)" if sp >= 100 else "var(--c-amber)" if sp >= 80 else "var(--c-red)"
+                    ts = (pd.to_datetime(r["CREATED_TIMESTAMP"]).strftime("%b %d %H:%M")
+                          if pd.notna(r["CREATED_TIMESTAMP"]) else "")
+                    mode_tag = ""
+                    if r.get("RUN_MODE") == "INCREMENTAL":
+                        _rows = int(r["ROWS_IN_WINDOW"]) if pd.notna(r.get("ROWS_IN_WINDOW")) else "?"
+                        mode_tag = (f' <span style="font-size:.7rem;color:var(--c-text-muted);font-weight:500">'
+                                    f'\u00b7 incremental, {_rows} new rows</span>')
+                    st.markdown(f"""
+                    <div style="background:var(--c-surface2);border:1px solid var(--c-border);
+                                border-radius:var(--r-md);padding:.875rem 1rem;margin-bottom:.5rem">
+                      <div style="display:flex;justify-content:space-between;align-items:center">
+                        <span style="font-weight:600;font-size:.875rem">{r['DATASET_NAME']}{mode_tag}</span>
+                        <span style="font-size:.75rem;color:var(--c-text-sub)">{ts}</span>
+                      </div>
+                      <div style="display:flex;gap:.75rem;margin-top:.375rem;
+                                  font-size:.8rem;color:var(--c-text-sub)">
+                        <span>\u2713 {passed}</span><span>\u2717 {failed}</span>
+                        <span style="color:{color};font-weight:700">{sp:.1f}%</span>
+                      </div>
+                      {pct_bar(sp, color)}
+                    </div>""", unsafe_allow_html=True)
+            else:
+                empty_state("\u23f1\ufe0f", "No executions yet", "Run DQ rules to see results here")
+        except Exception:
+            st.info("Run history not available yet.")
+
+    div()
+    st.markdown("## Recent Activity")
+    try:
+        audit_df = dash_audit()
+        if not audit_df.empty:
+            st.dataframe(audit_df, use_container_width=True, hide_index=True,
+                column_config={"Timestamp": st.column_config.DatetimeColumn(
+                    format="MMM DD, YYYY HH:mm")})
+        else:
+            empty_state("\U0001f4cb", "No activity yet")
+    except Exception:
+        st.info("Audit log not available.")
+*
+õËùŸ 5d9eb53c14812f7cc3ddc4e196eb64d9
+¬<
+app/pages/library.py˝;# Rule Library page: reusable rule templates, rule sets, usage and template sync
+# Co-authored with CoCo
+
+import json as json_lib
+import streamlit as st
+from shared.db import session, FQN
+from shared.helpers import empty_state, sticky_header
+from pages.reuse import call_library, load_rule_sets
+
+SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+
+
+@st.cache_data(ttl=60)
+def load_templates():
+    return session.sql(f"""
+        SELECT t.TEMPLATE_ID, t.TEMPLATE_NAME, t.EXPECTATION_NAME, t.SEVERITY, t.DIMENSION, t.VERSION,
+               t.COLUMN_TEMPLATE, t.KWARGS_TEMPLATE, t.RULE_DESCRIPTION,
+               LISTAGG(DISTINCT s.RULE_SET_NAME, ', ') AS RULE_SETS,
+               COUNT(DISTINCT r.RULE_CONFIG_ID) AS USED_BY,
+               COUNT(DISTINCT IFF(r.TEMPLATE_VERSION < t.VERSION AND NOT COALESCE(r.IS_OVERRIDDEN, FALSE),
+                                  r.RULE_CONFIG_ID, NULL)) AS OUT_OF_DATE
+        FROM {FQN}.DQ_RULE_TEMPLATE t
+        LEFT JOIN {FQN}.DQ_RULE_SET_MEMBER m ON m.TEMPLATE_ID = t.TEMPLATE_ID
+        LEFT JOIN {FQN}.DQ_RULE_SET s ON s.RULE_SET_ID = m.RULE_SET_ID
+        LEFT JOIN {FQN}.DQ_RULE_CONFIG r ON r.TEMPLATE_ID = t.TEMPLATE_ID
+        WHERE t.IS_ACTIVE
+        GROUP BY ALL
+        ORDER BY t.TEMPLATE_ID
+    """).to_pandas()
+
+
+@st.cache_data(ttl=60)
+def load_usage(template_id):
+    return session.sql(
+        f"SELECT d.PROJECT_NAME, d.DATASET_NAME, r.RULE_CONFIG_ID, r.COLUMN_NAME, r.SEVERITY, r.TEMPLATE_VERSION, "
+        f"COALESCE(r.IS_OVERRIDDEN, FALSE) AS OVERRIDDEN "
+        f"FROM {FQN}.DQ_RULE_CONFIG r JOIN {FQN}.DQ_DATASET d ON d.DATASET_ID = r.DATASET_ID "
+        f"WHERE r.TEMPLATE_ID = ? ORDER BY 1, 2", params=[template_id]).to_pandas()
+
+
+@st.cache_data(ttl=60)
+def load_dataset_rules():
+    return session.sql(
+        f"SELECT r.RULE_CONFIG_ID, d.PROJECT_NAME, d.DATASET_NAME, r.EXPECTATION_NAME, r.COLUMN_NAME, r.SEVERITY "
+        f"FROM {FQN}.DQ_RULE_CONFIG r JOIN {FQN}.DQ_DATASET d ON d.DATASET_ID = r.DATASET_ID "
+        f"WHERE r.IS_ACTIVE AND r.TEMPLATE_ID IS NULL ORDER BY 2, 3, 1").to_pandas()
+
+
+def _refresh():
+    load_templates.clear()
+    load_rule_sets.clear()
+    load_dataset_rules.clear()
+    load_usage.clear()
+
+
+def page():
+    sticky_header("Configuration &rsaquo; Rule Library", "Reusable rule templates and rule sets")
+    tab_tpl, tab_new = st.tabs(["\U0001f4da  Templates & rule sets", "\u2795  Save rules as templates"])
+
+    with tab_new:
+        st.caption("Turn existing rules into templates. Column names and source tables become placeholders, "
+                   "so the template can be applied to any dataset from the Rules page \u203a Reuse rules.")
+        rules = load_dataset_rules()
+        if rules.empty:
+            empty_state("\u2699\ufe0f", "No unlinked rules", "Every active rule already comes from a template.")
+        else:
+            rules.insert(0, "SELECT", False)
+            ed = st.data_editor(rules, hide_index=True, use_container_width=True, key="lib_rules",
+                                disabled=[c for c in rules.columns if c != "SELECT"],
+                                column_config={"SELECT": st.column_config.CheckboxColumn("Pick")})
+            picked = [int(x) for x in ed.loc[ed["SELECT"], "RULE_CONFIG_ID"]]
+            sets = load_rule_sets()
+            c1, c2 = st.columns(2)
+            with c1:
+                set_name = st.selectbox("Add to rule set", ["\u2795 New rule set\u2026"] + list(sets["RULE_SET_NAME"]),
+                                        key="lib_set")
+            with c2:
+                new_name = st.text_input("New rule set name", key="lib_new_set",
+                                         disabled=set_name != "\u2795 New rule set\u2026")
+            desc = st.text_input("Description (optional)", key="lib_desc")
+            target = new_name.strip() if set_name == "\u2795 New rule set\u2026" else set_name
+            if st.button(f"\U0001f4be  Save {len(picked)} rule(s) as templates", type="primary",
+                         disabled=not picked or not target, key="lib_save"):
+                out = call_library("SAVE_TEMPLATES", {"rule_config_ids": picked, "rule_set_name": target,
+                                                      "description": desc or None})
+                if out.get("status") == "SUCCESS":
+                    st.success(f"Saved {len(out['templates'])} template(s) to \u201c{target}\u201d. "
+                               "The original rules are now linked to them.")
+                    _refresh()
+                else:
+                    st.error(f"Save failed: {out.get('error') or out}")
+
+    with tab_tpl:
+        tpl = load_templates()
+        if tpl.empty:
+            empty_state("\U0001f4da", "No templates yet", "Use \u2018Save rules as templates\u2019 to create some.")
+            return
+        st.dataframe(tpl[["TEMPLATE_ID", "TEMPLATE_NAME", "RULE_SETS", "SEVERITY", "VERSION", "USED_BY", "OUT_OF_DATE"]],
+                     hide_index=True, use_container_width=True,
+                     column_config={"USED_BY": "Used by (rules)", "OUT_OF_DATE": "Not yet synced"})
+        opts = {f"#{r.TEMPLATE_ID} \u00b7 {r.TEMPLATE_NAME}": r for r in tpl.itertuples()}
+        t = opts[st.selectbox("Template", list(opts), key="lib_tpl")]
+        meta = json_lib.loads(t.KWARGS_TEMPLATE)
+
+        c1, c2 = st.columns([1, 2])
+        with c1:
+            sev = st.selectbox("Severity", SEVERITIES,
+                               index=SEVERITIES.index(t.SEVERITY) if t.SEVERITY in SEVERITIES else 2,
+                               key=f"lib_sev_{t.TEMPLATE_ID}")
+            col_label = t.COLUMN_TEMPLATE or "\u2014"
+            st.caption(f"Column: `{col_label}` \u00b7 version {t.VERSION}")
+        with c2:
+            kw_txt = st.text_area("Config template (JSON)", json_lib.dumps(meta.get("kwargs"), indent=2), height=180,
+                                  key=f"lib_kw_{t.TEMPLATE_ID}",
+                                  help="{{COL:X}} = column mapped per dataset; {{SOURCE_*}} / {{RECON_*}} = "
+                                       "resolved from the dataset's matching CORE table.")
+        b1, b2, _ = st.columns([1.4, 1, 3])
+        with b1:
+            if st.button("\U0001f4be  Save & sync linked rules", type="primary", key=f"lib_upd_{t.TEMPLATE_ID}"):
+                try:
+                    kw_new = json_lib.loads(kw_txt)
+                except ValueError as e:
+                    st.error(f"Config is not valid JSON: {e}")
+                    kw_new = None
+                if kw_new is not None:
+                    out = call_library("UPDATE_TEMPLATE", {"template_id": int(t.TEMPLATE_ID), "severity": sev,
+                                                           "kwargs_template": kw_new})
+                    _show_sync(out)
+        with b2:
+            if st.button("\U0001f504  Sync only", key=f"lib_sync_{t.TEMPLATE_ID}"):
+                _show_sync(call_library("SYNC", {"template_id": int(t.TEMPLATE_ID)}))
+
+        st.markdown("**Where it's used**")
+        use = load_usage(int(t.TEMPLATE_ID))
+        if use.empty:
+            st.caption("Not applied to any dataset yet.")
+        else:
+            st.dataframe(use, hide_index=True, use_container_width=True)
+
+
+def _show_sync(out):
+    if out.get("status") != "SUCCESS":
+        st.error(f"Sync failed: {out.get('error') or out}")
+        return
+    rows = out.get("rules") or []
+    upd = sum(1 for r in rows if r["status"] == "UPDATED")
+    st.success(f"Template v{out['version']}: {upd} linked rule(s) updated.")
+    for r in rows:
+        if r["status"] != "UPDATED":
+            st.warning(f"Rule {r['rule_config_id']} {r['status'].lower()}: {r.get('reason')}")
+    _refresh()
+*
+õËùŸ 02cc205c6159682c8284c03875ce05bf
+â!
+app/pages/projects.py√ # Projects CRUD page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+from shared.db import session, FQN
+from shared.helpers import empty_state, flush_toast, search_df, paginate, dialog, sticky_header
+
+
+def page():
+    sticky_header("Configuration &rsaquo; Projects", "Manage DQ projects")
+
+    @st.cache_data(ttl=60)
+    def load_projects():
+        return session.sql(
+            f"SELECT PROJECT_ID,BU_NAME,APP_NAME,PROJECT_NAME,PROJECT_DESC,"
+            f"CREATED_BY,CREATED_TIMESTAMP FROM {FQN}.DQ_PROJECTS "
+            f"ORDER BY CREATED_TIMESTAMP DESC"
+        ).to_pandas()
+
+    projects_df = load_projects()
+
+    @dialog("\u2795  New Project")
+    def new_project_dialog():
+        st.markdown('<div class="card-title">\U0001f4c1  Project Details</div>', unsafe_allow_html=True)
+        p_name = st.text_input("Project Name *", placeholder="e.g., Monthly Reconciliation DQ", key="np_name")
+        c1, c2 = st.columns(2)
+        with c1:
+            p_bu = st.text_input("Business Unit", placeholder="e.g., Finance", key="np_bu")
+        with c2:
+            p_app = st.text_input("Application", placeholder="e.g., SAP, Salesforce", key="np_app")
+        p_desc = st.text_area("Description", placeholder="Purpose of this project\u2026",
+                               height=90, key="np_desc")
+        if st.button("\u2728  Create Project", use_container_width=True,
+                     type="primary", key="np_submit"):
+            if not p_name.strip():
+                st.error("\u274c  Project Name is required.")
+            else:
+                try:
+                    nid = int(session.sql(
+                        f"SELECT COALESCE(MAX(PROJECT_ID),0)+1 n FROM {FQN}.DQ_PROJECTS"
+                    ).to_pandas()["N"][0])
+                    session.sql(
+                        f"INSERT INTO {FQN}.DQ_PROJECTS "
+                        f"(PROJECT_ID,BU_NAME,APP_NAME,PROJECT_NAME,PROJECT_DESC,"
+                        f"CREATED_BY,CREATED_TIMESTAMP) "
+                        f"VALUES(?,?,?,?,?,CURRENT_USER(),CURRENT_TIMESTAMP())",
+                        params=[nid, (p_bu or "").upper() or None,
+                                (p_app or "").upper() or None,
+                                p_name.strip().upper(),
+                                p_desc.strip().capitalize() or None],
+                    ).collect()
+                    load_projects.clear()
+                    st.session_state["_toast_msg"] = f"Project {p_name.upper()} created \u2014 ID {nid}"
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"\u274c  {e}")
+
+    flush_toast()
+
+    top_l, top_r = st.columns([5, 1])
+    with top_l:
+        srch = st.text_input("\U0001f50d  Search projects\u2026",
+                             placeholder="Name, business unit, application\u2026",
+                             label_visibility="collapsed", key="p_search")
+    with top_r:
+        if st.button("\u2795  New", use_container_width=True, type="primary", key="p_new_btn"):
+            new_project_dialog()
+
+    if projects_df.empty:
+        empty_state("\U0001f4c1", "No projects yet",
+                    "Create your first project to start monitoring data quality.")
+    else:
+        filtered = search_df(projects_df, srch)
+        st.caption(f"{len(filtered)} of {len(projects_df)} projects")
+        page_df = paginate(filtered, "projects")
+        st.dataframe(page_df, use_container_width=True, hide_index=True,
+            column_config={
+                "PROJECT_ID":   st.column_config.NumberColumn("ID", width=55),
+                "BU_NAME":      st.column_config.TextColumn("Business Unit", width=140),
+                "APP_NAME":     st.column_config.TextColumn("Application", width=130),
+                "PROJECT_NAME": st.column_config.TextColumn("Project", width=180),
+                "PROJECT_DESC": st.column_config.TextColumn("Description", width=220),
+                "CREATED_BY":   st.column_config.TextColumn("Created By", width=120),
+                "CREATED_TIMESTAMP": st.column_config.DatetimeColumn(
+                    "Created", format="MMM DD, YYYY"),
+            })
+*
+õËùŸ 6a872c9e60771d939ef589417f9e5506
+‰L
+app/pages/recommend.pyùL# Rule recommendation tab: profile a dataset, get heuristic + AI rule suggestions, review and accept
+# Co-authored with CoCo
+
+import json as json_lib
+
+import pandas as pd
+import streamlit as st
+
+from shared.db import session, FQN
+from shared.helpers import empty_state
+
+MODELS = ["claude-sonnet-4-5", "claude-sonnet-4-6", "llama3.3-70b", "mistral-large2"]  # verified in this account
+SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+
+
+def _latest_profile(ds_id):
+    return session.sql(
+        f"SELECT RUN_ID, TOTAL_ROWS, PROFILED_ROWS, IS_SAMPLED, TOTAL_COLUMNS, NULL_PERCENT, DUPLICATE_COUNT, PROFILED_AT "
+        f"FROM {FQN}.PROFILER_DATASET_STATS WHERE DATASET_ID = ? ORDER BY PROFILED_AT DESC LIMIT 1",
+        params=[ds_id]).to_pandas()
+
+
+def _profile_columns(run_id):
+    return session.sql(
+        f"SELECT COLUMN_NAME, DATA_TYPE, COLUMN_GROUP, IS_PII, COLUMN_MISSING_PERCENTAGE, COLUMN_DISTINCT_COUNT, "
+        f"COLUMN_IS_UNIQUE, COLUMN_MIN_VALUE, COLUMN_MAX_VALUE, COLUMN_COMMENT, COLUMN_ALERT "
+        f"FROM {FQN}.PROFILER_ATTRIBUTE_STATS WHERE RUN_ID = ? ORDER BY COLUMN_ID", params=[run_id]).to_pandas()
+
+
+def _pending(ds_id):
+    return session.sql(
+        f"SELECT RECOMMENDATION_ID, EXPECTATION_ID, EXPECTATION_NAME, COLUMN_NAME, KWARGS::VARCHAR AS KWARGS, "
+        f"DIMENSION, SEVERITY, RATIONALE, CONFIDENCE, SOURCE, VALIDATION_STATUS, VALIDATION_MSG, PASS_RATE "
+        f"FROM {FQN}.DQ_RULE_RECOMMENDATIONS WHERE DATASET_ID = ? AND STATUS = 'PENDING' "
+        f"ORDER BY CASE SEVERITY WHEN 'CRITICAL' THEN 1 WHEN 'HIGH' THEN 2 WHEN 'MEDIUM' THEN 3 ELSE 4 END, "
+        f"CONFIDENCE DESC", params=[ds_id]).to_pandas()
+
+
+def _accept(ds_id, rows):
+    created = []
+    for _, r in rows.iterrows():
+        kw = json_lib.loads(r["KWARGS"]) if r["KWARGS"] else {}
+        chk = session.sql(f"SELECT CHECK_TYPE FROM {FQN}.DQ_EXPECTATION_MASTER WHERE EXPECTATION_ID = ?",
+                          params=[int(r["EXPECTATION_ID"])]).to_pandas()
+        check_type = str(chk["CHECK_TYPE"][0]).upper() if not chk.empty else None
+        col = kw.get("column") or (",".join(v for k, v in kw.items() if k in ("column_A", "column_B") and v) or None)
+        nid = int(session.sql(f"SELECT COALESCE(MAX(RULE_CONFIG_ID), 0) + 1 N FROM {FQN}.DQ_RULE_CONFIG")
+                  .to_pandas()["N"][0])
+        session.sql(
+            f"INSERT INTO {FQN}.DQ_RULE_CONFIG (RULE_CONFIG_ID, EXPECTATION_ID, DATASET_ID, EXPECTATION_NAME, "
+            f"EXPECTATION_TYPE, CHECK_TYPE, KWARGS, DIMENSION, COLUMN_NAME, RULE_DESCRIPTION, NATURAL_LANG_RULE, "
+            f"SEVERITY, IS_ACTIVE, CREATED_BY, CREATED_TIMESTAMP) "
+            f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, CURRENT_USER(), CURRENT_TIMESTAMP())",
+            params=[nid, int(r["EXPECTATION_ID"]), ds_id, r["EXPECTATION_NAME"].upper(), check_type, check_type,
+                    json_lib.dumps(kw), r["DIMENSION"], col.upper() if col else None, r["RATIONALE"],
+                    r["RATIONALE"], r["SEVERITY"]]).collect()
+        session.sql(
+            f"UPDATE {FQN}.DQ_RULE_RECOMMENDATIONS SET STATUS = 'ACCEPTED', RULE_CONFIG_ID = ?, KWARGS = PARSE_JSON(?), "
+            f"SEVERITY = ?, REVIEWED_BY = CURRENT_USER(), REVIEWED_AT = CURRENT_TIMESTAMP() WHERE RECOMMENDATION_ID = ?",
+            params=[nid, json_lib.dumps(kw), r["SEVERITY"], int(r["RECOMMENDATION_ID"])]).collect()
+        created.append(nid)
+    return created
+
+
+def _reject(rows, reason):
+    for rid in rows["RECOMMENDATION_ID"]:
+        session.sql(
+            f"UPDATE {FQN}.DQ_RULE_RECOMMENDATIONS SET STATUS = 'REJECTED', REJECT_REASON = ?, "
+            f"REVIEWED_BY = CURRENT_USER(), REVIEWED_AT = CURRENT_TIMESTAMP() WHERE RECOMMENDATION_ID = ?",
+            params=[reason or None, int(rid)]).collect()
+
+
+def render_recommend_tab(ds_id, ds_name, on_change=None):
+    st.caption("CoCo profiles the dataset, proposes rules from the statistics and column descriptions, "
+               "and dry-runs each rule on current data. Nothing is created until you accept it.")
+
+    c1, c2, c3, c4 = st.columns([1.2, 1.4, 1.2, 1.2])
+    with c1:
+        use_ai = st.toggle("Use AI (Cortex)", value=True, key="rec_ai",
+                           help="Off = statistics-based suggestions only (no AI cost)")
+    with c2:
+        model = st.selectbox("Model", MODELS, key="rec_model", disabled=not use_ai, label_visibility="collapsed")
+    with c3:
+        do_profile = st.button("\U0001f50d  Profile", use_container_width=True, key="rec_profile")
+    with c4:
+        do_rec = st.button("\u2728  Recommend", type="primary", use_container_width=True, key="rec_go")
+
+    if do_profile:
+        with st.spinner("Profiling dataset\u2026"):
+            res = json_lib.loads(session.sql(f"CALL {FQN}.SP_DATA_PROFILER(?)", params=[ds_id]).collect()[0][0])
+        if res.get("status") == "SUCCESS":
+            st.success(f"Profiled {res['columns']} columns over {res['profiled_rows']:,} rows"
+                       + (" (sampled)" if res.get("sampled") else ""))
+        else:
+            st.error(f"Profiling failed: {res.get('error') or res.get('reason')}")
+    if do_rec:
+        with st.spinner("Generating recommendations\u2026" + (" (AI review can take ~30s)" if use_ai else "")):
+            res = json_lib.loads(session.sql(f"CALL {FQN}.SP_RECOMMEND_DQ_RULES(?, ?, ?, FALSE)",
+                                             params=[ds_id, use_ai, model]).collect()[0][0])
+        if res.get("status") == "SUCCESS":
+            src = ", ".join(f"{k}: {v}" for k, v in (res.get("by_source") or {}).items())
+            st.success(f"{res['recommended']} recommendations ({src})"
+                       + (f" \u00b7 {res['dropped_by_ai']} weak candidates dropped by AI" if res.get("dropped_by_ai") else ""))
+            if res.get("note"):
+                st.warning(res["note"])
+        else:
+            st.error(f"Recommendation failed: {res}")
+
+    prof = _latest_profile(ds_id)
+    if not prof.empty:
+        p = prof.iloc[0]
+        with st.expander(f"\U0001f4ca  Latest profile \u00b7 {int(p['TOTAL_ROWS']):,} rows \u00b7 "
+                         f"{int(p['TOTAL_COLUMNS'])} columns \u00b7 {p['PROFILED_AT']:%Y-%m-%d %H:%M}", expanded=False):
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Profiled rows", f"{int(p['PROFILED_ROWS']):,}", "sampled" if p["IS_SAMPLED"] else None)
+            m2.metric("Null cells", f"{float(p['NULL_PERCENT']):.2f}%")
+            m3.metric("Duplicate rows (approx.)", f"{int(p['DUPLICATE_COUNT']):,}")
+            st.dataframe(_profile_columns(p["RUN_ID"]), use_container_width=True, hide_index=True)
+
+    recs = _pending(ds_id)
+    if recs.empty:
+        empty_state("\u2728", "No pending recommendations",
+                    f"Click \u2018Recommend\u2019 to get rule suggestions for \u201c{ds_name}\u201d.")
+        return
+
+    recs.insert(0, "SELECT", recs["VALIDATION_STATUS"] == "VALID")
+    st.caption(f"{len(recs)} pending \u00b7 edit severity or arguments inline, tick rows, then accept or reject.")
+    edited = st.data_editor(
+        recs, use_container_width=True, hide_index=True, key=f"rec_editor_{ds_id}",
+        disabled=[c for c in recs.columns if c not in ("SELECT", "SEVERITY", "KWARGS")],
+        column_order=["SELECT", "EXPECTATION_NAME", "COLUMN_NAME", "KWARGS", "SEVERITY", "PASS_RATE",
+                      "CONFIDENCE", "SOURCE", "VALIDATION_STATUS", "RATIONALE", "VALIDATION_MSG"],
+        column_config={
+            "SELECT": st.column_config.CheckboxColumn("\u2714", width=40),
+            "EXPECTATION_NAME": st.column_config.TextColumn("Rule", width=230),
+            "COLUMN_NAME": st.column_config.TextColumn("Column", width=130),
+            "KWARGS": st.column_config.TextColumn("Arguments (JSON)", width=260),
+            "SEVERITY": st.column_config.SelectboxColumn("Severity", options=SEVERITIES, width=95),
+            "PASS_RATE": st.column_config.ProgressColumn("Pass today", min_value=0, max_value=100, format="%.0f%%", width=100),
+            "CONFIDENCE": st.column_config.ProgressColumn("Confidence", min_value=0, max_value=1, format="%.2f", width=95),
+            "SOURCE": st.column_config.TextColumn("Source", width=110),
+            "VALIDATION_STATUS": st.column_config.TextColumn("Check", width=70),
+            "RATIONALE": st.column_config.TextColumn("Why", width=340),
+            "VALIDATION_MSG": st.column_config.TextColumn("Notes", width=200),
+        })
+    sel = edited[edited["SELECT"]]
+
+    a1, a2, a3 = st.columns([1.2, 2.4, 1.2])
+    with a1:
+        if st.button(f"\u2705  Accept {len(sel)}", type="primary", use_container_width=True,
+                     disabled=sel.empty, key="rec_accept"):
+            bad = []
+            for _, r in sel.iterrows():
+                try:
+                    json_lib.loads(r["KWARGS"] or "{}")
+                except ValueError:
+                    bad.append(r["EXPECTATION_NAME"])
+            if bad:
+                st.error(f"Invalid JSON in arguments for: {', '.join(bad)}")
+            elif (sel["VALIDATION_STATUS"] == "INVALID").any():
+                st.error("Untick INVALID rows before accepting.")
+            else:
+                ids = _accept(ds_id, sel)
+                st.success(f"Created {len(ids)} rule(s): {', '.join(map(str, ids))}")
+                if on_change:
+                    on_change()
+                st.rerun()
+    with a2:
+        reason = st.text_input("Reject reason", placeholder="Why these don't fit (helps the AI next time)",
+                               label_visibility="collapsed", key="rec_reason")
+    with a3:
+        if st.button(f"\u274c  Reject {len(sel)}", use_container_width=True, disabled=sel.empty, key="rec_reject"):
+            _reject(sel, reason)
+            st.rerun()
+*
+õËùŸ 81c396ba15d9ea503b3135e364b53656
+´9
+app/pages/reconciliation.pyﬂ8# Reconciliation results page for DQ Framework app
+# Co-authored with CoCo
+
+import streamlit as st
+import pandas as pd
+from shared.db import session, FQN
+from shared.helpers import empty_state, div, search_df, paginate, sticky_header
+
+
+def page():
+    sticky_header("Results &rsaquo; Reconciliation", "Source-to-target data reconciliation")
+
+    @st.cache_data(ttl=60)
+    def load_recon_datasets():
+        return session.sql(
+            f"SELECT DISTINCT d.DATASET_ID, d.DATASET_NAME "
+            f"FROM {FQN}.DQ_DATASET d "
+            f"INNER JOIN {FQN}.DQ_RECON_RESULTS rr ON d.DATASET_ID = rr.DATASET_ID "
+            f"ORDER BY d.DATASET_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=30)
+    def load_recon_results(dsid, run_id=None):
+        filt = ""
+        if run_id:
+            filt = f"AND rr.DATASET_RUN_ID = {int(run_id)}"
+        else:
+            filt = (f"AND rr.DATASET_RUN_ID = "
+                    f"(SELECT MAX(DATASET_RUN_ID) FROM {FQN}.DQ_RECON_RESULTS WHERE DATASET_ID = {int(dsid)})")
+        return session.sql(f"""
+            SELECT rr.RECON_RESULT_ID, rr.DATASET_RUN_ID, rr.RULE_CONFIG_ID,
+                   rr.LAYER, rr.DATA_SOURCE, rr.TABLE_NAME, rr.VALIDATION_ON,
+                   rr.SRC_VALUE, rr.CORE_VALUE, rr.CONFORMED_VALUE,
+                   rr.CONSUMPTION_VALUE, rr.RESULT, rr.VALIDATION_LOGIC,
+                   rr.AUDIT_TIMESTAMP
+            FROM {FQN}.DQ_RECON_RESULTS rr
+            WHERE rr.DATASET_ID = {int(dsid)} {filt}
+            ORDER BY rr.RESULT DESC, rr.AUDIT_TIMESTAMP DESC
+        """).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_recon_runs(dsid):
+        return session.sql(
+            f"SELECT DISTINCT DATASET_RUN_ID, MAX(AUDIT_TIMESTAMP) AS TS "
+            f"FROM {FQN}.DQ_RECON_RESULTS WHERE DATASET_ID = {int(dsid)} "
+            f"GROUP BY DATASET_RUN_ID ORDER BY TS DESC LIMIT 20"
+        ).to_pandas()
+
+    recon_ds = load_recon_datasets()
+    if recon_ds.empty:
+        empty_state("\U0001f504", "No reconciliation results yet",
+                    "Run a dataset with reconciliation rules to see results here.")
+        return
+
+    recon_opts = dict(zip(recon_ds["DATASET_NAME"], recon_ds["DATASET_ID"]))
+    sel_name = st.selectbox("Dataset", list(recon_opts.keys()), key="recon_ds")
+    sel_id = int(recon_opts[sel_name])
+
+    runs_df = load_recon_runs(sel_id)
+    run_labels = {}
+    for _, r in runs_df.iterrows():
+        ts = pd.to_datetime(r["TS"]).strftime("%b %d %H:%M") if pd.notna(r["TS"]) else "?"
+        run_labels[f"#{int(r['DATASET_RUN_ID'])} \u2014 {ts}"] = int(r["DATASET_RUN_ID"])
+
+    sel_run_label = st.selectbox("Run", list(run_labels.keys()), key="recon_run")
+    sel_run_id = run_labels[sel_run_label]
+
+    recon_df = load_recon_results(sel_id, sel_run_id)
+    if recon_df.empty:
+        empty_state("\U0001f4cb", "No reconciliation data for this run")
+        return
+
+    total = len(recon_df)
+    passed = int((recon_df["RESULT"].str.upper() == "PASS").sum())
+    failed = total - passed
+    pass_pct = round(100 * passed / total) if total else 0
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1: st.metric("Checks", total)
+    with k2: st.metric("Passed", passed)
+    with k3: st.metric("Failed", failed)
+    with k4: st.metric("Pass Rate", f"{pass_pct}%")
+
+    div()
+
+    tab_cards, tab_table = st.tabs(["\U0001f4cb  Detail Cards", "\U0001f4ca  Table View"])
+
+    with tab_cards:
+        for _, r in recon_df.iterrows():
+            result = str(r["RESULT"]).upper()
+            is_pass = result == "PASS"
+            cls = "recon-pass" if is_pass else "recon-fail"
+            icon = "\u2705" if is_pass else "\u274c"
+            src = str(r.get("SRC_VALUE") or "\u2014")
+            core = str(r.get("CORE_VALUE") or "\u2014")
+            conf = str(r.get("CONFORMED_VALUE") or "\u2014")
+            cons = str(r.get("CONSUMPTION_VALUE") or "\u2014")
+            layer = str(r.get("LAYER") or "")
+            validation = str(r.get("VALIDATION_ON") or "Row Count")
+
+            # Delta = gap between the two layers this check compares (e.g. CORE vs CONFORMED),
+            # i.e. the last two populated values in the Source -> Core -> Conformed -> Consumption chain
+            try:
+                vals = [int(float(v)) for v in (src, core, conf, cons) if v != "\u2014"]
+                delta = abs(vals[-1] - vals[-2]) if len(vals) >= 2 else 0
+            except (ValueError, TypeError):
+                delta = 0
+            delta_cls = "recon-delta-zero" if delta == 0 else "recon-delta-pos"
+
+            st.markdown(f"""
+            <div class="recon-check-card {cls}">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <span style="font-weight:700;font-size:.9rem">{icon}  {r.get('TABLE_NAME','')}</span>
+                <span style="font-size:.75rem;color:var(--c-text-sub)">{layer} \u00b7 {validation}</span>
+              </div>
+              <div class="recon-counts">
+                <div class="recon-count-item">
+                  <span class="recon-count-value">{src}</span>
+                  <span class="recon-count-label">Source</span>
+                </div>
+                <div class="recon-count-item">
+                  <span class="recon-count-value">{core}</span>
+                  <span class="recon-count-label">Core</span>
+                </div>
+                <div class="recon-count-item">
+                  <span class="recon-count-value">{conf}</span>
+                  <span class="recon-count-label">Conformed</span>
+                </div>
+                <div class="recon-count-item">
+                  <span class="recon-count-value">{cons}</span>
+                  <span class="recon-count-label">Consumption</span>
+                </div>
+                <div class="recon-count-item">
+                  <span class="recon-count-value {delta_cls}">{delta}</span>
+                  <span class="recon-count-label">Delta</span>
+                </div>
+              </div>
+            </div>""", unsafe_allow_html=True)
+
+    with tab_table:
+        srch = st.text_input("\U0001f50d  Search\u2026", key="recon_srch", label_visibility="collapsed")
+        show = search_df(recon_df, srch)
+        page_df = paginate(show, "recon_tbl")
+        st.dataframe(page_df, use_container_width=True, hide_index=True,
+            column_config={
+                "RECON_RESULT_ID":  st.column_config.NumberColumn("ID", width=55),
+                "DATASET_RUN_ID":   st.column_config.NumberColumn("Run", width=65),
+                "TABLE_NAME":       st.column_config.TextColumn("Table", width=140),
+                "VALIDATION_ON":    st.column_config.TextColumn("Check", width=120),
+                "SRC_VALUE":        st.column_config.TextColumn("Source", width=90),
+                "CORE_VALUE":       st.column_config.TextColumn("Core", width=90),
+                "CONFORMED_VALUE":  st.column_config.TextColumn("Conformed", width=90),
+                "CONSUMPTION_VALUE": st.column_config.TextColumn("Consumption", width=100),
+                "RESULT":           st.column_config.TextColumn("Result", width=70),
+                "AUDIT_TIMESTAMP":  st.column_config.DatetimeColumn(
+                    "Timestamp", format="MMM DD, YYYY HH:mm"),
+            })
+*
+õËùŸ 86c366ac6b8e39ea4f23de4abd2774a7
+≈:
+app/pages/reuse.pyÇ:# Reuse rules tab: apply a rule set or another dataset's rules to this dataset, with column mapping and preview
+# Co-authored with CoCo
+
+import json as json_lib
+import pandas as pd
+import streamlit as st
+from shared.db import session, FQN
+from shared.helpers import empty_state
+
+STATUS_ICON = {"VALID": "\u2705", "WARN": "\u26a0\ufe0f", "NEEDS_MAPPING": "\U0001f9e9", "INVALID": "\u274c",
+               "DUPLICATE": "\u267b\ufe0f", "SKIPPED": "\u23ed\ufe0f"}
+
+
+def call_library(action, args):
+    """Fixed CALL; action and args are bound parameters."""
+    raw = session.sql(f"CALL {FQN}.SP_RULE_LIBRARY(?, PARSE_JSON(?)::OBJECT)",
+                      params=[action, json_lib.dumps(args)]).collect()[0][0]
+    return json_lib.loads(raw) if isinstance(raw, str) else raw
+
+
+@st.cache_data(ttl=60)
+def load_rule_sets():
+    return session.sql(
+        f"SELECT s.RULE_SET_ID, s.RULE_SET_NAME, COUNT(m.TEMPLATE_ID) AS TEMPLATES "
+        f"FROM {FQN}.DQ_RULE_SET s LEFT JOIN {FQN}.DQ_RULE_SET_MEMBER m ON m.RULE_SET_ID = s.RULE_SET_ID "
+        f"GROUP BY 1, 2 ORDER BY 2").to_pandas()
+
+
+@st.cache_data(ttl=60)
+def load_other_datasets(ds_id):
+    return session.sql(
+        f"SELECT d.DATASET_ID, d.DATASET_NAME, d.PROJECT_NAME, COUNT(r.RULE_CONFIG_ID) AS RULES "
+        f"FROM {FQN}.DQ_DATASET d JOIN {FQN}.DQ_RULE_CONFIG r ON r.DATASET_ID = d.DATASET_ID AND r.IS_ACTIVE "
+        f"WHERE d.DATASET_ID <> ? GROUP BY 1, 2, 3 ORDER BY 3, 2", params=[ds_id]).to_pandas()
+
+
+def render_reuse_tab(ds_id, ds_name, on_change=None):
+    st.caption("Reuse rules from a rule set or another dataset. Columns and source tables are re-pointed at "
+               f"\u201c{ds_name}\u201d, every rule is validated and dry-run, and nothing is saved until you apply.")
+    state_key = f"reuse_{ds_id}"
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        src_type = st.radio("Reuse from", ["Rule set", "Another dataset"], horizontal=True, key=f"{state_key}_type")
+    with c2:
+        if src_type == "Rule set":
+            sets = load_rule_sets()
+            if sets.empty:
+                empty_state("\U0001f4da", "No rule sets yet",
+                            "Create one on the Rule Library page, or save existing rules as templates.")
+                return
+            opts = {f"{r.RULE_SET_NAME} ({r.TEMPLATES} rules)": int(r.RULE_SET_ID) for r in sets.itertuples()}
+            source_id = opts[st.selectbox("Rule set", list(opts), key=f"{state_key}_set")]
+        else:
+            others = load_other_datasets(ds_id)
+            if others.empty:
+                empty_state("\U0001f4e6", "No other dataset has rules yet")
+                return
+            opts = {f"{r.PROJECT_NAME} \u203a {r.DATASET_NAME} ({r.RULES} rules)": int(r.DATASET_ID)
+                    for r in others.itertuples()}
+            source_id = opts[st.selectbox("Dataset", list(opts), key=f"{state_key}_ds")]
+    link = st.toggle("Keep linked to the template (updates sync)", value=True, key=f"{state_key}_link",
+                     help="Linked rules follow later template edits. Off = independent copies. "
+                          "Copying from a dataset links only rules that came from a template.")
+    source = {"source_type": "RULE_SET" if src_type == "Rule set" else "DATASET", "source_id": source_id}
+
+    if st.button("\U0001f50d  Preview", key=f"{state_key}_preview"):
+        st.session_state[state_key] = {"source": source, "column_map": {}, "skip": []}
+    ctx = st.session_state.get(state_key)
+    if not ctx or ctx["source"] != source:
+        return
+
+    with st.spinner("Resolving and validating rules\u2026"):
+        res = call_library("REUSE", {**ctx["source"], "target_dataset_id": ds_id, "column_map": ctx["column_map"],
+                                     "skip": ctx["skip"], "link": link, "apply": False})
+    if res.get("status") != "SUCCESS":
+        st.error(f"Preview failed: {res.get('error') or res}")
+        return
+    rules = res["rules"]
+    st.markdown(" \u00b7 ".join(f"{STATUS_ICON.get(k, '')} {k.replace('_', ' ').title()}: **{v}**"
+                                for k, v in res["counts"].items()))
+
+    # column mapping for rules that need it
+    needs = {}
+    for r in rules:
+        for orig, cands in (r.get("candidates") or {}).items():
+            needs.setdefault(orig, cands)
+    new_map = dict(ctx["column_map"])
+    if needs:
+        st.markdown("**Map columns that don't exist in this dataset**")
+        cols = st.columns(min(3, len(needs)))
+        for i, (orig, cands) in enumerate(sorted(needs.items())):
+            with cols[i % len(cols)]:
+                choice = st.selectbox(orig, ["\u2014 not mapped \u2014"] + cands, key=f"{state_key}_map_{orig}",
+                                      help="Only columns of a compatible type are listed")
+                if choice != "\u2014 not mapped \u2014":
+                    new_map[orig] = choice
+
+    df = pd.DataFrame([{
+        "INCLUDE": r["status"] in ("VALID", "WARN"),
+        "STATUS": f"{STATUS_ICON.get(r['status'], '')} {r['status']}",
+        "RULE": r["expectation"], "COLUMN": r.get("column"), "SEVERITY": r.get("severity"),
+        "PASS_RATE": r.get("pass_rate"), "NOTES": "; ".join(r.get("messages") or []),
+        "CONFIG": json_lib.dumps(r.get("kwargs")) if r.get("kwargs") else None, "KEY": r["key"],
+    } for r in rules])
+    edited = st.data_editor(
+        df, hide_index=True, use_container_width=True, key=f"{state_key}_grid",
+        disabled=[c for c in df.columns if c != "INCLUDE"],
+        column_config={"KEY": None, "PASS_RATE": st.column_config.NumberColumn("Pass % today", format="%.1f"),
+                       "INCLUDE": st.column_config.CheckboxColumn("Apply"),
+                       "CONFIG": st.column_config.TextColumn("Resolved config", width="medium"),
+                       "NOTES": st.column_config.TextColumn("Notes", width="large")})
+    skip = [k for k, inc in zip(edited["KEY"], edited["INCLUDE"]) if not inc]
+
+    b1, b2, _ = st.columns([1, 1, 3])
+    with b1:
+        if st.button("\U0001f504  Re-check", key=f"{state_key}_recheck", disabled=new_map == ctx["column_map"]):
+            ctx.update({"column_map": new_map})
+            st.rerun()
+    with b2:
+        ready = [r for r in rules if r["key"] not in skip and r["status"] in ("VALID", "WARN")]
+        if st.button(f"\u2714\ufe0f  Apply {len(ready)} rule(s)", type="primary", key=f"{state_key}_apply",
+                     disabled=not ready or new_map != ctx["column_map"]):
+            with st.spinner("Creating rules\u2026"):
+                out = call_library("REUSE", {**ctx["source"], "target_dataset_id": ds_id, "column_map": new_map,
+                                             "skip": skip, "link": link, "apply": True})
+            if out.get("status") == "SUCCESS":
+                st.success(f"Created {out['applied']} rule(s) on \u201c{ds_name}\u201d.")
+                st.session_state.pop(state_key, None)
+                if on_change:
+                    on_change()
+            else:
+                st.error(f"Apply failed: {out.get('error') or out}")
+    if new_map != ctx["column_map"]:
+        st.info("Column mapping changed \u2014 click Re-check to validate before applying.")
+    blocked = [r for r in rules if r["status"] in ("NEEDS_MAPPING", "INVALID") and r["key"] not in skip]
+    if blocked:
+        st.caption(f"{len(blocked)} rule(s) can't be applied until mapped or fixed; untick them to skip.")
+*
+õËùŸ 9338704fdd6fd116b090d43d59c6af42
+Ãú
+app/pages/schedules.pyÑú# Schedules page: manage Snowflake Task-based scheduled DQ runs
+# Co-authored with CoCo
+
+import streamlit as st
+import pandas as pd
+from shared.db import session, FQN
+from shared.helpers import empty_state, flush_toast, div, style_table, sticky_header
+
+
+CRON_PRESETS = {
+    "Daily at 6 AM": "0 6 * * *",
+    "Daily at 9 AM": "0 9 * * *",
+    "Daily at midnight": "0 0 * * *",
+    "Every hour": "0 * * * *",
+    "Weekdays at 8 AM": "0 8 * * 1-5",
+    "Every Monday at 7 AM": "0 7 * * 1",
+    "First of month at 6 AM": "0 6 1 * *",
+    "Custom": "",
+}
+
+
+def page():
+    sticky_header("Execution &rsaquo; Schedules", "Automate DQ runs with Snowflake Tasks")
+    flush_toast()
+
+    @st.cache_data(ttl=30)
+    def load_schedules():
+        return session.sql(
+            f"SELECT s.SCHEDULE_ID, s.SCHEDULE_NAME, s.SCHEDULE_TYPE, s.TARGET_ID, "
+            f"s.CRON_EXPRESSION, s.TIMEZONE, s.WAREHOUSE, s.PARALLEL_JOBS, "
+            f"s.IS_ACTIVE, s.TASK_NAME, s.LAST_RECONCILED_AT, s.CREATED_BY, s.CREATED_AT, "
+            f"CASE WHEN s.SCHEDULE_TYPE = 'PROJECT' THEN p.PROJECT_NAME "
+            f"     ELSE d.DATASET_NAME END AS TARGET_NAME "
+            f"FROM {FQN}.DQ_SCHEDULE_CONFIG s "
+            f"LEFT JOIN {FQN}.DQ_PROJECTS p ON s.SCHEDULE_TYPE = 'PROJECT' AND s.TARGET_ID = p.PROJECT_ID "
+            f"LEFT JOIN {FQN}.DQ_DATASET d ON s.SCHEDULE_TYPE = 'DATASET' AND s.TARGET_ID = d.DATASET_ID "
+            f"ORDER BY s.IS_ACTIVE DESC, s.SCHEDULE_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=30)
+    def load_run_log(schedule_id):
+        return session.sql(
+            f"SELECT SCHEDULE_RUN_ID, RUN_STATUS, RESULT_CODE, BATCH_ID, "
+            f"RUN_STARTED_AT, RUN_COMPLETED_AT, ERROR_MESSAGE "
+            f"FROM {FQN}.DQ_SCHEDULE_RUN_LOG WHERE SCHEDULE_ID = {int(schedule_id)} "
+            f"ORDER BY RUN_STARTED_AT DESC LIMIT 20"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_projects():
+        return session.sql(
+            f"SELECT PROJECT_ID, PROJECT_NAME FROM {FQN}.DQ_PROJECTS ORDER BY PROJECT_NAME"
+        ).to_pandas()
+
+    @st.cache_data(ttl=60)
+    def load_datasets():
+        return session.sql(
+            f"SELECT DATASET_ID, DATASET_NAME FROM {FQN}.DQ_DATASET ORDER BY DATASET_NAME"
+        ).to_pandas()
+
+    # ‚îÄ‚îÄ Page layout ‚îÄ‚îÄ
+    tab_list, tab_create = st.tabs(["\U0001f4cb  Schedules", "\u2795  Create Schedule"])
+
+    # ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
+    # TAB: List / Manage Schedules
+    # ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
+    with tab_list:
+        st.markdown("## Scheduled DQ Runs")
+        st.caption("Manage Snowflake Task-based schedules for automated DQ execution. "
+                   "Changes take effect after reconciliation.")
+
+        schedules_df = load_schedules()
+        if schedules_df.empty:
+            empty_state("\u23f0", "No schedules configured",
+                        "Create a schedule to automate your DQ runs.")
+        else:
+            # Summary metrics
+            c1, c2, c3 = st.columns(3)
+            active_count = int(schedules_df["IS_ACTIVE"].sum())
+            c1.metric("Total Schedules", len(schedules_df))
+            c2.metric("Active", active_count)
+            c3.metric("Suspended", len(schedules_df) - active_count)
+
+            div()
+
+            # Display schedule table
+            display_df = schedules_df.copy()
+            display_df["STATUS"] = display_df["IS_ACTIVE"].apply(
+                lambda x: "\u2705 Active" if x else "\u23f8\ufe0f Suspended")
+            display_df["CRON"] = display_df.apply(
+                lambda r: f"{r['CRON_EXPRESSION']} ({r['TIMEZONE']})", axis=1)
+
+            st.dataframe(
+                display_df[["SCHEDULE_NAME", "SCHEDULE_TYPE", "TARGET_NAME",
+                            "CRON", "STATUS", "WAREHOUSE", "LAST_RECONCILED_AT"]],
+                use_container_width=True, hide_index=True,
+                column_config={
+                    "SCHEDULE_NAME": st.column_config.TextColumn("Schedule", width=160),
+                    "SCHEDULE_TYPE": st.column_config.TextColumn("Type", width=80),
+                    "TARGET_NAME": st.column_config.TextColumn("Target", width=150),
+                    "CRON": st.column_config.TextColumn("Cron", width=180),
+                    "STATUS": st.column_config.TextColumn("Status", width=120),
+                    "WAREHOUSE": st.column_config.TextColumn("Warehouse", width=130),
+                    "LAST_RECONCILED_AT": st.column_config.DatetimeColumn(
+                        "Last Synced", format="MMM DD HH:mm", width=120),
+                },
+            )
+
+            div()
+
+            # ‚îÄ‚îÄ Manage individual schedule ‚îÄ‚îÄ
+            st.markdown("### Manage Schedule")
+            sched_opts = dict(zip(
+                schedules_df["SCHEDULE_NAME"] + " (" + schedules_df["SCHEDULE_TYPE"] + ")",
+                schedules_df["SCHEDULE_ID"]
+            ))
+            sel_sched_label = st.selectbox("Select schedule", list(sched_opts.keys()),
+                                           key="sched_manage_sel")
+            sel_sched_id = int(sched_opts[sel_sched_label])
+            sel_row = schedules_df[schedules_df["SCHEDULE_ID"] == sel_sched_id].iloc[0]
+
+            col_act, col_del = st.columns([3, 1])
+            with col_act:
+                if sel_row["IS_ACTIVE"]:
+                    if st.button("\u23f8\ufe0f  Suspend", key="sched_suspend"):
+                        session.sql(
+                            f"UPDATE {FQN}.DQ_SCHEDULE_CONFIG SET IS_ACTIVE = FALSE, "
+                            f"UPDATED_AT = CURRENT_TIMESTAMP() WHERE SCHEDULE_ID = {sel_sched_id}"
+                        ).collect()
+                        load_schedules.clear()
+                        st.session_state["_toast_msg"] = "Schedule suspended"
+                        st.rerun()
+                else:
+                    if st.button("\u25b6\ufe0f  Activate", key="sched_activate"):
+                        session.sql(
+                            f"UPDATE {FQN}.DQ_SCHEDULE_CONFIG SET IS_ACTIVE = TRUE, "
+                            f"UPDATED_AT = CURRENT_TIMESTAMP() WHERE SCHEDULE_ID = {sel_sched_id}"
+                        ).collect()
+                        load_schedules.clear()
+                        st.session_state["_toast_msg"] = "Schedule activated"
+                        st.rerun()
+
+            with col_del:
+                if st.button("\U0001f5d1\ufe0f  Delete", key="sched_delete", type="secondary"):
+                    session.sql(
+                        f"DELETE FROM {FQN}.DQ_SCHEDULE_CONFIG WHERE SCHEDULE_ID = {sel_sched_id}"
+                    ).collect()
+                    load_schedules.clear()
+                    st.session_state["_toast_msg"] = "Schedule deleted"
+                    st.rerun()
+
+            div()
+
+            # ‚îÄ‚îÄ Reconcile button ‚îÄ‚îÄ
+            st.markdown("### Reconcile Tasks")
+            st.caption("Sync DQ_SCHEDULE_CONFIG into live Snowflake Tasks "
+                       "(create, update, suspend, or drop tasks).")
+            if st.button("\U0001f504  Reconcile Now", type="primary", key="sched_reconcile"):
+                with st.status("Reconciling schedules with Snowflake Tasks\u2026", expanded=True) as sts:
+                    try:
+                        import json as json_lib
+                        raw = session.call(f"{FQN}.SP_MANAGE_DQ_SCHEDULES")
+                        result = json_lib.loads(raw) if isinstance(raw, str) else raw
+                        created = len(result.get("created", []))
+                        updated = len(result.get("updated", []))
+                        suspended = len(result.get("suspended", []))
+                        dropped = len(result.get("dropped", []))
+                        errors = result.get("errors", [])
+                        st.write(f"\u2705 Created: {created} | Updated: {updated} | "
+                                 f"Suspended: {suspended} | Dropped: {dropped}")
+                        if errors:
+                            for e in errors:
+                                st.warning(f"Error: {e}")
+                        sts.update(label="Reconciliation complete", state="complete")
+                        load_schedules.clear()
+                    except Exception as e:
+                        sts.update(label="Reconciliation failed", state="error")
+                        st.error(f"\u274c {e}")
+
+            div()
+
+            # ‚îÄ‚îÄ Run history for selected schedule ‚îÄ‚îÄ
+            st.markdown("### Run History")
+            run_log = load_run_log(sel_sched_id)
+            if run_log.empty:
+                empty_state("\u23f1\ufe0f", "No scheduled runs yet",
+                            "Runs will appear here after the task executes.")
+            else:
+                run_log["DURATION"] = (
+                    pd.to_datetime(run_log["RUN_COMPLETED_AT"]) -
+                    pd.to_datetime(run_log["RUN_STARTED_AT"])
+                ).dt.total_seconds().apply(lambda x: f"{x:.1f}s" if pd.notna(x) else "\u2014")
+                status_icons = {"SUCCESS": "\u2705", "FAILURE": "\u26a0\ufe0f", "ERROR": "\U0001f534"}
+                _default_icon = "\u2753"
+                run_log["STATUS"] = run_log["RUN_STATUS"].apply(
+                    lambda s: f"{status_icons.get(str(s).upper(), _default_icon)} {s}")
+                st.dataframe(
+                    run_log[["SCHEDULE_RUN_ID", "STATUS", "BATCH_ID", "DURATION",
+                             "RUN_STARTED_AT", "ERROR_MESSAGE"]],
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "SCHEDULE_RUN_ID": st.column_config.NumberColumn("Run", width=60),
+                        "STATUS": st.column_config.TextColumn("Status", width=110),
+                        "BATCH_ID": st.column_config.NumberColumn("Batch", width=80),
+                        "DURATION": st.column_config.TextColumn("Duration", width=80),
+                        "RUN_STARTED_AT": st.column_config.DatetimeColumn(
+                            "Started", format="MMM DD HH:mm", width=130),
+                        "ERROR_MESSAGE": st.column_config.TextColumn("Error", width=250),
+                    },
+                )
+
+    # ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
+    # TAB: Create New Schedule
+    # ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
+    with tab_create:
+        st.markdown("## Create New Schedule")
+        st.caption("Configure an automated Snowflake Task to run DQ rules on a cron schedule.")
+
+        # 1. Schedule Level (top)
+        schedule_type = st.radio("Schedule Level", ["PROJECT", "DATASET"],
+                                 horizontal=True, key="sched_type")
+
+        # 2. Target selection ‚Äî dynamic based on level
+        target_id = None
+        target_name = ""
+        if schedule_type == "PROJECT":
+            projects_df = load_projects()
+            if projects_df.empty:
+                st.warning("No projects found. Create a project first.")
+            else:
+                proj_opts = dict(zip(projects_df["PROJECT_NAME"], projects_df["PROJECT_ID"]))
+                sel_target = st.selectbox("Target Project", list(proj_opts.keys()),
+                                          key="sched_target_proj")
+                target_id = int(proj_opts[sel_target]) if sel_target else None
+                target_name = sel_target or ""
+        else:
+            datasets_df = load_datasets()
+            if datasets_df.empty:
+                st.warning("No datasets found. Create a dataset first.")
+            else:
+                ds_opts = dict(zip(datasets_df["DATASET_NAME"], datasets_df["DATASET_ID"]))
+                sel_target = st.selectbox("Target Dataset", list(ds_opts.keys()),
+                                          key="sched_target_ds")
+                target_id = int(ds_opts[sel_target]) if sel_target else None
+                target_name = sel_target or ""
+
+        # 3. Schedule Name ‚Äî auto-populated as TASK_P_<project> or TASK_D_<dataset>
+        # Write directly to session state so Streamlit picks it up (value= is ignored after first interaction)
+        prefix = "TASK_P_" if schedule_type == "PROJECT" else "TASK_D_"
+        auto_name = (prefix + target_name.replace(" ", "_")).upper() if target_name else ""
+        if auto_name:
+            st.session_state["sched_name"] = auto_name
+        schedule_name = st.text_input("Schedule Name", key="sched_name")
+
+        # 4. Cron configuration
+        # Use a callback on the preset selectbox to push the cron value into session state.
+        # This ensures the text_input picks up the new value even after user interaction.
+        def _on_preset_change():
+            selected = st.session_state.get("sched_preset", "")
+            cron_val = CRON_PRESETS.get(selected, "")
+            if cron_val:  # not "Custom"
+                st.session_state["sched_cron"] = cron_val
+
+        col_preset, col_cron = st.columns([1, 1])
+        with col_preset:
+            preset = st.selectbox("Frequency Preset", list(CRON_PRESETS.keys()),
+                                  key="sched_preset", on_change=_on_preset_change)
+        with col_cron:
+            # Initialize cron value if not yet set
+            if "sched_cron" not in st.session_state:
+                st.session_state["sched_cron"] = CRON_PRESETS.get(preset, "0 6 * * *") or "0 6 * * *"
+            cron_expr = st.text_input("Cron Expression (5-field)",
+                                      placeholder="0 6 * * *",
+                                      key="sched_cron")
+
+        # 5. Advanced settings in a popover
+        with st.popover("\u2699\ufe0f Advanced Settings", use_container_width=True):
+            timezone = st.text_input("Timezone", value="UTC", key="sched_tz")
+            warehouse = st.text_input("Warehouse", value="DQ_EXECUTION_WH", key="sched_wh")
+            parallel_jobs = st.number_input("Parallel Jobs", 1, 10, 2, key="sched_par")
+
+        div()
+
+        # Submit button
+        if st.button("\u2795  Create Schedule", type="primary", use_container_width=True,
+                     key="sched_submit"):
+            if not schedule_name or not schedule_name.strip():
+                st.error("Schedule name is required.")
+            elif not cron_expr or not cron_expr.strip():
+                st.error("Cron expression is required.")
+            elif target_id is None:
+                st.error("Select a valid target.")
+            else:
+                try:
+                    session.sql(
+                        f"INSERT INTO {FQN}.DQ_SCHEDULE_CONFIG "
+                        f"(SCHEDULE_NAME, SCHEDULE_TYPE, TARGET_ID, CRON_EXPRESSION, "
+                        f" TIMEZONE, WAREHOUSE, PARALLEL_JOBS, IS_ACTIVE) "
+                        f"VALUES (?, ?, ?, ?, ?, ?, ?, TRUE)",
+                        params=[schedule_name.strip(), schedule_type, target_id,
+                                cron_expr.strip(), timezone.strip(),
+                                warehouse.strip(), int(parallel_jobs)]
+                    ).collect()
+                    load_schedules.clear()
+                    # Clear form state
+                    for k in ["sched_name", "sched_cron", "sched_preset",
+                              "sched_target_proj", "sched_target_ds"]:
+                        st.session_state.pop(k, None)
+                    st.session_state["_toast_msg"] = f"Schedule '{schedule_name}' created"
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"\u274c Failed to create schedule: {e}")
+
+        div()
+        st.markdown("### Cron Reference")
+        st.code(
+            "\u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500 minute (0-59)\n"
+            "\u2502 \u250c\u2500\u2500\u2500\u2500\u2500 hour (0-23)\n"
+            "\u2502 \u2502 \u250c\u2500\u2500\u2500 day of month (1-31)\n"
+            "\u2502 \u2502 \u2502 \u250c\u2500 month (1-12)\n"
+            "\u2502 \u2502 \u2502 \u2502 \u250c day of week (0-7, Sun=0 or 7)\n"
+            "\u2502 \u2502 \u2502 \u2502 \u2502\n"
+            "* * * * *\n\n"
+            "Examples:\n"
+            "  0 6 * * *     Daily at 6:00 AM\n"
+            "  0 9 * * 1-5   Weekdays at 9:00 AM\n"
+            "  0 */2 * * *   Every 2 hours\n"
+            "  30 8 1 * *    1st of month at 8:30 AM",
+            language=None,
+        )
+
+    div()
+    _drift_alert_settings()
+
+
+def _drift_alert_settings():
+    """Email recipients for schema drift alerts (DQ_ALERT_CONFIG, V1.9.0)."""
+    st.markdown("### Schema drift alerts")
+    st.caption("Emails when a scheduled run finds a breaking schema change, and from the daily drift scan "
+               "(task TASK_DQ_SCHEMA_DRIFT_SCAN, created suspended). Needs an email notification integration "
+               "created by an ACCOUNTADMIN \u2014 see README \u203a Schema drift.")
+    try:
+        cfg = session.sql(f"SELECT IS_ENABLED, NOTIFICATION_INTEGRATION, RECIPIENTS FROM {FQN}.DQ_ALERT_CONFIG "
+                          f"WHERE ALERT_TYPE = 'SCHEMA_DRIFT'").collect()
+    except Exception as e:
+        st.info(f"Alert settings not available yet (deploy V1.9.0): {str(e).splitlines()[0][:150]}")
+        return
+    cur = cfg[0].as_dict() if cfg else {}
+    a1, a2 = st.columns(2)
+    with a1:
+        integ = st.text_input("Notification integration", value=cur.get("NOTIFICATION_INTEGRATION") or "",
+                              key="alert_integ", placeholder="e.g. DQ_EMAIL_INT")
+    with a2:
+        recips = st.text_input("Recipients (comma-separated)", value=cur.get("RECIPIENTS") or "",
+                               key="alert_recips", placeholder="dq-team@company.com")
+    enabled = st.toggle("Send schema drift emails", value=bool(cur.get("IS_ENABLED")), key="alert_on")
+    b1, b2 = st.columns(2)
+    with b1:
+        if st.button("\U0001f4be  Save alert settings", use_container_width=True, key="alert_save"):
+            if enabled and not (integ.strip() and recips.strip()):
+                st.error("\u274c  Integration and recipients are required to enable alerts.")
+            else:
+                session.sql(
+                    f"MERGE INTO {FQN}.DQ_ALERT_CONFIG t USING (SELECT 'SCHEMA_DRIFT' AS ALERT_TYPE) s "
+                    f"ON t.ALERT_TYPE = s.ALERT_TYPE WHEN MATCHED THEN UPDATE SET IS_ENABLED = ?, "
+                    f"NOTIFICATION_INTEGRATION = ?, RECIPIENTS = ?, UPDATED_BY = CURRENT_USER(), "
+                    f"UPDATED_AT = CURRENT_TIMESTAMP() WHEN NOT MATCHED THEN INSERT "
+                    f"(ALERT_TYPE, IS_ENABLED, NOTIFICATION_INTEGRATION, RECIPIENTS) VALUES (s.ALERT_TYPE, ?, ?, ?)",
+                    params=[enabled, integ.strip() or None, recips.strip() or None,
+                            enabled, integ.strip() or None, recips.strip() or None]).collect()
+                st.success("\u2705  Saved.")
+    with b2:
+        if st.button("\u2709\ufe0f  Send test email", use_container_width=True, key="alert_test"):
+            out = session.sql(f"CALL {FQN}.SP_SEND_DQ_ALERT('SCHEMA_DRIFT', 'DQ framework test alert', "
+                              f"'Test email from the DQ framework schema drift alerts.')").collect()[0][0]
+            (st.success if out == "SENT" else st.warning)(f"Result: {out}")
+*
+õËùŸ 46f6f04088e388afa51ccb23879421ec
+n
+app/shared/__init__.py(# DQ Framework shared utilities package
+*
+õËùŸ e17bfbffa971528e66d949cd88f4088e
+ó
+app/shared/charts.py“# Altair chart helpers for DQ Framework dashboard (colours follow the active light/dark theme)
+# Co-authored with CoCo
+
+import altair as alt
+import pandas as pd
+
+from shared.style import palette
+
+
+def _alt_base(chart):
+    p = palette()
+    return (chart.properties(background="transparent")
+                 .configure_view(strokeWidth=0)
+                 .configure_axis(labelColor=p["c-text-sub"], titleColor=p["c-text-sub"],
+                                 gridColor=p["c-border-sub"], domainColor=p["c-border"])
+                 .configure_legend(labelColor=p["c-text-sub"], titleColor=p["c-text-sub"]))
+
+
+def chart_passfail(df: pd.DataFrame, cat_col: str, height: int = 260):
+    melted = df.melt(id_vars=[cat_col], value_vars=["Passed", "Failed"],
+                     var_name="Result", value_name="Count")
+    chart = (
+        alt.Chart(melted)
+        .mark_bar(cornerRadiusEnd=3, height=14)
+        .encode(
+            x=alt.X("Count:Q", title=None, stack=None),
+            y=alt.Y(f"{cat_col}:N", sort="-x", title=None,
+                    axis=alt.Axis(labelColor=palette()["c-text"], labelFontSize=12, labelLimit=180)),
+            yOffset="Result:N",
+            color=alt.Color("Result:N",
+                            scale=alt.Scale(domain=["Passed", "Failed"],
+                                            range=[palette()["c-green"], palette()["c-red"]]),
+                            legend=alt.Legend(orient="top", title=None)),
+            tooltip=[alt.Tooltip(f"{cat_col}:N"), "Result:N", "Count:Q"],
+        )
+        .properties(height=height)
+    )
+    return _alt_base(chart)
+
+
+def chart_donut(df: pd.DataFrame, cat_col: str, val_col: str,
+                palette: dict | None = None, height: int = 260):
+    enc_color = alt.Color(f"{cat_col}:N", legend=alt.Legend(orient="right", title=None))
+    if palette:
+        cats = list(df[cat_col].astype(str))
+        _cycle = ["#F15A22", "#58A6FF", "#3FB950", "#BC8CFF", "#FFA657",
+                  "#FF7B72", "#79C0FF", "#D29922", "#39D353", "#FF4D6A"]
+        rng, used = [], set(palette.values())
+        ci = 0
+        for c in cats:
+            col = palette.get(c)
+            if not col:
+                while ci < len(_cycle) and _cycle[ci] in used:
+                    ci += 1
+                col = _cycle[ci] if ci < len(_cycle) else palette()["c-text-sub"]
+                used.add(col)
+                ci += 1
+            rng.append(col)
+        enc_color = alt.Color(
+            f"{cat_col}:N",
+            scale=alt.Scale(domain=cats, range=rng),
+            legend=alt.Legend(orient="right", title=None))
+    chart = (
+        alt.Chart(df)
+        .mark_arc(innerRadius=58, outerRadius=98, cornerRadius=2)
+        .encode(
+            theta=alt.Theta(f"{val_col}:Q", stack=True),
+            color=enc_color,
+            tooltip=[alt.Tooltip(f"{cat_col}:N"), alt.Tooltip(f"{val_col}:Q")],
+        )
+        .properties(height=height)
+    )
+    return _alt_base(chart)
+
+
+def chart_grouped(df: pd.DataFrame, cat_col: str, series_cols: list,
+                  colors: list, x_title: str = "", height: int = 280):
+    melted = df.melt(id_vars=[cat_col], value_vars=series_cols,
+                     var_name="Series", value_name="Value")
+    chart = (
+        alt.Chart(melted)
+        .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
+        .encode(
+            x=alt.X(f"{cat_col}:N", title=x_title,
+                    axis=alt.Axis(labelColor=palette()["c-text"], labelAngle=0, labelFontSize=12)),
+            xOffset="Series:N",
+            y=alt.Y("Value:Q", title=None),
+            color=alt.Color("Series:N",
+                            scale=alt.Scale(domain=series_cols, range=colors),
+                            legend=alt.Legend(orient="top", title=None)),
+            tooltip=[alt.Tooltip(f"{cat_col}:N"), "Series:N", "Value:Q"],
+        )
+        .properties(height=height)
+    )
+    return _alt_base(chart)
+*
+õËùŸ 83b2f787fc69c8d0c1d6370a27298bc7
+˚
+app/shared/db.py∫# Shared database connection and Snowflake helper functions for DQ Framework
+# Co-authored with CoCo
+
+import streamlit as st
+import os
+import json as json_lib
+
+conn = st.connection("snowflake", ttl=os.getenv("SNOWFLAKE_CONNECTION_TTL", 3600))
+session = conn.session()
+
+# Label app-issued queries for cost attribution (V_DQ_COST_BY_COMPONENT, component = APP)
+try:
+    session.sql("""ALTER SESSION SET QUERY_TAG = '{"app":"DQ_FRAMEWORK","component":"APP"}'""").collect()
+except Exception:
+    pass
+
+# Read framework location from config table (single source of truth)
+# Falls back to defaults if config table is unreachable (e.g., first deploy)
+_DEFAULT_DB = "DQ_FRAMEWORK"
+_DEFAULT_SCHEMA = "METADATA"
+try:
+    _cfg = session.sql(
+        f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME "
+        f"FROM {_DEFAULT_DB}.{_DEFAULT_SCHEMA}.DQ_JOB_EXEC_CONFIG LIMIT 1"
+    ).to_pandas()
+    DQ_DB = str(_cfg["DQ_DB_NAME"][0])
+    DQ_SCHEMA = str(_cfg["DQ_SCHEMA_NAME"][0])
+except Exception:
+    DQ_DB = _DEFAULT_DB
+    DQ_SCHEMA = _DEFAULT_SCHEMA
+FQN = f"{DQ_DB}.{DQ_SCHEMA}"
+
+
+@st.cache_data(ttl=120)
+def get_columns(db, sch, tbl):
+    df = session.sql(f'SHOW COLUMNS IN "{db}"."{sch}"."{tbl}"').to_pandas()
+    return df[df.columns[2]].tolist()
+
+
+@st.cache_data(ttl=120)
+def get_columns_with_types(db, sch, tbl):
+    df = session.sql(f'SHOW COLUMNS IN "{db}"."{sch}"."{tbl}"').to_pandas()
+    result = {}
+    for _, row in df.iterrows():
+        col = row[df.columns[2]]
+        try:
+            sf_type = json_lib.loads(row[df.columns[3]]).get("type", "TEXT").upper()
+        except Exception:
+            sf_type = "TEXT"
+        result[col] = sf_type
+    return result
+
+
+def filter_cols_by_type(col_type_map, expected_datatype):
+    if not expected_datatype or expected_datatype.strip().upper() in ("", "ALL"):
+        return list(col_type_map.keys())
+    allowed = [t.strip().upper() for t in expected_datatype.split(",")]
+    mapping = {
+        "NUMBER": ["FIXED", "REAL"], "FLOAT": ["FIXED", "REAL"],
+        "TEXT": ["TEXT"], "VARCHAR": ["TEXT"],
+        "TIMESTAMP_LTZ": ["TIMESTAMP_LTZ", "TIMESTAMP_NTZ", "TIMESTAMP_TZ"],
+        "TIMESTAMP_NTZ": ["TIMESTAMP_LTZ", "TIMESTAMP_NTZ", "TIMESTAMP_TZ"],
+        "DATE": ["DATE"],
+    }
+    sf_ok = set()
+    for a in allowed:
+        sf_ok.update(mapping.get(a, [a]))
+    return [c for c, t in col_type_map.items() if t in sf_ok]
+
+
+@st.cache_data(ttl=120)
+def get_databases():
+    df = session.sql("SHOW DATABASES").to_pandas()
+    return sorted([n for n in df[df.columns[1]].tolist()
+                   if n not in (DQ_DB, "SNOWFLAKE", "COST_MANAGEMENT") and not n.startswith("USER$")])
+
+
+@st.cache_data(ttl=120)
+def get_schemas(db):
+    df = session.sql(f'SHOW SCHEMAS IN DATABASE "{db}"').to_pandas()
+    return sorted([n for n in df[df.columns[1]].tolist() if n != "INFORMATION_SCHEMA"])
+
+
+@st.cache_data(ttl=120)
+def get_tables(db, schema):
+    df = session.sql(f'SHOW TABLES IN "{db}"."{schema}"').to_pandas()
+    return sorted(df[df.columns[1]].tolist())
+*
+õËùŸ 29249ce94cd202293df1a911b9cc63a3
+¥7
+app/shared/helpers.pyÓ6# Shared UI helper functions for the DQ Framework Streamlit app
+# Co-authored with CoCo
+
+import html
+
+import streamlit as st
+import pandas as pd
+
+from shared.style import palette
+
+
+def sev_badge(s: str) -> str:
+    icons = {"CRITICAL": "\U0001f534", "HIGH": "\U0001f7e0", "MEDIUM": "\U0001f7e1", "LOW": "\U0001f7e2"}
+    cls = {"CRITICAL": "sev-critical", "HIGH": "sev-high",
+           "MEDIUM": "sev-medium", "LOW": "sev-low"}
+    s = (s or "").upper()
+    icon = icons.get(s, "\u26aa")
+    badge_cls = cls.get(s, "sev-low")
+    return f'<span class="sev-badge {badge_cls}">{icon} {s}</span>'
+
+
+def empty_state(icon: str, title: str, desc: str = "", action: str = "") -> None:
+    action_html = (f'<div style="margin-top:.75rem;font-size:.8rem;color:var(--ta-orange);'
+                   f'font-weight:600">{action}</div>') if action else ""
+    st.markdown(
+        f'<div class="empty-state"><div class="empty-state-icon">{icon}</div>'
+        f'<div class="empty-state-title">{title}</div>'
+        f'<div class="empty-state-desc">{desc}</div>{action_html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def page_header(title: str, sub: str = "") -> None:
+    sub_html = f'<div class="page-sub">{sub}</div>' if sub else ""
+    st.markdown(
+        f'<div class="page-header"><div>'
+        f'<div class="page-title"><h1>{title}</h1></div>{sub_html}'
+        f'</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def sticky_header(breadcrumb: str, sub: str = "", link: tuple[str, str] | None = None) -> None:
+    """link: optional (label, url) shown as a subtle external link at the right of the header."""
+    sub_html = f'<div class="sh-sub">{sub}</div>' if sub else ""
+    link_html = ""
+    if link:
+        label, url = (html.escape(x, quote=True) for x in link)
+        link_html = (f'<a class="sh-link" href="{url}" target="_blank" rel="noopener noreferrer">'
+                     f'{label}<span class="sh-link-icon">&#8599;</span></a>')
+    if "&rsaquo;" in breadcrumb:
+        parent, _, leaf = breadcrumb.rpartition("&rsaquo;")
+        crumb_html = f'{parent}&rsaquo; <span class="sh-page">{leaf.strip()}</span>'
+    else:
+        crumb_html = f'<span class="sh-page">{breadcrumb}</span>'
+    st.markdown(
+        f'<div class="sticky-header">'
+        f'  <div class="sh-top">'
+        f'    <span class="sh-breadcrumb">{crumb_html}</span>'
+        f'    <span class="sh-right">{link_html}<span class="sh-brand">Tiger Analytics</span></span>'
+        f'  </div>'
+        f'  {sub_html}'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_stepper(project_name: str, dataset_name: str, rule_count) -> None:
+    st.markdown(
+        f'''<div class="stepper">
+          <div class="step done"><div class="step-num">\u2713</div>
+            <div class="step-info"><div class="step-name">Project</div>
+              <div class="step-sub">{project_name}</div></div></div>
+          <div class="step-connector"></div>
+          <div class="step done"><div class="step-num">\u2713</div>
+            <div class="step-info"><div class="step-name">Dataset</div>
+              <div class="step-sub">{dataset_name}</div></div></div>
+          <div class="step-connector"></div>
+          <div class="step active"><div class="step-num">3</div>
+            <div class="step-info"><div class="step-name">Rule Config</div>
+              <div class="step-sub">{rule_count} rules</div></div></div>
+        </div>''', unsafe_allow_html=True)
+
+
+def pct_bar(pct: float, color: str = "var(--ta-orange)", show_label: bool = False) -> str:
+    label = (f'<span style="font-size:.7rem;color:{color};font-weight:700;'
+             f'margin-top:2px">{pct:.0f}%</span>') if show_label else ""
+    return (f'<div class="progress-wrap">'
+            f'<div class="progress-fill" '
+            f'style="width:{min(pct, 100):.1f}%;background:{color}"></div>'
+            f'</div>{label}')
+
+
+def div() -> None:
+    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
+
+
+def flush_toast() -> None:
+    msg = st.session_state.pop("_toast_msg", None)
+    if msg:
+        st.toast(msg, icon="\u2705")
+
+
+def dialog(title: str):
+    deco = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
+    return deco(title) if deco else (lambda fn: fn)
+
+
+def search_df(df: pd.DataFrame, term: str) -> pd.DataFrame:
+    if not term:
+        return df
+    mask = df.apply(
+        lambda r: r.astype(str).str.contains(term, case=False, na=False)
+    ).any(axis=1)
+    return df[mask]
+
+
+def paginate(df: pd.DataFrame, key: str, page_size: int = 12) -> pd.DataFrame:
+    total = len(df)
+    if total <= page_size:
+        return df
+    pages = (total + page_size - 1) // page_size
+    pg_key = f"_pg_{key}"
+    cur = min(st.session_state.get(pg_key, 1), pages)
+    c_prev, c_mid, c_next = st.columns([1, 3, 1])
+    with c_prev:
+        if st.button("\u2039 Prev", key=f"prev_{key}", use_container_width=True, disabled=cur <= 1):
+            st.session_state[pg_key] = cur - 1
+            st.rerun()
+    with c_next:
+        if st.button("Next \u203a", key=f"next_{key}", use_container_width=True, disabled=cur >= pages):
+            st.session_state[pg_key] = cur + 1
+            st.rerun()
+    st.session_state[pg_key] = cur
+    start, end = (cur - 1) * page_size, (cur - 1) * page_size + page_size
+    with c_mid:
+        st.markdown(
+            f"<div style='text-align:center;color:var(--c-text-sub);font-size:.8rem;"
+            f"padding-top:.45rem'>Page {cur} of {pages} \u00b7 rows {start+1}\u2013{min(end, total)} of {total}</div>",
+            unsafe_allow_html=True)
+    return df.iloc[start:end]
+
+
+# Severity / status colours. CSS variables for HTML snippets (follow the active theme via
+# shared/style.py); hex from palette() where CSS variables can't be used (pandas Styler, Altair).
+SEV_CSS = {"CRITICAL": "var(--c-red)", "HIGH": "var(--ta-orange)", "MEDIUM": "var(--c-amber)", "LOW": "var(--c-green)"}
+
+
+def sev_hex() -> dict:
+    p = palette()
+    return {"CRITICAL": p["c-red"], "HIGH": p["ta-orange"], "MEDIUM": p["c-amber"], "LOW": p["c-green"]}
+
+
+def style_table(df: pd.DataFrame):
+    p = palette()
+    sev = sev_hex()
+
+    def _status(s):
+        out = []
+        for v in s:
+            t = str(v).upper()
+            if "PASS" in t or "SUCCESS" in t or "COMPLETE" in t:
+                out.append(f"color:{p['c-green']};font-weight:700")
+            elif "FAIL" in t or "ERROR" in t:
+                out.append(f"color:{p['c-red']};font-weight:700")
+            elif "PARTIAL" in t:
+                out.append(f"color:{p['c-amber']};font-weight:700")
+            else:
+                out.append("")
+        return out
+
+    def _sev(s):
+        return [f"color:{sev.get(str(v).upper(), p['c-text-sub'])};font-weight:700" for v in s]
+
+    sty = df.style
+    for col in ("STATUS", "RESULT"):
+        if col in df.columns:
+            sty = sty.apply(_status, subset=[col])
+    if "SEVERITY" in df.columns:
+        sty = sty.apply(_sev, subset=["SEVERITY"])
+    return sty
+*
+õËùŸ ceb4e9a7c2b896830bbf5289c14720dd
+†”
+app/shared/style.py€“# CSS injection and font loading for the DQ Framework Streamlit app
+# Co-authored with CoCo
+
+import streamlit as st
+import os
+
+# Colour palettes for the custom CSS. Keys are CSS variables used throughout inject_css();
+# the set matching the viewer's active Streamlit theme (Light / Dark / system) is emitted.
+DARK = {
+    '--ta-orange': '#F15A22',
+    '--ta-orange-dark': '#D94E1C',
+    '--ta-orange-light': '#7C6DF0',
+    '--ta-navy': '#13161E',
+    '--c-bg': '#0D0F14',
+    '--c-surface': '#13161E',
+    '--c-surface2': '#1A1E29',
+    '--c-surface3': '#222736',
+    '--c-border': '#2A2F3F',
+    '--c-border-sub': '#222736',
+    '--c-text': '#E8ECF4',
+    '--c-text-sub': '#8892A8',
+    '--c-text-muted': '#555F77',
+    '--c-accent2': '#7C6DF0',
+    '--c-green': '#00E5A0',
+    '--c-amber': '#F5C842',
+    '--c-red': '#FF4D6A',
+    '--c-blue': '#58A6FF',
+    '--c-purple': '#7C6DF0',
+    '--c-sev-critical': '#FF4D6A',
+    '--c-sev-high': '#F5C842',
+    '--c-sev-medium': '#7C6DF0',
+    '--c-sev-low': '#58A6FF',
+    '--r-sm': '6px',
+    '--r-md': '10px',
+    '--r-lg': '14px',
+    '--r-full': '9999px',
+    '--sh-sm': '0 1px 3px rgba(0,0,0,.5), 0 1px 2px rgba(0,0,0,.4)',
+    '--sh-md': '0 4px 12px rgba(0,0,0,.6)',
+    '--font': "'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif",
+    '--mono': 'var(--font)',
+    '--c-header-bg': 'rgba(13, 15, 20, 0.97)',
+    '--c-nav-text': 'rgba(230,237,243,.65)',
+    '--c-nav-text-hover': '#FFFFFF',
+    '--c-code-text': '#A5D6FF',
+    '--c-code-keyword': '#FF7B72',
+    '--c-divider': 'rgba(255,255,255,.08)',
+}
+
+LIGHT = {
+    '--ta-orange': '#E0521C',
+    '--ta-orange-dark': '#C2440F',
+    '--ta-orange-light': '#5B4BD6',
+    '--ta-navy': '#FFFFFF',
+    '--c-bg': '#F7F8FA',
+    '--c-surface': '#FFFFFF',
+    '--c-surface2': '#F1F3F6',
+    '--c-surface3': '#E8EBF0',
+    '--c-border': '#DDE1E8',
+    '--c-border-sub': '#E8EBF0',
+    '--c-text': '#1B2230',
+    '--c-text-sub': '#5A6478',
+    '--c-text-muted': '#8A93A6',
+    '--c-accent2': '#5B4BD6',
+    '--c-green': '#0E9F6E',
+    '--c-amber': '#B7791F',
+    '--c-red': '#D6334F',
+    '--c-blue': '#1F6FEB',
+    '--c-purple': '#5B4BD6',
+    '--c-sev-critical': '#D6334F',
+    '--c-sev-high': '#B7791F',
+    '--c-sev-medium': '#5B4BD6',
+    '--c-sev-low': '#1F6FEB',
+    '--r-sm': '6px',
+    '--r-md': '10px',
+    '--r-lg': '14px',
+    '--r-full': '9999px',
+    '--sh-sm': '0 1px 3px rgba(16,24,40,.08), 0 1px 2px rgba(16,24,40,.06)',
+    '--sh-md': '0 4px 12px rgba(16,24,40,.10)',
+    '--font': "'IBM Plex Sans','Segoe UI','Helvetica Neue',Arial,sans-serif",
+    '--mono': 'var(--font)',
+    '--c-header-bg': 'rgba(247, 248, 250, 0.97)',
+    '--c-nav-text': '#4A5468',
+    '--c-nav-text-hover': '#1B2230',
+    '--c-code-text': '#0B4F9C',
+    '--c-code-keyword': '#C4321A',
+    '--c-divider': '#E3E7ED',
+}
+
+
+_WATCH_KEY = "theme_watcher"
+
+# Invisible CCv2 component: Streamlit re-runs its JS whenever the theme changes (e.g. Snowsight
+# appearance switch). It reads the live --st-background-color, decides light/dark, and reports it
+# only when it differs from what Python last rendered, so the app reruns once with the new palette.
+_THEME_WATCHER = st.components.v2.component(
+    "dq_theme_watcher",
+    html="<div class='probe'></div>",
+    js="""
+export default function (component) {
+  const { data, parentElement, setStateValue } = component
+  const probe = parentElement.querySelector(".probe")
+  if (!probe) return
+  const bg = getComputedStyle(probe).getPropertyValue("--st-background-color").trim()
+  let r, g, b
+  const hex = bg.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+  if (hex) {
+    let h = hex[1]
+    if (h.length === 3) h = h.split("").map((c) => c + c).join("")
+    r = parseInt(h.slice(0, 2), 16); g = parseInt(h.slice(2, 4), 16); b = parseInt(h.slice(4, 6), 16)
+  } else {
+    const m = bg.match(/rgba?\\(\\s*(\\d+)[,\\s]+(\\d+)[,\\s]+(\\d+)/i)
+    if (!m) return
+    r = +m[1]; g = +m[2]; b = +m[3]
+  }
+  const mode = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.5 ? "light" : "dark"
+  if (mode !== (data && data.current)) setStateValue("mode", mode)
+}
+""",
+)
+
+
+def theme_type() -> str:
+    """'light' or 'dark' for the active theme. Prefers the live value reported by the theme
+    watcher (updates as soon as the viewer switches appearance), then st.context, then dark."""
+    try:
+        _state = st.session_state[_WATCH_KEY]
+        mode = getattr(_state, "mode", None) or _state["mode"]
+        if mode in ("light", "dark"):
+            return mode
+    except Exception:
+        pass
+    try:
+        return "light" if st.context.theme.type == "light" else "dark"
+    except Exception:
+        return "dark"
+
+
+def watch_theme() -> None:
+    """Mount the invisible theme watcher (call once per run, after inject_css)."""
+    _THEME_WATCHER(key=_WATCH_KEY, data={"current": theme_type()}, on_mode_change=lambda: None)
+
+
+def palette() -> dict:
+    """Active palette as plain names (e.g. palette()['c-green']) for charts that need hex values."""
+    return {k.lstrip("-"): v for k, v in (LIGHT if theme_type() == "light" else DARK).items()}
+
+
+def inject_fonts():
+    candidates = ["_font_face.css"]
+    try:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_font_face.css"))
+    except Exception:
+        pass
+    for _p in candidates:
+        try:
+            with open(_p, "r") as _fh:
+                st.markdown(f"<style>{_fh.read()}</style>", unsafe_allow_html=True)
+            return
+        except Exception:
+            continue
+
+
+def inject_css():
+    pal = LIGHT if theme_type() == "light" else DARK
+    root = ":root {\n" + "\n".join(f"  {k}: {v};" for k, v in pal.items()) + "\n}"
+    st.markdown(f"<style>{root}</style>", unsafe_allow_html=True)
+    st.markdown("""
+<style>
+/* DQ Framework Admin ‚Äî "Neon Console" design */
+
+
+html, body, [class*="css"] { font-family: var(--font) !important; color: var(--c-text) !important; }
+.stApp, .main, .main > div, [data-testid="stAppViewContainer"] > section { background: var(--c-bg) !important; }
+[data-testid="stAppViewBlockContainer"] { padding-top: 4rem !important; padding-bottom: 4rem !important; max-width: 1300px; }
+/* Theme watcher component: keep it mounted but take no space */
+.st-key-theme_watcher { height: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; overflow: hidden !important; }
+
+:root { --sidebar-w: 244px; }
+.sticky-header {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 100;
+  background: var(--c-header-bg); border-bottom: 1px solid var(--c-border);
+  padding: 0.6rem 1.5rem 0.6rem calc(var(--sidebar-w) + 2.5rem);
+  display: flex; flex-direction: column; gap: 2px;
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+}
+[data-testid="stSidebar"] { z-index: 101 !important; }
+[data-testid="stSidebarCollapseButton"], [data-testid="collapsedControl"] { display: none !important; }
+[data-testid="stSidebarNav"], [data-testid="stSidebarNavItems"], nav[data-testid="stSidebarNav"] { display: none !important; }
+[data-testid="stSidebar"] ul { display: none !important; }
+.sticky-header .sh-top { display: flex; align-items: baseline; justify-content: space-between; }
+  .sticky-header .sh-right { display: flex; align-items: baseline; gap: 1.25rem; }
+  .sticky-header .sh-link { font-size: 0.78rem; color: var(--c-text-sub) !important; text-decoration: none !important;
+    border: 1px solid var(--c-border); border-radius: 6px; padding: 3px 10px; transition: all .15s ease; }
+  .sticky-header .sh-link:hover { color: var(--c-text) !important; border-color: var(--c-blue); background: rgba(88,166,255,.08); }
+  .sticky-header .sh-link-icon { margin-left: 6px; color: var(--c-blue); }
+  .sticky-header .sh-brand { font-size: 0.7rem; color: var(--c-text-muted); letter-spacing: .04em; text-transform: uppercase; }
+.sticky-header .sh-breadcrumb { font-size: 0.78rem; color: var(--c-text-sub); font-family: var(--mono); letter-spacing: .03em; }
+.sticky-header .sh-page { color: var(--ta-orange); font-weight: 600; }
+.sticky-header .sh-sub { font-size: 0.68rem; color: var(--c-text-muted); margin-top: 1px; }
+
+[data-testid="stSidebar"] { background: var(--ta-navy) !important; border-right: 1px solid var(--c-border) !important; }
+[data-testid="stSidebar"] > div:first-child { border-top: 4px solid var(--ta-orange) !important; padding-top: 0 !important; }
+[data-testid="stSidebarNav"] { display: none !important; }
+[data-testid="stSidebarHeader"] { display: none !important; }
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] { padding-top: 0 !important; }
+[data-testid="stSidebar"] .stMarkdown, [data-testid="stSidebar"] .stRadio label,
+[data-testid="stSidebar"] .stRadio div[role="radiogroup"] label,
+[data-testid="stSidebar"] .stRadio div[role="radiogroup"] label p,
+[data-testid="stSidebar"] .stCaption, [data-testid="stSidebar"] .stText { color: var(--c-text) !important; }
+
+h1 { font-size: 1.75rem !important; font-weight: 700 !important; letter-spacing: -.02em !important; color: var(--c-text) !important; margin-bottom: .25rem !important; line-height: 1.2 !important; }
+h2 { font-size: 1.15rem !important; font-weight: 600 !important; color: var(--c-text) !important; margin: 1.75rem 0 .75rem !important; letter-spacing: -.01em !important; }
+h3 { font-size: .9rem !important; font-weight: 600 !important; color: var(--c-text-sub) !important; text-transform: uppercase !important; letter-spacing: .08em !important; margin: 1.5rem 0 .5rem !important; }
+
+.stButton > button { background: var(--c-surface2) !important; color: var(--c-text) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; font-family: var(--font) !important; font-weight: 600 !important; font-size: .875rem !important; padding: .55rem 1.25rem !important; transition: background .15s, border-color .15s, box-shadow .15s !important; box-shadow: var(--sh-sm) !important; }
+.stButton > button:hover { background: var(--c-surface) !important; border-color: var(--ta-orange) !important; box-shadow: 0 0 0 3px rgba(241,90,34,.15) !important; }
+.stButton > button[kind="primary"] { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; color: #001018 !important; font-weight: 700 !important; }
+.stButton > button[kind="primary"]:hover { background: var(--ta-orange-dark) !important; border-color: var(--ta-orange-dark) !important; color: #001018 !important; box-shadow: 0 0 0 3px rgba(241,90,34,.25) !important; }
+.stDownloadButton > button { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; color: #001018 !important; border-radius: var(--r-md) !important; font-weight: 700 !important; }
+.stDownloadButton > button:hover { background: var(--ta-orange-dark) !important; border-color: var(--ta-orange-dark) !important; }
+
+.stTextInput div[data-baseweb="base-input"], .stTextInput div[data-baseweb="input"],
+.stNumberInput div[data-baseweb="base-input"], .stNumberInput div[data-baseweb="input"],
+.stTextArea div[data-baseweb="base-input"], .stTextArea div[data-baseweb="textarea"],
+.stSelectbox div[data-baseweb="select"] > div:first-child,
+.stMultiSelect div[data-baseweb="select"] > div:first-child { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; overflow: hidden !important; }
+.stTextInput input, .stNumberInput input, .stTextArea textarea { background: transparent !important; border: none !important; color: var(--c-text) !important; font-family: var(--font) !important; font-size: .875rem !important; }
+.stSelectbox div[data-baseweb="select"], .stMultiSelect div[data-baseweb="select"] { background: transparent !important; }
+.stTextInput div[data-baseweb="base-input"]:focus-within, .stTextInput div[data-baseweb="input"]:focus-within,
+.stNumberInput div[data-baseweb="base-input"]:focus-within, .stTextArea div[data-baseweb="base-input"]:focus-within,
+.stSelectbox div[data-baseweb="select"] > div:first-child:focus-within,
+.stMultiSelect div[data-baseweb="select"] > div:first-child:focus-within { border-color: var(--ta-orange) !important; box-shadow: 0 0 0 3px rgba(241,90,34,.15) !important; }
+.stSelectbox [data-baseweb="popover"], .stMultiSelect [data-baseweb="popover"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
+label, .stSelectbox label, .stTextInput label, .stTextArea label, .stMultiSelect label, .stNumberInput label { font-size: .8125rem !important; font-weight: 600 !important; color: var(--c-text-sub) !important; letter-spacing: .02em !important; margin-bottom: 4px !important; }
+
+[data-testid="stMetric"] { background: var(--c-surface) !important; border: 1px solid var(--c-border) !important; border-top: 2px solid var(--ta-orange) !important; border-radius: var(--r-lg) !important; padding: 1.25rem 1.5rem !important; box-shadow: var(--sh-sm) !important; }
+[data-testid="stMetricLabel"] { font-size: .7rem !important; font-weight: 600 !important; color: var(--c-text-muted) !important; font-family: var(--mono) !important; text-transform: uppercase !important; letter-spacing: .1em !important; }
+[data-testid="stMetricValue"] { font-size: 1.9rem !important; font-weight: 600 !important; font-family: var(--mono) !important; color: var(--c-text) !important; line-height: 1.1 !important; }
+[data-testid="stMetricDelta"] svg { display: none !important; }
+[data-testid="stMetricDelta"] > div { font-size: .8rem !important; font-weight: 600 !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+1) [data-testid="stMetric"] { border-top-color: var(--ta-orange) !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+2) [data-testid="stMetric"] { border-top-color: var(--c-purple) !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+3) [data-testid="stMetric"] { border-top-color: var(--c-green) !important; }
+[data-testid="stHorizontalBlock"] > div:nth-child(4n+4) [data-testid="stMetric"] { border-top-color: var(--c-amber) !important; }
+[data-testid="stDataFrame"] > div { background: var(--c-surface) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-lg) !important; overflow: hidden !important; box-shadow: var(--sh-sm) !important; }
+[data-testid="stDataFrame"] table { background: transparent !important; }
+[data-testid="stDataFrame"] th { background: var(--c-surface2) !important; color: var(--c-text-sub) !important; font-size: .75rem !important; font-weight: 600 !important; text-transform: uppercase !important; letter-spacing: .06em !important; border-bottom: 1px solid var(--c-border) !important; padding: .625rem .875rem !important; }
+[data-testid="stDataFrame"] td { background: transparent !important; color: var(--c-text) !important; font-size: .875rem !important; border-bottom: 1px solid var(--c-border-sub) !important; padding: .6rem .875rem !important; }
+[data-testid="stDataFrame"] tr:hover td { background: rgba(241,90,34,.04) !important; }
+
+[data-testid="stAlert"] { border-radius: var(--r-md) !important; border: 1px solid !important; font-size: .875rem !important; }
+.stInfo { background: rgba(88,166,255,.07) !important; border-color: rgba(88,166,255,.3) !important; color: var(--c-blue) !important; }
+.stSuccess { background: rgba(63,185,80,.07) !important; border-color: rgba(63,185,80,.3) !important; color: var(--c-green) !important; }
+.stWarning { background: rgba(210,153,34,.10) !important; border-color: rgba(210,153,34,.4) !important; color: var(--c-amber) !important; }
+.stError { background: rgba(248,81,73,.07) !important; border-color: rgba(248,81,73,.3) !important; color: var(--c-red) !important; }
+
+.stTabs [data-baseweb="tab-list"] { background: transparent !important; border-bottom: 1px solid var(--c-border) !important; gap: .25rem !important; }
+.stTabs [data-baseweb="tab"] { background: transparent !important; border-radius: var(--r-sm) var(--r-sm) 0 0 !important; color: var(--c-text-sub) !important; font-weight: 600 !important; font-size: .875rem !important; padding: .625rem 1rem !important; border: none !important; transition: color .15s !important; }
+.stTabs [aria-selected="true"] { color: var(--ta-orange) !important; background: var(--c-surface) !important; border-bottom: 2px solid var(--ta-orange) !important; }
+.stTabs [data-baseweb="tab-highlight"] { background-color: var(--ta-orange) !important; }
+.stTabs [data-baseweb="tab-border"] { background-color: transparent !important; }
+
+[data-testid="stExpander"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
+[data-testid="stExpander"] summary { font-weight: 600 !important; color: var(--c-text-sub) !important; font-size: .875rem !important; }
+.stCode, .stCodeBlock, [data-testid="stCode"] { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; font-family: var(--mono) !important; font-size: .8125rem !important; }
+
+.stCheckbox label { color: var(--c-text) !important; font-size: .875rem !important; font-weight: 500 !important; }
+hr { border-color: var(--c-border) !important; margin: 1.5rem 0 !important; }
+.stSpinner > div { border-top-color: var(--ta-orange) !important; }
+.stCaption, small, .caption { color: var(--c-text-sub) !important; font-size: .8125rem !important; }
+.stSlider [data-baseweb="slider"] [role="slider"] { background: var(--ta-orange) !important; border-color: var(--ta-orange) !important; }
+a { color: var(--ta-orange) !important; }
+
+.stRadio > div { gap: .125rem !important; }
+.stRadio label { display: flex !important; align-items: center !important; gap: .625rem !important; padding: .55rem .875rem !important; border-radius: var(--r-md) !important; cursor: pointer !important; color: var(--c-nav-text) !important; font-weight: 500 !important; font-size: .9rem !important; transition: background .12s, color .12s !important; }
+.stRadio label:hover { background: rgba(241,90,34,.12) !important; color: var(--c-nav-text-hover) !important; }
+.stRadio label:has(input:checked) { background: rgba(241,90,34,.18) !important; color: var(--ta-orange-light) !important; }
+.stRadio [data-testid="stMarkdownContainer"] input[type="radio"] { display: none !important; }
+
+.nav-section-label { font-size: 9px; letter-spacing: 2px; text-transform: uppercase; color: var(--c-text-muted); font-family: var(--mono); font-weight: 600; padding: 0 6px; margin: 14px 0 4px; }
+section[data-testid="stSidebar"] .stButton > button { background: transparent !important; border: 1px solid transparent !important; color: var(--c-nav-text) !important; justify-content: flex-start !important; text-align: left !important; font-weight: 500 !important; font-size: .9rem !important; padding: .5rem .75rem !important; box-shadow: none !important; }
+section[data-testid="stSidebar"] .stButton > button:hover { background: var(--c-surface2) !important; border-color: transparent !important; color: var(--c-nav-text-hover) !important; box-shadow: none !important; }
+section[data-testid="stSidebar"] .stButton > button[kind="primary"] { background: rgba(241,90,34,.12) !important; border: 1px solid rgba(241,90,34,.25) !important; color: var(--ta-orange) !important; font-weight: 600 !important; }
+section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover { background: rgba(241,90,34,.18) !important; color: var(--ta-orange) !important; }
+
+[data-testid="stPopover"] > div { background: var(--c-surface2) !important; border: 1px solid var(--c-border) !important; border-radius: var(--r-md) !important; }
+
+.page-header { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 1.5rem; padding-bottom: 1rem; border-bottom: 1px solid var(--c-border); }
+.page-title { line-height: 1 !important; margin: 0 !important; }
+.page-sub { font-size: .875rem; color: var(--c-text-sub); margin-top: .25rem; }
+.breadcrumb { display: flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11px; color: var(--c-text-sub); margin-bottom: .35rem; letter-spacing: .04em; }
+.breadcrumb .crumb-sep { color: var(--c-text-muted); }
+.breadcrumb .crumb-active { color: var(--ta-orange); }
+
+.stepper { display: flex; align-items: center; gap: 0; background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 14px 20px; margin-bottom: 1.5rem; }
+.step { display: flex; align-items: center; flex-shrink: 0; }
+.step-num { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--c-border); color: var(--c-text-muted); display: flex; align-items: center; justify-content: center; font-family: var(--mono); font-size: 11px; font-weight: 600; flex-shrink: 0; }
+.step.done .step-num { background: var(--c-green); border-color: var(--c-green); color: #001018; }
+.step.active .step-num { background: var(--ta-orange); border-color: var(--ta-orange); color: #001018; }
+.step-info { margin-left: 10px; }
+.step-name { font-size: 12px; font-weight: 600; color: var(--c-text-sub); font-family: var(--mono); }
+.step.done .step-name, .step.active .step-name { color: var(--c-text); }
+.step-sub { font-size: 10px; color: var(--c-text-muted); margin-top: 1px; }
+.step-connector { flex: 1; height: 1px; background: var(--c-border); margin: 0 14px; min-width: 24px; }
+
+.card { background: var(--c-surface); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 1.5rem; box-shadow: var(--sh-sm); margin-bottom: 1rem; }
+.card-title { font-size: .75rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--c-text-sub); margin-bottom: 1rem; display: flex; align-items: center; gap: .5rem; }
+
+.sev-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: var(--r-full); font-size: .75rem; font-weight: 700; letter-spacing: .04em; }
+.sev-critical { background: rgba(248,81,73,.15); color: var(--c-sev-critical); }
+.sev-high { background: rgba(255,166,87,.15); color: var(--c-sev-high); }
+.sev-medium { background: rgba(210,153,34,.15); color: var(--c-sev-medium); }
+.sev-low { background: rgba(63,185,80,.15); color: var(--c-sev-low); }
+
+.status-badge { display: inline-flex; align-items: center; gap: .3rem; padding: .25rem .6rem; border-radius: var(--r-full); font-size: .75rem; font-weight: 700; }
+.status-active { background: rgba(63,185,80,.12); color: var(--c-green); }
+.status-inactive { background: rgba(139,148,158,.12); color: var(--c-text-sub); }
+
+.empty-state { text-align: center; padding: 3rem 1.5rem; color: var(--c-text-sub); }
+.empty-state-icon { font-size: 2.5rem; margin-bottom: .75rem; }
+.empty-state-title { font-weight: 700; color: var(--c-text); margin-bottom: .5rem; font-size: 1rem; }
+.empty-state-desc { font-size: .875rem; color: var(--c-text-sub); }
+
+.info-item { display: flex; justify-content: space-between; align-items: center; padding: .625rem 0; border-bottom: 1px solid var(--c-border-sub); font-size: .875rem; }
+.info-label { color: var(--c-text-sub); font-weight: 500; }
+.info-value { color: var(--c-text); font-weight: 600; font-family: var(--mono); font-size: .8125rem; }
+
+.preflight-item { display: flex; align-items: center; gap: .75rem; padding: .75rem 1rem; border-radius: var(--r-md); background: var(--c-surface2); border: 1px solid var(--c-border-sub); font-size: .875rem; margin-bottom: .5rem; }
+.preflight-ok { border-left: 3px solid var(--c-green) !important; }
+.preflight-warn { border-left: 3px solid var(--c-amber) !important; }
+.preflight-fail { border-left: 3px solid var(--c-red) !important; }
+
+.progress-wrap { background: var(--c-border); border-radius: var(--r-full); height: 8px; overflow: hidden; margin-top: .5rem; }
+.progress-fill { height: 100%; border-radius: var(--r-full); transition: width .6s ease; }
+
+.recon-check-card { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-lg); padding: 1.25rem 1.5rem; margin-bottom: .75rem; transition: border-color .2s; }
+.recon-pass { border-left: 4px solid var(--c-green) !important; }
+.recon-fail { border-left: 4px solid var(--c-red) !important; }
+.recon-counts { display: flex; gap: 2rem; align-items: center; margin-top: .5rem; flex-wrap: wrap; }
+.recon-count-item { display: flex; flex-direction: column; gap: .125rem; }
+.recon-count-value { font-size: 1.5rem; font-weight: 800; font-family: var(--mono); color: var(--c-text); }
+.recon-count-label { font-size: .7rem; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--c-text-sub); }
+.recon-delta-pos { color: var(--c-red); font-weight: 700; }
+.recon-delta-zero { color: var(--c-green); font-weight: 700; }
+
+.sql-block { background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: var(--r-md); padding: 1rem 1.25rem; font-family: var(--mono); font-size: .78rem; color: var(--c-code-text); line-height: 1.65; white-space: pre-wrap; overflow-x: auto; max-height: 380px; overflow-y: auto; }
+.sql-keyword { color: var(--c-code-keyword); }
+
+.brand-logo { padding: 1rem 1rem 0; }
+.brand-logo img { width: 140px; max-width: 100%; height: auto; display: block; }
+.sidebar-logo { padding: 1.25rem 1rem .875rem; border-bottom: 1px solid var(--c-divider); margin-bottom: .5rem; }
+.logo-badge { display: flex; align-items: center; gap: 10px; }
+.logo-icon { width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0; background: linear-gradient(135deg, var(--ta-orange), var(--c-purple)); display: flex; align-items: center; justify-content: center; font-size: 16px; }
+.logo-text { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--c-text); letter-spacing: .5px; }
+.logo-sub { font-size: 10px; color: var(--c-text-muted); font-family: var(--mono); letter-spacing: 1px; margin-top: 2px; }
+.ta-brand-label { font-size: .6rem; font-weight: 700; color: var(--ta-orange); text-transform: uppercase; letter-spacing: .14em; margin-bottom: 1px; }
+.sidebar-logo-title { font-size: 1rem; font-weight: 800; color: var(--c-text); letter-spacing: -.02em; }
+.sidebar-logo-sub { font-size: .7rem; color: var(--c-text-sub); text-transform: uppercase; letter-spacing: .1em; margin-top: 2px; }
+
+.connection-pill { display: flex; align-items: center; gap: 8px; background: var(--c-surface2); border: 1px solid var(--c-border); border-radius: 6px; padding: 8px 10px; margin: 1rem .5rem .5rem; }
+.conn-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--c-green); box-shadow: 0 0 6px var(--c-green); flex-shrink: 0; }
+
+.stat-row { display: flex; gap: .5rem; align-items: center; font-size: .8125rem; color: var(--c-text-sub); margin-top: .25rem; }
+.stat-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+
+.section-divider { height: 1px; background: var(--c-border); margin: 1.75rem 0; }
+
+.ta-sidebar-footer { padding: .875rem 1rem; border-top: 1px solid var(--c-divider); }
+</style>
+""", unsafe_allow_html=True)
+*
+õËùŸ 1bbaa8595825c75a644732643185a78c
+ˆ/
+app/streamlit_app.py±/# DQ Framework multi-page Streamlit app entry point
 
 import streamlit as st
 import sys
@@ -7724,7 +7451,6 @@ from pages.jobs import page as jobs_page
 from pages.results import page as results_page
 from pages.reconciliation import page as recon_page
 from pages.schedules import page as schedules_page
-from pages.cost import page as cost_page
 
 # ‚îÄ‚îÄ Page registry ‚îÄ‚îÄ
 PAGE_MAP = {
@@ -7737,7 +7463,6 @@ PAGE_MAP = {
     "\U0001f4ca Results": results_page,
     "\U0001f504 Reconciliation": recon_page,
     "\u23f0 Schedules": schedules_page,
-    "\U0001f4b0 Cost": cost_page,
 }
 
 # Grouped navigation definition
@@ -7747,7 +7472,6 @@ NAV_GROUPS = [
                        "\U0001f4da Rule Library"]),
     ("Execution", ["\U0001f680 Jobs", "\u23f0 Schedules"]),
     ("Results", ["\U0001f4ca Results", "\U0001f504 Reconciliation"]),
-    ("Observability", ["\U0001f4b0 Cost"]),
 ]
 
 # ‚îÄ‚îÄ Sidebar ‚îÄ‚îÄ
@@ -7848,7 +7572,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 *
-‡œùŸ daa83150ac8107282a5e2f784413d360
+õËùŸ 5435c832769f905f884cd47e7c8d63f1
 ºQ
 dq_native_app/build.pyıP"""Build the DQ Framework Native App from the repo sources.
 
@@ -8088,7 +7812,7 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 *
-‡œùŸ 2353289b9f5802fa58ffbdaf87622a9d
+õËùŸ d8c4984bb167754e352acb12a48d6506
 ãl
 +dq_native_app/streamlit_extra/pages/cost.pyØk# Cost page (Native App only): credits and cost of profiling, AI recommendations and DQ runs.
 # Mirrors dashboard/dq-cost.dash, which the Workspace app uses instead (Snowsight dashboards can't be packaged).
@@ -8365,7 +8089,331 @@ def page():
                 .properties(height=220))
         st.altair_chart(_alt_base(line), use_container_width=True)
 *
-‡œùŸ 91fb08c0716d0a5a1a9780a347e33522
+õËùŸ 3807cb621e6438318049e9656eb99fb0
+’_
+utility/deploy.pyì_# DQ Framework deployment utility: platform setup, framework DDL/procedures, Streamlit app, grants
+# Co-authored with CoCo
+from __future__ import annotations
+
+import glob
+import io
+import os
+import sys
+import time
+
+try:
+    import snowflake.connector
+    from snowflake.connector.util_text import split_statements
+except ImportError:
+    sys.exit("snowflake-connector-python is required:  pip install snowflake-connector-python")
+
+
+def _resolve_script_dir() -> str:
+    # __file__ is undefined when run on a Workspaces/notebook kernel
+    try:
+        return os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        cwd = os.getcwd()
+        for candidate in (cwd, os.path.join(cwd, "utility")):
+            if os.path.exists(os.path.join(candidate, "deploy.py")):
+                return candidate
+        return os.path.join(cwd, "utility")
+
+
+# ‚îÄ‚îÄ Paths ‚Äî resolve relative to this script's location (DQM/utility/) ‚îÄ‚îÄ
+SCRIPT_DIR = _resolve_script_dir()
+PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)  # DQM/
+INFRA_DIR = os.path.join(PROJECT_ROOT, "infra")
+DDL_DIR = os.path.join(PROJECT_ROOT, "ddl_dml")
+SEED_FILE = os.path.join(PROJECT_ROOT, "ddl_dml", "V1.1.0__seed_metadata.sql")
+PROC_DIR = os.path.join(PROJECT_ROOT, "procedures")
+HANDLER_DIR = os.path.join(PROC_DIR, "Handlers")
+APP_DIR = os.path.join(PROJECT_ROOT, "app")
+GRANTS_FILE = os.path.join(PROJECT_ROOT, "early_access_rollout.sql")
+
+FRAMEWORK_DB = "DQ_FRAMEWORK"
+FRAMEWORK_SCHEMA = "METADATA"
+
+# ‚îÄ‚îÄ Platform objects (created by infra/V0.0.0__platform_setup.sql) ‚îÄ‚îÄ
+ADMIN_ROLE = "ACCOUNTADMIN"
+OWNER_ROLE = "DWHBI_DEVELOPER"
+OWNER_WAREHOUSE = "DWHBI_DEVELOPER_WH"
+COMPUTE_POOL = "DQM_COMPUTE_POOL_XS"
+
+# ‚îÄ‚îÄ Streamlit app ‚îÄ‚îÄ
+APP_SCHEMA = "APP"
+APP_NAME = "DQAPP_EA"
+APP_TITLE = "DATA QUALITY APP (EA)"
+APP_STAGE = f"{FRAMEWORK_DB}.{APP_SCHEMA}.{APP_NAME}_SRC"
+APP_RUNTIME = "SYSTEM$ST_CONTAINER_RUNTIME_PY3_11"
+
+# "all" runs every phase in this order
+PHASE_ORDER = ("infra", "tables", "seed", "procedures", "streamlit", "grants")
+PHASES = PHASE_ORDER + ("all",)
+# Phases needing account-level privileges run as ADMIN_ROLE; everything else as
+# OWNER_ROLE so the objects it creates are owned by DWHBI_DEVELOPER.
+ADMIN_PHASES = ("infra", "grants")
+
+# Schemachange-compatible variable substitution
+VARS = {
+    "framework_db": FRAMEWORK_DB,
+    "framework_schema": FRAMEWORK_SCHEMA,
+    "error_schema": "DQ_ERRORS",
+}
+
+
+def get_connection():
+    token_path = os.environ.get("SNOWFLAKE_TOKEN_FILE_PATH", "/snowflake/session/token")
+    if os.path.exists(token_path) and os.environ.get("SNOWFLAKE_HOST"):
+        with open(token_path) as fh:
+            token = fh.read().strip()
+        return snowflake.connector.connect(
+            host=os.environ["SNOWFLAKE_HOST"],
+            account=os.environ.get("SNOWFLAKE_ACCOUNT"),
+            token=token,
+            authenticator="oauth",
+            warehouse=os.environ.get("SNOWFLAKE_WAREHOUSE", "COMPUTE_WH"),
+        )
+    return snowflake.connector.connect(
+        account=os.environ["SNOWFLAKE_ACCOUNT"],
+        user=os.environ["SNOWFLAKE_USER"],
+        password=os.environ.get("SNOWFLAKE_PASSWORD"),
+        authenticator=os.environ.get("SNOWFLAKE_AUTHENTICATOR", "snowflake"),
+        role=os.environ.get("SNOWFLAKE_ROLE"),
+        warehouse=os.environ.get("SNOWFLAKE_WAREHOUSE", "COMPUTE_WH"),
+    )
+
+
+def _short(err: str) -> str:
+    # First two lines carry the error code and the actual reason
+    return " ".join(err.splitlines()[:2]) if err else ""
+
+
+def _is_comment_only(stmt: str) -> bool:
+    return all(not ln.strip() or ln.strip().startswith("--") for ln in stmt.splitlines())
+
+
+def run_file(conn, path: str) -> tuple[bool, str]:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        sql = fh.read()
+    # Substitute schemachange {{var}} placeholders
+    for key, val in VARS.items():
+        sql = sql.replace("{{" + key + "}}", val)
+    try:
+        # Comments are kept (procedure bodies need them), but a trailing comment-only
+        # chunk after the last ';' would be sent as an "Empty SQL statement"
+        for stmt, _ in split_statements(io.StringIO(sql), remove_comments=False):
+            if _is_comment_only(stmt):
+                continue
+            conn.cursor().execute(stmt)
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+
+def collect_files(phase: str) -> list[str]:
+    files: list[str] = []
+    if phase == "infra":
+        files.extend(sorted(glob.glob(os.path.join(INFRA_DIR, "V*__*.sql"))))
+    if phase == "tables":
+        # DDL files: V1.0.0__create_framework_tables.sql etc.
+        ddl_files = sorted(glob.glob(os.path.join(DDL_DIR, "V*__*.sql")))
+        # Exclude seed files from DDL phase (they go in "seed")
+        files.extend(f for f in ddl_files if "seed" not in os.path.basename(f).lower())
+    if phase == "seed":
+        # Seed files: V1.1.0__seed_metadata.sql or any file with "seed" in name
+        seed_files = sorted(glob.glob(os.path.join(DDL_DIR, "V*__*seed*.sql")))
+        if seed_files:
+            files.extend(seed_files)
+        elif os.path.exists(SEED_FILE):
+            files.append(SEED_FILE)
+    if phase == "procedures":
+        # Orchestrators first (order matters: master before project), then the
+        # remaining top-level procs (profiler, recommender, rule library)
+        ordered = ("R__execute_dq_rules_master.sql", "R__execute_dq_rules_project.sql")
+        for fn in ordered:
+            p = os.path.join(PROC_DIR, fn)
+            if os.path.exists(p):
+                files.append(p)
+        files.extend(
+            p for p in sorted(glob.glob(os.path.join(PROC_DIR, "R__*.sql")))
+            if os.path.basename(p) not in ordered
+        )
+        # Then all handlers
+        files.extend(sorted(glob.glob(os.path.join(HANDLER_DIR, "R__*.sql"))))
+    if phase == "grants" and os.path.exists(GRANTS_FILE):
+        files.append(GRANTS_FILE)
+    return files
+
+
+def _exec(conn, sql: str):
+    return conn.cursor().execute(sql).fetchall()
+
+
+def set_context(conn, phase: str) -> None:
+    role = ADMIN_ROLE if phase in ADMIN_PHASES else OWNER_ROLE
+    _exec(conn, f"USE ROLE {role}")
+    # Keep ownership with the primary role only
+    _exec(conn, "USE SECONDARY ROLES NONE")
+    if phase != "infra":
+        _exec(conn, f"USE WAREHOUSE {OWNER_WAREHOUSE}")
+        _exec(conn, f"USE DATABASE {FRAMEWORK_DB}")
+        _exec(conn, f"USE SCHEMA {FRAMEWORK_SCHEMA}")
+
+
+def grant_owner_role_to_current_user(conn) -> None:
+    user = _exec(conn, "SELECT CURRENT_USER()")[0][0]
+    _exec(conn, f'GRANT ROLE {OWNER_ROLE} TO USER "{user}"')
+
+
+def _app_artifacts() -> list[str]:
+    """Artifacts listed in app/snowflake.yml (falls back to every file under app/)."""
+    try:
+        import yaml
+
+        with open(os.path.join(APP_DIR, "snowflake.yml"), encoding="utf-8") as fh:
+            spec = yaml.safe_load(fh)
+        for mixin in (spec.get("mixins") or {}).values():
+            if mixin.get("artifacts"):
+                return list(mixin["artifacts"])
+        for entity in (spec.get("entities") or {}).values():
+            if entity.get("artifacts"):
+                return list(entity["artifacts"])
+    except Exception as e:
+        print(f"  Warning: could not read artifacts from snowflake.yml ({e}); uploading app/ tree")
+    skip = {"snowflake.yml", "environment.yml"}
+    return sorted(
+        os.path.relpath(os.path.join(root, fn), APP_DIR)
+        for root, _, names in os.walk(APP_DIR)
+        for fn in names
+        if fn not in skip and "__pycache__" not in root
+    )
+
+
+def deploy_streamlit(conn) -> tuple[int, list[tuple[str, str]]]:
+    """Upload app/ to a stage and (re)create the Streamlit app as OWNER_ROLE."""
+    failed: list[tuple[str, str]] = []
+    _exec(conn, f"CREATE SCHEMA IF NOT EXISTS {FRAMEWORK_DB}.{APP_SCHEMA}")
+    _exec(
+        conn,
+        f"CREATE STAGE IF NOT EXISTS {APP_STAGE} "
+        "ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE') DIRECTORY = (ENABLE = TRUE) "
+        "COMMENT = 'Source files for the DQ Framework Streamlit app'",
+    )
+    uploaded = 0
+    for rel in _app_artifacts():
+        local = os.path.join(APP_DIR, rel)
+        if not os.path.exists(local):
+            failed.append((f"app/{rel}", "artifact listed in snowflake.yml not found"))
+            continue
+        subdir = os.path.dirname(rel).replace(os.sep, "/")
+        target = f"@{APP_STAGE}/{subdir}" if subdir else f"@{APP_STAGE}"
+        try:
+            _exec(conn, f"PUT 'file://{local}' '{target}' AUTO_COMPRESS = FALSE OVERWRITE = TRUE")
+            uploaded += 1
+        except Exception as e:
+            failed.append((f"app/{rel}", str(e)))
+    print(f"  Uploaded {uploaded} file(s) to @{APP_STAGE}")
+
+    fq_app = f"{FRAMEWORK_DB}.{APP_SCHEMA}.{APP_NAME}"
+    try:
+        _exec(
+            conn,
+            f"CREATE OR REPLACE STREAMLIT {fq_app}\n"
+            f"  FROM '@{APP_STAGE}'\n"
+            "  MAIN_FILE = 'streamlit_app.py'\n"
+            f"  QUERY_WAREHOUSE = {OWNER_WAREHOUSE}\n"
+            f"  COMPUTE_POOL = {COMPUTE_POOL}\n"
+            f"  RUNTIME_NAME = '{APP_RUNTIME}'\n"
+            f"  TITLE = '{APP_TITLE}'\n"
+            "  COMMENT = 'DQ Framework admin UI (deployed by utility/deploy.py)'",
+        )
+        print(f"  OK: STREAMLIT {fq_app} (owner {OWNER_ROLE}, pool {COMPUTE_POOL}, wh {OWNER_WAREHOUSE})")
+    except Exception as e:
+        failed.append((f"STREAMLIT {fq_app}", str(e)))
+    return (0 if failed else 1), failed
+
+
+def deploy(phase: str = "all") -> int:
+    phases = PHASE_ORDER if phase == "all" else (phase,)
+    print(f"Phase(s): {', '.join(phases)}")
+    if "tables" in phases:
+        print("'tables' phase uses CREATE TABLE IF NOT EXISTS ‚Äî existing tables/data preserved.")
+
+    conn = get_connection()
+    ok, failed = 0, []
+    t0 = time.time()
+    for p in phases:
+        print(f"\n‚îÄ‚îÄ {p} ‚îÄ‚îÄ")
+        try:
+            set_context(conn, p)
+        except Exception as e:
+            failed.append((f"[{p}] session context", str(e)))
+            print(f"  FAIL: could not set role/context for '{p}': {_short(str(e))}")
+            if p == "infra" or phase != "all":
+                break
+            continue
+
+        if p == "streamlit":
+            n_ok, errs = deploy_streamlit(conn)
+            ok += n_ok
+            failed.extend(errs)
+            for rel, err in errs:
+                print(f"  FAIL: {rel}\n       {_short(err)}")
+            continue
+
+        files = collect_files(p)
+        if not files:
+            print(f"  No files found for phase '{p}' (project root: {PROJECT_ROOT}).")
+            continue
+        for f in files:
+            rel = os.path.relpath(f, PROJECT_ROOT)
+            success, err = run_file(conn, f)
+            if success:
+                ok += 1
+                print(f"  OK: {rel}")
+            else:
+                failed.append((rel, err))
+                print(f"  FAIL: {rel}\n       {_short(err)}")
+
+        if p == "infra":
+            try:
+                grant_owner_role_to_current_user(conn)
+                print(f"  OK: granted {OWNER_ROLE} to current user")
+            except Exception as e:
+                failed.append((f"GRANT ROLE {OWNER_ROLE}", str(e)))
+            if failed:
+                # Later phases depend on the role, warehouse and database
+                print("  Infra setup failed ‚Äî stopping.")
+                break
+
+    conn.close()
+    dur = time.time() - t0
+    print(f"\nDone in {dur:.1f}s ‚Äî {ok} succeeded, {len(failed)} failed.")
+    if failed:
+        print("\nFailures:")
+        for rel, err in failed:
+            print(f"  - {rel}: {_short(err)}")
+        return 1
+    return 0
+
+
+def _in_kernel() -> bool:
+    return "ipykernel" in sys.modules or "IPython" in sys.modules
+
+
+if __name__ == "__main__":
+    # On a kernel, sys.argv holds kernel args (e.g. "-f conn.json"), so only accept known phases
+    args = [a for a in sys.argv[1:] if a.lstrip("-") != "phase"]
+    arg = args[0].lstrip("-") if args else "all"
+    phase = arg if arg in PHASES else "all"
+    rc = deploy(phase=phase)
+    if not _in_kernel():
+        sys.exit(rc)
+    elif rc:
+        print(f"Deployment finished with exit code {rc}.")
+*
+õËùŸ e053da00593b2dfb8840e1ea89a97653
 «.
 utility/gen_seed.pyÉ.# Generates an up-to-date schemachange seed script (works both locally and inside Snowflake workspace)
 
@@ -8528,7 +8576,7 @@ if _is_snowflake_workspace():
 elif __name__ == "__main__":
     main()
 *
-‡œùŸ 9b9a4562bff05aecb7e5c22570e1a38b
+õËùŸ 2cdf505d0850fb3cae8ab818e7c31879
 ”	
 utility/run_sql.pyê	"""Run one or more SQL files against Snowflake with schemachange {{var}} substitution.
 Usage: python3 utility/run_sql.py <file.sql> [...]
@@ -8562,12 +8610,73 @@ for path in sys.argv[1:]:
         print("FAIL", path, "::", str(e).splitlines()[0][:400])
 sys.exit(rc)
 *
-‡œùŸ 11f4d110047259138e80c9e2e01e6645
-¥˚
-CHANGELOG.mdˆ˙# Changelog
+õËùŸ 1e6fbef766fd064a56eef8e0e8801c57
+ ∑
+CHANGELOG.mdå∑# Changelog
 
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
+
+## 2026-12-20 ‚Äî Uniqueness checks: one-pass aggregate and NEW_VS_ALL scope for incremental runs (code only; not yet deployed)
+
+**Problem:** both uniqueness handlers ran a window function (`COUNT() OVER` / `ROW_NUMBER() OVER (PARTITION BY key)`) over every row, repeated for counts, failed keys, failed rows and value counts. In incremental runs they defaulted to the whole table (cost of a full scan every run, old duplicates re-captured daily), and the `INCREMENTAL` scope missed a new row that duplicates an old one.
+
+| File | Change |
+|---|---|
+| `procedures/R__execute_dq_rules_master.sql` | New scope `NEW_VS_ALL`, the default for `expect_column_values_to_be_unique` and `expect_compound_columns_to_be_unique` in incremental runs (was FULL). Passed to handlers as `UNIQ_SCOPE`; results are tagged INCREMENTAL with the window; empty windows are `NO_NEW_ROWS`. `INCR_SCOPE = 'NEW_VS_ALL'` on another rule means INCREMENTAL |
+| `procedures/Handlers/R__sp_uniqueness_check.sql` | One key aggregate (`GROUP BY col`) for counts, value counts, failed keys and failed rows. `NEW_VS_ALL`: keys of the window counted across the whole table; reports window rows; captures the window rows and their older copies |
+| `procedures/Handlers/R__sp_compound_columns_unique_check.sql` | Same design with `GROUP BY cols`; `EQUAL_NULL` matching unless `ignore_row_if = ANY_VALUE_IS_MISSING`. The pre-V1.8 `IS_INCREMENTAL` / `LAST_VALIDATED_TIMESTAMP` filter removed. Failed rows/keys now include every copy of a duplicated key (before: copies after the first) |
+| `app/pages/rules.py` | Scope option "New rows vs whole table" and help text |
+| `demo/08_incremental_test.sql` | Step 10: rule 80117 (ROW_ID unique) with a new-vs-old duplicate, a new-vs-new pair and an old-only pair under NEW_VS_ALL, INCREMENTAL and FULL |
+| `README.md` | *Incremental checks*: uniqueness scopes, clustering / search optimization note |
+| `dq_native_app/` | Rebuilt |
+
+No DDL: `INCR_SCOPE` is VARCHAR(20). `DETAILS:uniqueness_scope` records the scope a result used.
+
+**Behaviour changes:** incremental runs no longer report duplicates whose copies are all old (full runs still do; set scope `FULL` to keep them on every run). Compound failure capture now stores every copy of a duplicated key.
+
+**Verified in `db06592`** (inline data, no objects created): the SQL the handlers now build was rebuilt in Python with the same concatenation and executed. FULL counts equal the old window-function logic (single: 11/5/3/6; compound: 9/0/4 for NEVER, 7/2/3 for ANY_VALUE_IS_MISSING). NEW_VS_ALL catches new-vs-old, new-vs-new and NULL-key duplicates and skips old-only ones; INCREMENTAL misses new-vs-old as expected. The procedures themselves were not deployed or called; the single-quoted bodies have no unpaired quotes and the main procedure Python parses.
+
+## 2026-12-20 ‚Äî Schema drift: one alert per change, failing tasks, auto-accept INFO, fail-closed check (code only; not yet deployed or tested)
+
+Four gaps in the V1.9.0 drift handling of scheduled jobs:
+
+| Gap | Fix |
+|---|---|
+| A drift that stays open sent an email on every scheduled run | `DQ_SCHEMA_DRIFT_LOG.ALERTED_AT`. Scheduled runs and the daily scan only email changes with `ALERTED_AT` NULL and set it only when `SP_SEND_DQ_ALERT` returns `SENT` (DISABLED/FAILED are retried) |
+| A drift run showed as succeeded in task history | The scheduled-run wrapper logs the run and then raises when rules were skipped/blocked by drift (dataset 409, or a project with a `schema_drift` count) or the run errored. Rule failures and WARN drift stay green. Project runs with drift are logged as `SCHEMA_DRIFT`. Tasks get `SUSPEND_TASK_AFTER_NUM_FAILURES = 0` (Snowflake's default of 10 would otherwise suspend the schedule) |
+| INFO changes stayed OPEN forever | When a run or scan finds only INFO changes, the live schema becomes the baseline (`BASELINE_SOURCE = 'AUTO_INFO'`) and the changes are closed as `ACCEPTED` by `AUTO_INFO`. Per-dataset opt-out `DQ_DATASET.AUTO_ACCEPT_INFO_DRIFT` |
+| A failed drift check ran all rules as if there were no drift | `SP_CHECK_SCHEMA_DRIFT` returns `CHECK_FAILED` on any error instead of raising, and logs an OPEN `CHECK_FAILED` change (without resolving the other open changes). The main procedure blocks the run (409) unless the policy is `WARN`, also when the procedure call itself fails |
+
+| File | Change |
+|---|---|
+| `ddl_dml/V1.9.1__schema_drift_alerting.sql` | **New**, additive: `DQ_SCHEMA_DRIFT_LOG.ALERTED_AT`, `DQ_DATASET.AUTO_ACCEPT_INFO_DRIFT`. Named V1.9.1, not V1.10.0, because `deploy.py` sorts the scripts as text |
+| `procedures/R__sp_schema_drift.sql` | `SP_CHECK_SCHEMA_DRIFT`: fail-closed wrapper, auto-accept of INFO, an OPEN `CHECK_FAILED` row is closed by the next successful check. `SP_SCHEMA_DRIFT_SCAN`: de-duplicated by `ALERTED_AT` instead of "first seen in this scan", lists auto-accepted changes, counts `check_failed` |
+| `procedures/R__execute_dq_rules_master.sql` | Blocks on `CHECK_FAILED` unless WARN; logs `CHECK_FAILED` to the drift log when the check call fails; `check_error` in `DRIFT_SUMMARY` and the skipped-rule details |
+| `ddl_dml/V1.4.0__scheduled_tasks.sql` | Wrapper: de-duplicated email, raise after logging, project drift status. `SP_MANAGE_DQ_SCHEDULES`: `SUSPEND_TASK_AFTER_NUM_FAILURES = 0` |
+| `app/pages/datasets.py` | Schema view: CHECK_FAILED message (no Accept button), auto-accept toggle saved with the policy, `ALERTED_AT` in drift history, policy help text |
+| `app/pages/jobs.py`, `app/pages/results.py` | Pre-flight and run banner for `CHECK_FAILED` |
+| `README.md` | *Schema drift* section updated |
+| `dq_native_app/` | Rebuilt (`build.py` checks pass) |
+
+**Deploy in the target account** (as `DWHBI_DEVELOPER`): `deploy.py --phase tables` (V1.9.1 must run before the procedures: `SP_CHECK_SCHEMA_DRIFT` reads `AUTO_ACCEPT_INFO_DRIFT`, and without the column every check returns CHECK_FAILED and blocks runs), then `--phase procedures`, `--phase streamlit`, `--phase grants`. Then `CALL SP_MANAGE_DQ_SCHEDULES()` once so existing schedule tasks are recreated with `SUSPEND_TASK_AFTER_NUM_FAILURES = 0`.
+
+Behaviour changes to know: scheduled runs that **error** now also fail the task (before, every run was green). Drift changes that were already OPEN have `ALERTED_AT` NULL, so they are emailed one more time after deploy.
+
+**Not verified:** nothing deployed or executed. Checked: all edited Python bodies parse; the main procedure body has no unpaired apostrophes; the three app pages compile; `build.py` passes; `SUSPEND_TASK_AFTER_NUM_FAILURES = 0` confirmed in the Snowflake docs. `demo/09_schema_drift_test.sql` does not cover the new behaviour yet.
+
+## 2026-12-20 ‚Äî Fix: orchestrator failed to compile (deployed in `hpa63785`)
+
+**Problem:** `procedures/R__execute_dq_rules_master.sql` failed with `syntax error line 817 at position 25 unexpected 't'`. The procedure body is a single-quoted string, so the apostrophe in a Python comment (`PARSE_JSON isn't allowed ‚Ä¶`) ended the string early.
+
+| File | Change |
+|---|---|
+| `procedures/R__execute_dq_rules_master.sql` | Comment reworded to `is not allowed` |
+| `dq_native_app/app/scripts/framework.sql` | Same comment fixed in the Native App copy |
+
+**Check:** All `AS '‚Ä¶'` bodies under `procedures/`, `ddl_dml/` and `dq_native_app/` were scanned for unescaped `'`, and no other cases were found. `deploy.py --phase procedures` then ran with 51/51 OK. A test run of dataset 9011 returned 200, with run mode `FULL` and drift status `BASELINE_CREATED`.
+
+**Rule for future edits:** Inside single-quoted procedure bodies, don't use apostrophes, even in comments. Write `do not` / `is not`, or double them (`''`).
 
 ## 2026-12-20 ‚Äî Schema drift detection and schema-safe failure tables (code only; not yet deployed or tested)
 
@@ -8956,148 +9065,9 @@ snow streamlit deploy --replace --role DWHBI_DEVELOPER --warehouse DWHBI_DEVELOP
 - [ ] Open `dashboard/dq-cost.dash`, save/share it in that account, and set `COST_DASHBOARD_URL` in `pages/home.py` to its artifact link
 - [ ] Optionally fix V1.2 in the repo (`$$` wrapping, task warehouse) so both accounts deploy from identical scripts
 *
-‡œùŸ 5cec0a4d0c0abd5c861f029ed8ca8cfe
-∂K
-Misc/issue_and_fix.mdJ# DQM Framework ‚Äî Full Analysis & Resolution Tracker
-
-## Architecture Overview
-
-The framework is a **metadata-driven Data Quality engine** on Snowflake with:
-- **45 handler stored procedures** (one per check type)
-- **A Python orchestrator** (`EXECUTE_DQ_RULES_MASTER`) that dispatches rules via async queries with batched concurrency
-- **A project-level orchestrator** (`EXECUTE_DQ_RULES_PROJECT`) for batch dataset execution
-- **A multi-page Streamlit app** for rule configuration, execution, results, reconciliation, and scheduling
-- **DDL/seed/migration scripts** managed via schemachange
-- **Snowflake Tasks** for automated scheduled execution with run logging
-- **Data retention policies** with configurable TTL-based cleanup
-
----
-
-## Resolution Status
-
-### FIXED ‚Äî Completed Items
-
-| # | Issue | Resolution |
-|---|---|---|
-| 1 | **joblib thread-safety** | Replaced with Snowflake async queries (`collect_nowait()`) with batched concurrency. Sequential fallback if unavailable. No `joblib` dependency. |
-| 3 | **Hardcoded framework path** | `DQ_JOB_EXEC_CONFIG` is the single source of truth. Both orchestrators read DB/schema from config at runtime. |
-| 5 | **Snowflake Tasks for scheduling** | `V1.4.0__scheduled_tasks.sql` ‚Äî `DQ_SCHEDULE_CONFIG` table, `SP_MANAGE_DQ_SCHEDULES` reconciler, `SP_DQ_SCHEDULED_RUN_WRAPPER` for logging, Streamlit Schedules page. |
-| 6 | **Split Streamlit app** | Multi-page architecture: `pages/home.py`, `projects.py`, `datasets.py`, `rules.py`, `jobs.py`, `results.py`, `reconciliation.py`, `schedules.py`. Shared modules: `shared/db.py`, `shared/style.py`, `shared/helpers.py`, `shared/charts.py`. |
-| 7 | **Clustering keys** | `V1.3.0__add_clustering_keys.sql` ‚Äî clustering on `DQ_RULE_RESULTS`, `DQ_RULE_AUDIT_LOG`, `DQ_DATASET_RUN_LOG`. |
-| 10 | **Dead code removal** | File generation block replaced with a conditional failure-pivot view that only fires when row-level failures exist and the failure table is present. |
-| 12 | **Migration system** | `schemachange-config.yml` configured. Versioned migrations under `ddl_dml/` (`V1.0.0` through `V1.4.0`). |
-| 14 | **Data retention policies** | `V1.2.0__data_retention_policies.sql` ‚Äî `DQ_RETENTION_CONFIG` table, `SP_DATA_RETENTION_CLEANUP` proc, daily scheduled task. |
-| ‚Äî | **Selective/retry execution** | `P_RULE_CONFIG_IDS` parameter added to master orchestrator. Supports full, selective, and retry-failed-only scopes with `RUN_SCOPE` tracking. |
-| ‚Äî | **BATCH_ID race condition** | Mitigated via pre/post `MAX(DATASET_RUN_ID)` pattern. The UPDATE targets a specific captured ID, not a live `MAX()`. Residual risk only with overlapping project runs on the same dataset (extremely unlikely; impact is mislabeled batch, not data corruption). |
-| ‚Äî | **Identifier quoting** | `q_ident()` helper added to master orchestrator. Used for SP paths, DB/schema names, table references. |
-
----
-
-### REMAINING ‚Äî Items to Address Later
-
-#### High Priority
-
-| # | Issue | Impact | Recommended Fix |
-|---|---|---|---|
-| 2 | **Handler code duplication** | 45 handlers repeat ~100 lines of boilerplate. High maintenance cost. | Create a template procedure that accepts a "check expression" SQL fragment. Each handler becomes a thin wrapper passing only its validation logic. |
-| 4 | **SQL injection in run-log INSERT** | `session.get_current_user()` and `data_asset['DATASET_NAME']` are interpolated into the final INSERT (line 593 of master). | Use `params=[]` for the run-log INSERT, or escape via `format_for_sql()` consistently. |
-| ‚Äî | **SQL injection in handlers** | All 45 SQL handlers build dynamic SQL via concatenation. Column names quoted with `"` but not validated against embedded double-quotes. | Validate identifiers against `^[A-Za-z0-9_]+$` regex before use, or use `IDENTIFIER()` function. |
-
-#### Medium Priority
-
-| # | Issue | Impact | Recommended Fix |
-|---|---|---|---|
-| 8 | **No dry-run mode** | Misconfigs (bad column name, missing table, unparseable KWARGS) only surface at execution time, wasting compute. | Add `SP_VALIDATE_RULE_CONFIG(P_DATASET_ID)` that checks table existence, column existence, and KWARGS parsing without executing. Wire into the Streamlit "Pre-flight Check" section. |
-| 9 | **No alerting** | Failures are only visible via the Streamlit app. No proactive notification. | `CREATE ALERT` on `DQ_DATASET_RUN_LOG` for `RUN_STATUS IN ('FAILURE', 'ERROR')`. Send to email or webhook via notification integration. |
-| ‚Äî | **No retry/idempotency** | Interrupted runs can't resume. Re-running creates a new `DATASET_RUN_ID`. | Track per-rule execution status in `DQ_RULE_RESULTS`; on retry, skip already-passed rules within the same `DATASET_RUN_ID`. |
-| ‚Äî | **No handler versioning** | Handler logic changes make historical results incomparable. | Add `HANDLER_VERSION` column to `DQ_RULE_RESULTS`; handlers set it from a constant. |
-| ‚Äî | **VIEW creation performance** | Failure pivot view joins last 90 FULL runs. Slows as rule count grows. | Limit to last 10 runs, or build the view incrementally / on-demand only. |
-| ‚Äî | **Error swallowing** | `try: ... except: pass` in several places silently discards failures. | At minimum, log to `DQ_RULE_AUDIT_LOG` before swallowing. Never bare `except: pass`. |
-
-#### Low Priority
-
-| # | Issue | Impact | Recommended Fix |
-|---|---|---|---|
-| 11 | **deploy.py broken paths** | References `DDL/`, `Procedures/`, `DML.sql` which don't exist. | Fix to `ddl_dml/`, `procedures/`, or deprecate in favor of schemachange. |
-| 13 | **Consider Snowflake DMFs** | Simple checks (NOT_NULL, UNIQUENESS, RANGE) could use native Data Metric Functions for better performance. | Evaluate for high-volume tables where procedure overhead is significant. |
-| ‚Äî | **RBAC gaps in CI.sql** | Missing grants on sequences for non-ACCOUNTADMIN roles. `ALL PRIVILEGES` too broad for DQ_DEVELOPER. | Replace with explicit `SELECT, INSERT, UPDATE, DELETE` grants. Add `GRANT USAGE ON SEQUENCE` for RUN_ID_SEQ and BATCH_ID_SEQ. |
-| ‚Äî | **Seed data fragility** | Manual ID numbering (EXPECTATION_ID, ARG_ID). DELETE+INSERT not wrapped in transaction. | Use `MERGE` for seed data. Consider AUTOINCREMENT or sequences for IDs. |
-| ‚Äî | **Font bloat** | 14 font variants shipped, only ~3 used. | Remove unused weights from `assest/fonts/`. |
-| ‚Äî | **No testing framework** | No unit/integration tests for handlers. | Add a `tests/` directory with sample data and expected outcomes per handler. |
-
----
-
-## File-by-File Analysis
-
-### 1. `CI.sql` ‚Äî Infrastructure Setup
-**Good:** Idempotent, well-sectioned, includes cost tagging, RBAC, resource monitors, and budgets.
-
-**Remaining Issues:**
-- Hardcoded email `aslam26hlw@gmail.com` ‚Äî should be parameterized
-- `ALL PRIVILEGES` to DQ_DEVELOPER ‚Äî too broad
-- Missing grants on SEQUENCES for non-ACCOUNTADMIN roles
-
-### 2. `V1.0.0__create_framework_tables.sql` ‚Äî DDL
-**Good:** Uses `IF NOT EXISTS`, reasonable schema design.
-
-**Remaining Issues:**
-- No foreign key constraints ‚Äî referential integrity is application-enforced
-- `DQ_FAILED_ROW_KEYS.FAILED_KEY` is VARIANT without search optimization
-
-### 3. `V1.1.0__seed_metadata.sql` ‚Äî Seed Data
-**Remaining Issues:**
-- Uses `DELETE` + `INSERT` (not transactional). Should use `MERGE`
-- Manual ID numbering is fragile
-
-### 4. `R__execute_dq_rules_master.sql` ‚Äî Core Orchestrator
-**Fixed:** Async execution, framework path config, identifier quoting, selective execution, dead code cleanup.
-
-**Remaining Issues:**
-- `session.get_current_user()` and `data_asset['DATASET_NAME']` interpolated into run-log INSERT without parameterization
-- `try: ... except: pass` on final log insert
-
-### 5. `R__execute_dq_rules_project.sql` ‚Äî Project Orchestrator
-**Fixed:** Framework path from config, BATCH_ID race mitigated via pre/post pattern.
-
-**Remaining Issues:**
-- Sequential dataset execution (acceptable for most workloads, but no parallelism across datasets)
-- `except Exception: pass` on BATCH_ID update and project log insert
-
-### 6. Handler Procedures (45+ handlers)
-**Remaining Issues (ALL handlers):**
-- Massive code duplication (~100 lines repeated per handler)
-- Dynamic SQL via string concatenation (SQL injection risk on column names)
-- Excessive audit logging (5-7 rows per rule per run)
-- Config loaded per-handler (should be passed through)
-- `CREATE TABLE IF NOT EXISTS` runs per failed check (should be once per dataset)
-- No LIMIT on failure capture when `v_failed_rows_cnt_limit` is NULL
-
-### 7. `SP_TABLE_ROW_COUNT_EQUAL_OTHER_TABLE_CHECK` (Python Handler)
-**Good:** Parameterized queries, watermark-based incremental recon.
-
-**Remaining Issues:**
-- `COALESCE(TRIM(col), 'NA')` silently converts NULLs ‚Äî could produce false matches
-- No timeout on dedup CTE for large tables
-
-### 8. Streamlit App (multi-page)
-**Fixed:** Split into pages/modules, caching via `@st.cache_data`, shared DB module.
-
-**Remaining Issues:**
-- Runs as `EXECUTE AS OWNER` ‚Äî elevated privileges for all app users
-
-### 9. `utility/deploy.py`
-**Remaining Issues:**
-- Broken directory paths ‚Äî doesn't find files. Superseded by schemachange.
-
----
-
-## Summary
-
-The framework has been significantly improved. The critical issues (unsafe parallelism, hardcoded paths, no scheduling, monolithic app) are resolved. The main remaining technical debt is: (1) handler code duplication making maintenance expensive, (2) residual SQL injection risk in the run-log INSERT and handlers, and (3) no proactive alerting on failures. These are medium-term improvements that don't block production use but should be planned for.
-*
-‡œùŸ 2c8e0a5ea2576334e87b03697618a21f
-õ’
-	README.md‡‘# DQ Framework ‚Äî Snowflake-Native Data Quality Engine
+∞ÉûŸ 6f791273ba0b4e025a3d54bcb9d45274
+äÓ
+	README.mdœÌ# DQ Framework ‚Äî Snowflake-Native Data Quality Engine
 
 ## What is this?
 
@@ -9392,11 +9362,11 @@ Equivalent SQL: `UPDATE DQ_DATASET SET IS_INCREMENTAL = TRUE, INCR_DATE_COLUMN_1
    | Rule type | Default scope |
    |---|---|
    | Row-level (not null, range, regex, in-set, length, ‚Ä¶) | New rows only |
-   | Uniqueness / compound uniqueness | Whole table (a new row can duplicate an old one) |
+   | Uniqueness / compound uniqueness | New rows vs whole table (`NEW_VS_ALL`, see below) |
    | Table-level and aggregates (row count, mean/sum/‚Ä¶, freshness) | Whole table |
    | Schema checks, row-count recon, source-file count, custom SQL | Always whole table |
 
-   `INCR_SCOPE = 'INCREMENTAL'` or `'FULL'` overrides the default. The last row of the table above can't be overridden.
+   `INCR_SCOPE = 'INCREMENTAL'`, `'NEW_VS_ALL'` or `'FULL'` overrides the default (`NEW_VS_ALL` only means something for the two uniqueness checks; other rules treat it as `INCREMENTAL`). The last row of the table above can't be overridden.
 3. Handlers apply the window through `FN_DQ_WINDOW_SOURCE`, which wraps their FROM clause. Failed-row capture uses the same filter, so `DQ_ERRORS` only receives rows from the window.
 4. **Watermark** (`DQ_DATASET_WATERMARK`):
    - moves to the window end when the run finishes as SUCCESS or FAILURE; rule failures count as "checked"
@@ -9429,7 +9399,20 @@ Selective and retry runs (`P_RULE_CONFIG_IDS`) re-check the window of the last f
 
 **Performance:** on large tables, cluster the source table on the incremental column. Snowflake then prunes micro-partitions on the window's range filter.
 
-**Test:** `demo/08_incremental_test.sql` covers new rows, no new rows, late rows, an errored run, selective, full and project runs.
+**Uniqueness checks** (`SP_UNIQUENESS_CHECK`, `SP_COMPOUND_COLUMNS_UNIQUE_CHECK`) build one `GROUP BY` of the key column(s) and reuse it for the counts, value counts, failed keys and failed rows; there is no window function over every row.
+
+| Scope | What is checked | Counts |
+|---|---|---|
+| `FULL` | Every key in the table | Whole table |
+| `NEW_VS_ALL` (default in incremental runs) | Keys of the window rows, counted across the whole table | Window rows; a row fails if its key occurs more than once in the table |
+| `INCREMENTAL` | The window only | Window rows; a new row duplicating an old one is **not** found |
+
+- `NEW_VS_ALL` catches new-vs-old and new-vs-new duplicates. Duplicates where every copy is old are only reported by full runs (forced, or the `FULL_RUN_EVERY_DAYS` cadence), so they are not re-captured every day. Set the rule's scope to `FULL` to report them on every run.
+- Failed rows: every row of a duplicated key; with `NEW_VS_ALL`, the window rows and their older copies. `failed_row_count` caps both.
+- Single-column: `UNEXPECTED_COUNT` counts every copy of a duplicated value. Compound: extra copies (count ‚àí 1 per key), as before. NULL keys are matched NULL-safely unless `ignore_row_if = ANY_VALUE_IS_MISSING`.
+- Large tables: the `NEW_VS_ALL` lookup reads only the key column(s). If the window is small and keys are random (UUIDs, emails), clustering on the key or search optimization (`ALTER TABLE ‚Ä¶ ADD SEARCH OPTIMIZATION ON EQUALITY(<col>)`, extra cost) lets Snowflake skip most micro-partitions. The framework does not set either.
+
+**Test:** `demo/08_incremental_test.sql` covers new rows, no new rows, late rows, an errored run, selective, full and project runs, and (step 10) uniqueness under `NEW_VS_ALL`, `INCREMENTAL` and `FULL`.
 
 ---
 
@@ -9465,6 +9448,10 @@ Rule columns come from `DQ_RULE_CONFIG.COLUMN_NAME` and any rule argument whose 
 
 Runs with skipped rules never move the incremental watermark. Rules skipped this way are left out of pass rates.
 
+**When the check itself fails** (status `CHECK_FAILED`, e.g. the drift procedure errors): `SKIP_BROKEN` and `BLOCK` run no rule and return 409; `WARN` runs the rules anyway. The failure is logged as an OPEN `CHECK_FAILED` change and closes on its own at the next successful check.
+
+**INFO-only changes are accepted automatically:** when a run or the scan finds only INFO changes (a new column, a reorder, a change to a column no rule uses), the live schema becomes the baseline and the changes are closed as `ACCEPTED` by `AUTO_INFO`. Turn it off per dataset with the *Auto-accept changes that affect no rule* toggle on Datasets ‚Üí Schema (`DQ_DATASET.AUTO_ACCEPT_INFO_DRIFT = FALSE`). It is never done when any change is BREAKING.
+
 **Accepting a change:**
 - Open **Datasets ‚Üí Schema** to see what changed, then use **Accept new schema**. For renamed or dropped columns it can point rules, primary keys and the incremental column at the new name.
 - SQL equivalent: `CALL SP_ACCEPT_SCHEMA_BASELINE(<id>, '{"EMAIL": "CONTACT_EMAIL"}', 'ACCEPTED')`.
@@ -9483,8 +9470,10 @@ Runs with skipped rules never move the incremental watermark. Rules skipped this
 - never fails the rule: if the rows can't be written, it logs a WARNING (`STEP_NAME = 'CAPTURE_FAILED_ROWS'`) and the rule still records its result.
 
 **Email alerts:**
-- A scheduled run that finds BREAKING drift sends one email.
-- The daily task `TASK_DQ_SCHEMA_DRIFT_SCAN` (06:00 UTC, created **suspended**) checks every dataset with active rules and emails only changes it hasn't seen before.
+- Each change is emailed **once**: scheduled runs and the daily scan share `DQ_SCHEMA_DRIFT_LOG.ALERTED_AT`, set only when the email is actually sent. A drift that stays open does not send a new email every day.
+- A scheduled run emails its new BREAKING / `CHECK_FAILED` changes. The daily task `TASK_DQ_SCHEMA_DRIFT_SCAN` (06:00 UTC, created **suspended**) checks every dataset with active rules and emails every change not emailed yet, including auto-accepted INFO changes.
+
+**Scheduled tasks fail on drift:** when a scheduled run skipped rules or was blocked by drift (or errored), `SP_DQ_SCHEDULED_RUN_WRAPPER` writes its `DQ_SCHEDULE_RUN_LOG` row and then raises, so the run shows as FAILED in Snowflake task history. Rule failures (`FAILURE`) and `WARN` drift keep the task green. Schedule tasks are created with `SUSPEND_TASK_AFTER_NUM_FAILURES = 0`, so repeated drift never auto-suspends a schedule.
 
 One-time setup by an ACCOUNTADMIN. Recipients must be users in this account with verified email addresses:
 
@@ -9550,7 +9539,146 @@ link opens to a permission error.
 - **Single owner role** ‚Äî `DWHBI_DEVELOPER` owns the database, warehouse, compute pool and app; `infra/V0.0.0__platform_setup.sql` creates them idempotently
 - **RBAC-ready** ‚Äî `early_access_rollout.sql` provisions role hierarchy with read-only enforcement for consumers
 *
-‡œùŸ 1a9959014c92e798acbb8855e99b509f
+∞ÉûŸ 502c59eec942096e486dba7cfd109bcd
+∂K
+Misc/issue_and_fix.mdJ# DQM Framework ‚Äî Full Analysis & Resolution Tracker
+
+## Architecture Overview
+
+The framework is a **metadata-driven Data Quality engine** on Snowflake with:
+- **45 handler stored procedures** (one per check type)
+- **A Python orchestrator** (`EXECUTE_DQ_RULES_MASTER`) that dispatches rules via async queries with batched concurrency
+- **A project-level orchestrator** (`EXECUTE_DQ_RULES_PROJECT`) for batch dataset execution
+- **A multi-page Streamlit app** for rule configuration, execution, results, reconciliation, and scheduling
+- **DDL/seed/migration scripts** managed via schemachange
+- **Snowflake Tasks** for automated scheduled execution with run logging
+- **Data retention policies** with configurable TTL-based cleanup
+
+---
+
+## Resolution Status
+
+### FIXED ‚Äî Completed Items
+
+| # | Issue | Resolution |
+|---|---|---|
+| 1 | **joblib thread-safety** | Replaced with Snowflake async queries (`collect_nowait()`) with batched concurrency. Sequential fallback if unavailable. No `joblib` dependency. |
+| 3 | **Hardcoded framework path** | `DQ_JOB_EXEC_CONFIG` is the single source of truth. Both orchestrators read DB/schema from config at runtime. |
+| 5 | **Snowflake Tasks for scheduling** | `V1.4.0__scheduled_tasks.sql` ‚Äî `DQ_SCHEDULE_CONFIG` table, `SP_MANAGE_DQ_SCHEDULES` reconciler, `SP_DQ_SCHEDULED_RUN_WRAPPER` for logging, Streamlit Schedules page. |
+| 6 | **Split Streamlit app** | Multi-page architecture: `pages/home.py`, `projects.py`, `datasets.py`, `rules.py`, `jobs.py`, `results.py`, `reconciliation.py`, `schedules.py`. Shared modules: `shared/db.py`, `shared/style.py`, `shared/helpers.py`, `shared/charts.py`. |
+| 7 | **Clustering keys** | `V1.3.0__add_clustering_keys.sql` ‚Äî clustering on `DQ_RULE_RESULTS`, `DQ_RULE_AUDIT_LOG`, `DQ_DATASET_RUN_LOG`. |
+| 10 | **Dead code removal** | File generation block replaced with a conditional failure-pivot view that only fires when row-level failures exist and the failure table is present. |
+| 12 | **Migration system** | `schemachange-config.yml` configured. Versioned migrations under `ddl_dml/` (`V1.0.0` through `V1.4.0`). |
+| 14 | **Data retention policies** | `V1.2.0__data_retention_policies.sql` ‚Äî `DQ_RETENTION_CONFIG` table, `SP_DATA_RETENTION_CLEANUP` proc, daily scheduled task. |
+| ‚Äî | **Selective/retry execution** | `P_RULE_CONFIG_IDS` parameter added to master orchestrator. Supports full, selective, and retry-failed-only scopes with `RUN_SCOPE` tracking. |
+| ‚Äî | **BATCH_ID race condition** | Mitigated via pre/post `MAX(DATASET_RUN_ID)` pattern. The UPDATE targets a specific captured ID, not a live `MAX()`. Residual risk only with overlapping project runs on the same dataset (extremely unlikely; impact is mislabeled batch, not data corruption). |
+| ‚Äî | **Identifier quoting** | `q_ident()` helper added to master orchestrator. Used for SP paths, DB/schema names, table references. |
+
+---
+
+### REMAINING ‚Äî Items to Address Later
+
+#### High Priority
+
+| # | Issue | Impact | Recommended Fix |
+|---|---|---|---|
+| 2 | **Handler code duplication** | 45 handlers repeat ~100 lines of boilerplate. High maintenance cost. | Create a template procedure that accepts a "check expression" SQL fragment. Each handler becomes a thin wrapper passing only its validation logic. |
+| 4 | **SQL injection in run-log INSERT** | `session.get_current_user()` and `data_asset['DATASET_NAME']` are interpolated into the final INSERT (line 593 of master). | Use `params=[]` for the run-log INSERT, or escape via `format_for_sql()` consistently. |
+| ‚Äî | **SQL injection in handlers** | All 45 SQL handlers build dynamic SQL via concatenation. Column names quoted with `"` but not validated against embedded double-quotes. | Validate identifiers against `^[A-Za-z0-9_]+$` regex before use, or use `IDENTIFIER()` function. |
+
+#### Medium Priority
+
+| # | Issue | Impact | Recommended Fix |
+|---|---|---|---|
+| 8 | **No dry-run mode** | Misconfigs (bad column name, missing table, unparseable KWARGS) only surface at execution time, wasting compute. | Add `SP_VALIDATE_RULE_CONFIG(P_DATASET_ID)` that checks table existence, column existence, and KWARGS parsing without executing. Wire into the Streamlit "Pre-flight Check" section. |
+| 9 | **No alerting** | Failures are only visible via the Streamlit app. No proactive notification. | `CREATE ALERT` on `DQ_DATASET_RUN_LOG` for `RUN_STATUS IN ('FAILURE', 'ERROR')`. Send to email or webhook via notification integration. |
+| ‚Äî | **No retry/idempotency** | Interrupted runs can't resume. Re-running creates a new `DATASET_RUN_ID`. | Track per-rule execution status in `DQ_RULE_RESULTS`; on retry, skip already-passed rules within the same `DATASET_RUN_ID`. |
+| ‚Äî | **No handler versioning** | Handler logic changes make historical results incomparable. | Add `HANDLER_VERSION` column to `DQ_RULE_RESULTS`; handlers set it from a constant. |
+| ‚Äî | **VIEW creation performance** | Failure pivot view joins last 90 FULL runs. Slows as rule count grows. | Limit to last 10 runs, or build the view incrementally / on-demand only. |
+| ‚Äî | **Error swallowing** | `try: ... except: pass` in several places silently discards failures. | At minimum, log to `DQ_RULE_AUDIT_LOG` before swallowing. Never bare `except: pass`. |
+
+#### Low Priority
+
+| # | Issue | Impact | Recommended Fix |
+|---|---|---|---|
+| 11 | **deploy.py broken paths** | References `DDL/`, `Procedures/`, `DML.sql` which don't exist. | Fix to `ddl_dml/`, `procedures/`, or deprecate in favor of schemachange. |
+| 13 | **Consider Snowflake DMFs** | Simple checks (NOT_NULL, UNIQUENESS, RANGE) could use native Data Metric Functions for better performance. | Evaluate for high-volume tables where procedure overhead is significant. |
+| ‚Äî | **RBAC gaps in CI.sql** | Missing grants on sequences for non-ACCOUNTADMIN roles. `ALL PRIVILEGES` too broad for DQ_DEVELOPER. | Replace with explicit `SELECT, INSERT, UPDATE, DELETE` grants. Add `GRANT USAGE ON SEQUENCE` for RUN_ID_SEQ and BATCH_ID_SEQ. |
+| ‚Äî | **Seed data fragility** | Manual ID numbering (EXPECTATION_ID, ARG_ID). DELETE+INSERT not wrapped in transaction. | Use `MERGE` for seed data. Consider AUTOINCREMENT or sequences for IDs. |
+| ‚Äî | **Font bloat** | 14 font variants shipped, only ~3 used. | Remove unused weights from `assest/fonts/`. |
+| ‚Äî | **No testing framework** | No unit/integration tests for handlers. | Add a `tests/` directory with sample data and expected outcomes per handler. |
+
+---
+
+## File-by-File Analysis
+
+### 1. `CI.sql` ‚Äî Infrastructure Setup
+**Good:** Idempotent, well-sectioned, includes cost tagging, RBAC, resource monitors, and budgets.
+
+**Remaining Issues:**
+- Hardcoded email `aslam26hlw@gmail.com` ‚Äî should be parameterized
+- `ALL PRIVILEGES` to DQ_DEVELOPER ‚Äî too broad
+- Missing grants on SEQUENCES for non-ACCOUNTADMIN roles
+
+### 2. `V1.0.0__create_framework_tables.sql` ‚Äî DDL
+**Good:** Uses `IF NOT EXISTS`, reasonable schema design.
+
+**Remaining Issues:**
+- No foreign key constraints ‚Äî referential integrity is application-enforced
+- `DQ_FAILED_ROW_KEYS.FAILED_KEY` is VARIANT without search optimization
+
+### 3. `V1.1.0__seed_metadata.sql` ‚Äî Seed Data
+**Remaining Issues:**
+- Uses `DELETE` + `INSERT` (not transactional). Should use `MERGE`
+- Manual ID numbering is fragile
+
+### 4. `R__execute_dq_rules_master.sql` ‚Äî Core Orchestrator
+**Fixed:** Async execution, framework path config, identifier quoting, selective execution, dead code cleanup.
+
+**Remaining Issues:**
+- `session.get_current_user()` and `data_asset['DATASET_NAME']` interpolated into run-log INSERT without parameterization
+- `try: ... except: pass` on final log insert
+
+### 5. `R__execute_dq_rules_project.sql` ‚Äî Project Orchestrator
+**Fixed:** Framework path from config, BATCH_ID race mitigated via pre/post pattern.
+
+**Remaining Issues:**
+- Sequential dataset execution (acceptable for most workloads, but no parallelism across datasets)
+- `except Exception: pass` on BATCH_ID update and project log insert
+
+### 6. Handler Procedures (45+ handlers)
+**Remaining Issues (ALL handlers):**
+- Massive code duplication (~100 lines repeated per handler)
+- Dynamic SQL via string concatenation (SQL injection risk on column names)
+- Excessive audit logging (5-7 rows per rule per run)
+- Config loaded per-handler (should be passed through)
+- `CREATE TABLE IF NOT EXISTS` runs per failed check (should be once per dataset)
+- No LIMIT on failure capture when `v_failed_rows_cnt_limit` is NULL
+
+### 7. `SP_TABLE_ROW_COUNT_EQUAL_OTHER_TABLE_CHECK` (Python Handler)
+**Good:** Parameterized queries, watermark-based incremental recon.
+
+**Remaining Issues:**
+- `COALESCE(TRIM(col), 'NA')` silently converts NULLs ‚Äî could produce false matches
+- No timeout on dedup CTE for large tables
+
+### 8. Streamlit App (multi-page)
+**Fixed:** Split into pages/modules, caching via `@st.cache_data`, shared DB module.
+
+**Remaining Issues:**
+- Runs as `EXECUTE AS OWNER` ‚Äî elevated privileges for all app users
+
+### 9. `utility/deploy.py`
+**Remaining Issues:**
+- Broken directory paths ‚Äî doesn't find files. Superseded by schemachange.
+
+---
+
+## Summary
+
+The framework has been significantly improved. The critical issues (unsafe parallelism, hardcoded paths, no scheduling, monolithic app) are resolved. The main remaining technical debt is: (1) handler code duplication making maintenance expensive, (2) residual SQL injection risk in the run-log INSERT and handlers, and (3) no proactive alerting on failures. These are medium-term improvements that don't block production use but should be planned for.
+*
+õËùŸ 1c5fb7a4aba369afa68b44b400af3767
 ”
 dq_native_app/README.mdã# DQ Framework ‚Äî Native App package
 
@@ -9634,7 +9762,7 @@ Snowflake security scan, which must pass before you can create a listing.
 - Procedures live in the non-versioned `METADATA` schema (same as the repo) and are replaced on upgrade.
 - The Streamlit UI hasn't been tested inside the app yet; open `DQ_NATIVE_APP` in Snowsight to check it.
 *
-‡œùŸ 63ecc97e2d074657479bb2d2d79e77b1
+õËùŸ 165112bb1160b134fe69cefa66488bde
 ñ
 dq_native_app/app/README.md # Data Quality Framework
 
@@ -9690,7 +9818,7 @@ GRANT APPLICATION ROLE <app_name>.APP_ADMIN TO ROLE <role>;  -- also re-run SP_E
 Configuration, results and run history are kept inside the app (`METADATA` schema), and failed-row
 tables in `DQ_ERRORS`. Both are kept when the app is upgraded and removed when it is dropped.
 *
-‡œùŸ ed16bee3e5c89623833125c2c77d7353
+õËùŸ a08f190a2757a824477d573ba9a86756
 ±K
 issue_and_fix.mdJ# DQM Framework ‚Äî Full Analysis & Resolution Tracker
 
@@ -9829,25 +9957,7 @@ The framework is a **metadata-driven Data Quality engine** on Snowflake with:
 
 The framework has been significantly improved. The critical issues (unsafe parallelism, hardcoded paths, no scheduling, monolithic app) are resolved. The main remaining technical debt is: (1) handler code duplication making maintenance expensive, (2) residual SQL injection risk in the run-log INSERT and handlers, and (3) no proactive alerting on failures. These are medium-term improvements that don't block production use but should be planned for.
 *
-‡œùŸ abd5feefb9355d06fb90d0e39494a09e
-ﬂ
-.snowflake/settings.jsonñ{
-  "notebookSettings": {
-    "idleAutoShutdownTimeSeconds": 900,
-    "externalAccessIntegrations": [],
-    "serviceDefaults": {
-      "runtime": "V3-CPU-PY3.12",
-      "runtimeImage": "",
-      "computePool": "DQM_COMPUTE_POOL_XS",
-      "idleTimeoutSec": 900,
-      "externalAccessIntegrations": [],
-      "artifactRepositories": [],
-      "isGpuRuntime": false,
-      "pythonVersion": "3.12"
-    }
-  }
-}*
-”ÚØÿ 98864781d8a6fd727c9e43ca86a3fa3e
+õËùŸ 27271db58b482a13828a2ea1c492d47e
 ƒ%
 sample_data/test_data.csv˙$ROW_ID,USER_ID,STATUS,SCORE,CREATED_AT,EMAIL,ISSUES,START_VAL,END_VAL
 1,101,Active,85,2026-02-19 08:53:51.368,user1@test.com,,10,100
@@ -9926,12 +10036,1161 @@ The framework has been significantly improved. The critical issues (unsafe paral
 74,174,Active,1000000,2026-02-19 09:04:51.280,high_skew2@test.com,,10,50
 75,175,Active,70,2026-02-19 09:04:51.280,normal_end@test.com,,10,50
 *
-‡œùŸ d48467b732f78adbcc39e2a6477a7b80
-¨£
-)procedures/R__execute_dq_rules_master.sql—¢-- DQ rules master orchestrator: full + selective (Option B) rule execution with RUN_SCOPE tracking
+õËùŸ 9ba46dac2aa2fec37ce257c0cc682e03
+≠b
+demo/08_incremental_test.sql‡a-- Incremental DQ checks (V1.8.0): end-to-end test on DQ_SAMPLE.TEST_DATA (dataset 8011).
+-- Prerequisites: V1.8.0 + procedures + handlers deployed, and demo/07_sample_library_setup.sql run
+-- (creates TEST_DATA, dataset 8011, rules 80111 EMAIL not null and 80112 SCORE 0-100).
+-- Run step by step and compare with the "Expect" comments. Re-runnable: step 0 resets everything.
+-- Timestamps are fixed (2026-03-01 ...) so every window and count is predictable.
+
+USE ROLE DWHBI_DEVELOPER;
+USE WAREHOUSE DWHBI_DEVELOPER_WH;
+USE SCHEMA DQ_FRAMEWORK.METADATA;
+
+-- ‚îÄ‚îÄ 0. Reset: original 100 sample rows, no watermark, no run history for 8011 ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+DELETE FROM DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA WHERE ROW_ID >= 9000;
+DELETE FROM DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA WHERE CREATED_AT = '2026-03-01 12:00:00';  -- step 10 copy of an old key
+DELETE FROM DQ_DATASET_WATERMARK WHERE DATASET_ID = 8011;
+DELETE FROM DQ_RULE_RESULTS      WHERE DATASET_ID = 8011;
+DELETE FROM DQ_DATASET_RUN_LOG   WHERE DATASET_ID = 8011;
+DELETE FROM DQ_RULE_CONFIG       WHERE RULE_CONFIG_ID IN (80115, 80116, 80117);
+
+-- Table-level rule: row count 1..1,000,000 (CHECK_LEVEL TABLE -> whole table even in incremental runs)
+INSERT INTO DQ_RULE_CONFIG (RULE_CONFIG_ID, EXPECTATION_ID, DATASET_ID, EXPECTATION_NAME, EXPECTATION_TYPE,
+                            KWARGS, DIMENSION, COLUMN_NAME, RULE_DESCRIPTION, CHECK_TYPE, SEVERITY, DQ_ENGINE,
+                            IS_ACTIVE, ERROR_FLAG, CREATED_BY, CREATED_TIMESTAMP)
+SELECT 80115, 3, 8011, 'expect_table_row_count_to_be_between', 'expect_table_row_count_to_be_between',
+       '{"min_value": 1, "max_value": 1000000}', 'VOLUME', NULL, 'Table is not empty',
+       'ROW_COUNT_RANGE', 'LOW', 'SQL', TRUE, TRUE, CURRENT_USER(), CURRENT_TIMESTAMP();
+
+-- Incremental on CREATED_AT, no look-back yet, no periodic full run
+UPDATE DQ_DATASET SET IS_INCREMENTAL = TRUE, INCR_DATE_COLUMN_1 = 'CREATED_AT',
+                      INCR_LOOKBACK_MINUTES = 0, FULL_RUN_EVERY_DAYS = NULL
+WHERE DATASET_ID = 8011;
+
+-- The sample has a future-dated CREATED_AT (9999-12-31 sentinel). The window end is capped at the current time,
+-- so BASE_MAX is the latest non-future value and the sentinel row is only checked by FULL runs.
+SELECT COUNT(*) AS BASE_ROWS,
+       MAX(IFF(CREATED_AT <= CURRENT_TIMESTAMP()::TIMESTAMP_NTZ, CREATED_AT, NULL)) AS BASE_MAX,
+       COUNT_IF(CREATED_AT > CURRENT_TIMESTAMP()::TIMESTAMP_NTZ) AS FUTURE_ROWS
+FROM DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA;
+
+-- Helper queries used after every run
+-- (a) last run:
+--   SELECT DATASET_RUN_ID, RUN_STATUS, RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW, RULES_SKIPPED,
+--          EVALUATED_EXPECTATIONS, MAX_VALIDATED_TIMESTAMP
+--   FROM DQ_DATASET_RUN_LOG WHERE DATASET_ID = 8011 ORDER BY DATASET_RUN_ID DESC LIMIT 1;
+-- (b) rule results of the last run:
+--   SELECT RULE_CONFIG_ID, RUN_MODE, NO_NEW_ROWS, IS_SUCCESS, ELEMENT_COUNT, UNEXPECTED_COUNT
+--   FROM DQ_RULE_RESULTS WHERE DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM DQ_DATASET_RUN_LOG WHERE DATASET_ID = 8011)
+--   ORDER BY RULE_CONFIG_ID;
+-- (c) watermark:
+--   SELECT * FROM DQ_DATASET_WATERMARK WHERE DATASET_ID = 8011;
+
+-- ‚îÄ‚îÄ 1. First run: no watermark -> FULL over all rows, sets the watermark ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
+-- Expect (a): RUN_MODE = FULL, MAX_VALIDATED_TIMESTAMP = BASE_MAX
+-- Expect (b): all rules RUN_MODE = FULL, ELEMENT_COUNT = BASE_ROWS
+-- Expect (c): WATERMARK_VALUE = BASE_MAX, LAST_RUN_MODE = FULL, LAST_FULL_RUN_AT set
+
+-- ‚îÄ‚îÄ 2. Five new rows (2 bad: one NULL email, one SCORE 150) -> INCREMENTAL, 5 rows checked ‚îÄ‚îÄ‚îÄ
+INSERT INTO DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA (ROW_ID, USER_ID, STATUS, SCORE, CREATED_AT, EMAIL, ISSUES, START_VAL, END_VAL) VALUES
+    (9001, 9001, 'Active', 50,  '2026-03-01 10:00:00', 'n1@test.com', NULL, 1, 2),
+    (9002, 9002, 'Active', 60,  '2026-03-01 10:00:00', NULL,          NULL, 1, 2),
+    (9003, 9003, 'Active', 150, '2026-03-01 10:00:00', 'n3@test.com', NULL, 1, 2),
+    (9004, 9004, 'Active', 70,  '2026-03-01 10:00:00', 'n4@test.com', NULL, 1, 2),
+    (9005, 9005, 'Active', 80,  '2026-03-01 10:00:00', 'n5@test.com', NULL, 1, 2);
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
+-- Expect (a): RUN_MODE = INCREMENTAL, WINDOW_START = BASE_MAX, WINDOW_END = 2026-03-01 10:00, ROWS_IN_WINDOW = 5
+-- Expect (b): 80111 INCREMENTAL ELEMENT_COUNT 5 UNEXPECTED 1 FAIL
+--             80112 INCREMENTAL ELEMENT_COUNT 5 UNEXPECTED 1 FAIL
+--             80115 FULL (whole table, BASE_ROWS + 5) PASS
+-- Expect (c): WATERMARK_VALUE = 2026-03-01 10:00 (rule failures still advance it)
+SELECT ROW_ID, RULE_CONFIG_ID FROM DQ_FRAMEWORK.DQ_ERRORS.TEST_DATA_DQ_FAILURE
+WHERE DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM DQ_DATASET_RUN_LOG WHERE DATASET_ID = 8011);
+-- Expect: only rows 9002 (80111) and 9003 (80112) - no older rows re-captured
+
+-- ‚îÄ‚îÄ 3. No new rows -> row-level rules recorded as NO_NEW_ROWS, watermark unchanged ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
+-- Expect (a): RUN_MODE = INCREMENTAL, ROWS_IN_WINDOW = 0, RULES_SKIPPED = 2, RUN_STATUS = SUCCESS
+-- Expect (b): 80111/80112 NO_NEW_ROWS = TRUE, ELEMENT_COUNT 0, IS_SUCCESS TRUE; 80115 FULL PASS
+-- Expect (c): WATERMARK_VALUE still 2026-03-01 10:00
+
+-- ‚îÄ‚îÄ 4. Late-arriving row inside the look-back is picked up ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+UPDATE DQ_DATASET SET INCR_LOOKBACK_MINUTES = 120 WHERE DATASET_ID = 8011;
+INSERT INTO DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA (ROW_ID, USER_ID, STATUS, SCORE, CREATED_AT, EMAIL, ISSUES, START_VAL, END_VAL) VALUES
+    (9006, 9006, 'Active', 40, '2026-03-01 09:00:00', NULL, NULL, 1, 2);   -- late, and bad (NULL email)
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
+-- Expect (a): WINDOW_START = 2026-03-01 08:00, WINDOW_END = 2026-03-01 10:00, ROWS_IN_WINDOW = 6
+--             (the late row + the five 10:00 rows re-checked by the look-back)
+-- Expect (b): 80111 ELEMENT_COUNT 6 UNEXPECTED 2 (9002 again + 9006)
+UPDATE DQ_DATASET SET INCR_LOOKBACK_MINUTES = 0 WHERE DATASET_ID = 8011;
+
+-- ‚îÄ‚îÄ 5. A run with an execution ERROR does not move the watermark ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+INSERT INTO DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA (ROW_ID, USER_ID, STATUS, SCORE, CREATED_AT, EMAIL, ISSUES, START_VAL, END_VAL) VALUES
+    (9007, 9007, 'Active', 90, '2026-03-01 11:00:00', 'n7@test.com', NULL, 1, 2);
+INSERT INTO DQ_RULE_CONFIG (RULE_CONFIG_ID, EXPECTATION_ID, DATASET_ID, EXPECTATION_NAME, EXPECTATION_TYPE,
+                            KWARGS, DIMENSION, COLUMN_NAME, RULE_DESCRIPTION, CHECK_TYPE, SEVERITY, DQ_ENGINE,
+                            IS_ACTIVE, ERROR_FLAG, CREATED_BY, CREATED_TIMESTAMP)
+SELECT 80116, 2, 8011, 'expect_column_values_to_not_be_null', 'expect_column_values_to_not_be_null',
+       '{"column": "NO_SUCH_COLUMN"}', 'COMPLETENESS', 'NO_SUCH_COLUMN', 'Broken on purpose',
+       'EXPECT_COLUMN_VALUES_TO_NOT_BE_NULL', 'LOW', 'SQL', TRUE, TRUE, CURRENT_USER(), CURRENT_TIMESTAMP();
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
+-- Expect: returns 400; (a) RUN_STATUS = ERROR, WINDOW_END = 2026-03-01 11:00
+-- Expect (c): WATERMARK_VALUE still 2026-03-01 10:00
+SELECT STEP_NAME, STATUS, LOG_MESSAGE FROM DQ_RULE_AUDIT_LOG
+WHERE DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM DQ_DATASET_RUN_LOG WHERE DATASET_ID = 8011)
+  AND STEP_NAME IN ('INCREMENTAL_WINDOW', 'WATERMARK_UPDATE');
+-- Expect: WATERMARK_UPDATE SKIPPED "Run ended in ERROR: watermark not moved"
+
+UPDATE DQ_RULE_CONFIG SET IS_ACTIVE = FALSE WHERE RULE_CONFIG_ID = 80116;
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
+-- Expect (a): window (10:00, 11:00], ROWS_IN_WINDOW = 1 (row 9007 was not skipped); (c) watermark 11:00
+
+-- ‚îÄ‚îÄ 6. Selective run re-checks the last window and never moves the watermark ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2, '80111');
+-- Expect (a): RUN_SCOPE = SELECTIVE, RUN_MODE = INCREMENTAL, same window as step 5b; (c) unchanged
+
+-- ‚îÄ‚îÄ 7. Forced FULL run: whole table, watermark reset to the table maximum ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2, NULL, 'FULL');
+-- Expect (a): RUN_MODE = FULL; (b) 80111 ELEMENT_COUNT = BASE_ROWS + 7, UNEXPECTED includes 9002 and 9006
+-- Expect (c): WATERMARK_VALUE = 2026-03-01 11:00, LAST_RUN_MODE = FULL, LAST_FULL_RUN_AT updated
+
+-- ‚îÄ‚îÄ 8. Project run passes the mode through ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+CALL EXECUTE_DQ_RULES_PROJECT(801, 2, 'AUTO');
+-- Expect: dataset 8011 runs INCREMENTAL with ROWS_IN_WINDOW = 0 (nothing new since step 7)
+
+-- ‚îÄ‚îÄ 9. Cumulative view: totals of incremental results since each rule's last full run ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+SELECT * FROM VW_DQ_RULE_RESULTS_CUMULATIVE WHERE DATASET_ID = 8011 ORDER BY RULE_CONFIG_ID;
+-- Expect: LAST_FULL_RUN_ID = the step 7 run; INCREMENTAL_RUNS counts only runs after it
+
+-- ‚îÄ‚îÄ 10. Uniqueness in incremental runs (V1.9.2): NEW_VS_ALL vs INCREMENTAL vs FULL ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+-- Rule 80117: ROW_ID unique, default scope -> NEW_VS_ALL in incremental runs.
+INSERT INTO DQ_RULE_CONFIG (RULE_CONFIG_ID, EXPECTATION_ID, DATASET_ID, EXPECTATION_NAME, EXPECTATION_TYPE,
+                            KWARGS, DIMENSION, COLUMN_NAME, RULE_DESCRIPTION, CHECK_TYPE, SEVERITY, DQ_ENGINE,
+                            IS_ACTIVE, ERROR_FLAG, CREATED_BY, CREATED_TIMESTAMP)
+SELECT 80117, 24, 8011, 'expect_column_values_to_be_unique', 'expect_column_values_to_be_unique',
+       '{"column": "ROW_ID"}', 'UNIQUENESS', 'ROW_ID', 'ROW_ID is unique',
+       'UNIQUENESS_CHECK', 'HIGH', 'SQL', TRUE, TRUE, CURRENT_USER(), CURRENT_TIMESTAMP();
+SET OLD_ID = (SELECT MIN(ROW_ID) FROM DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA WHERE ROW_ID < 9000);
+INSERT INTO DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA (ROW_ID, USER_ID, STATUS, SCORE, CREATED_AT, EMAIL, ISSUES, START_VAL, END_VAL)
+SELECT column1, column1, 'Active', 50, column2::TIMESTAMP_NTZ, 'u@test.com', NULL, 1, 2 FROM VALUES
+    (9100, '2026-02-01 00:00:00'), (9100, '2026-02-01 00:00:00'),   -- old-only duplicate (before the watermark)
+    ($OLD_ID, '2026-03-01 12:00:00'),                                -- new row duplicating an old key
+    (9101, '2026-03-01 12:00:00'), (9101, '2026-03-01 12:00:00');   -- two new rows with the same key
+-- Step 0 removes these again: 9100/9101 by ROW_ID, the $OLD_ID copy by its CREATED_AT.
+
+-- 10a. Default scope (NEW_VS_ALL): window (11:00, 12:00] has 3 rows
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
+-- Expect (b): 80117 RUN_MODE INCREMENTAL, ELEMENT_COUNT 3, UNEXPECTED_COUNT 3, FAIL
+--             DETAILS:uniqueness_scope = 'NEW_VS_ALL'
+SELECT ROW_ID, CREATED_AT FROM DQ_FRAMEWORK.DQ_ERRORS.TEST_DATA_DQ_FAILURE
+WHERE RULE_CONFIG_ID = 80117 ORDER BY DATASET_RUN_ID DESC, ROW_ID LIMIT 10;
+-- Expect: $OLD_ID (old copy + new copy) and 9101 twice. 9100 (old-only) is not reported.
+
+-- 10b. Window only (INCREMENTAL): selective re-check of the same window
+UPDATE DQ_RULE_CONFIG SET INCR_SCOPE = 'INCREMENTAL' WHERE RULE_CONFIG_ID = 80117;
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2, '80117');
+-- Expect (b): 80117 ELEMENT_COUNT 3, UNEXPECTED_COUNT 2 (only the 9101 pair; the new-vs-old duplicate is missed)
+
+-- 10c. Forced FULL run reports every duplicate, including the old-only pair
+UPDATE DQ_RULE_CONFIG SET INCR_SCOPE = NULL WHERE RULE_CONFIG_ID = 80117;
+CALL EXECUTE_DQ_RULES_MASTER(8011, 2, NULL, 'FULL');
+-- Expect (b): 80117 RUN_MODE FULL, UNEXPECTED_COUNT >= 6 ($OLD_ID x2, 9100 x2, 9101 x2, plus any duplicates
+--             already in the sample), DETAILS:uniqueness_scope = 'FULL'
+
+-- ‚îÄ‚îÄ Cleanup (optional): back to the plain demo/07 state ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
+-- DELETE FROM DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA WHERE ROW_ID >= 9000;
+-- DELETE FROM DQ_RULE_CONFIG WHERE RULE_CONFIG_ID IN (80115, 80116, 80117);
+-- DELETE FROM DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA WHERE CREATED_AT = '2026-03-01 12:00:00';
+-- DELETE FROM DQ_DATASET_WATERMARK WHERE DATASET_ID = 8011;
+-- UPDATE DQ_DATASET SET IS_INCREMENTAL = NULL, INCR_DATE_COLUMN_1 = NULL, INCR_LOOKBACK_MINUTES = NULL WHERE DATASET_ID = 8011;
+*
+íÉûŸ 833859030902c181d8fd2ddaceda6590
+¶˛
+;procedures/Handlers/R__sp_compound_columns_unique_check.sqlπ˝-- Set the context (Ensure the session is pointed to the correct location)
+USE DATABASE {{framework_db}};
+USE SCHEMA {{framework_schema}};
+
+CREATE OR REPLACE PROCEDURE SP_COMPOUND_COLUMNS_UNIQUE_CHECK("RULE" VARIANT)
+RETURNS NUMBER(38, 0)
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
+    v_error_flag BOOLEAN DEFAULT TRUE;
+    -- Standard Framework Variables
+    v_sql TEXT;
+    v_result RESULTSET;
+    v_total INT DEFAULT 0;
+    v_missing_count INT DEFAULT 0; -- Count of ignored rows for documentation
+    v_unexpected INT DEFAULT 0;
+    v_percent FLOAT DEFAULT 0;
+    v_status_code NUMBER;
+    v_allowed_deviation FLOAT DEFAULT 0;
+    v_error_message STRING;
+    v_step STRING DEFAULT 'INITIALIZATION';
+    v_run_id NUMBER DEFAULT -1;
+    v_column_list_array ARRAY; -- Input array of column names
+    v_column_list_str STRING;  -- Comma-separated list of column names (e.g., "col1","col2")
+    v_database_name STRING;
+    v_schema_name STRING;
+    v_table_name STRING;
+    v_data_asset_id NUMBER;
+    v_check_config_id NUMBER;
+    v_expectation_id NUMBER;
+    v_run_name STRING;
+    v_data_asset_name STRING;
+    v_expectation_name STRING;
+    v_dq_db_name STRING;
+    v_dq_schema_name STRING;
+    v_success_code NUMBER;
+    v_failed_code NUMBER;
+    v_execution_error NUMBER;
+    v_failed_records_table STRING;
+    v_failed_rows_cnt_limit NUMBER;
+    v_kwargs_variant VARIANT;
+    v_batch_id NUMBER DEFAULT -1;
+    v_procedure_name STRING DEFAULT 'SP_COMPOUND_COLUMNS_UNIQUE_CHECK';
+    v_stage_path STRING;
+    v_input_rule_str STRING;
+    v_log_message STRING;
+    v_rows_inserted NUMBER DEFAULT 0;
+    v_failed_rows_threshold INT DEFAULT 10000000;
+    
+    -- Expectation specific variables
+    v_ignore_row_if STRING DEFAULT 'NEVER';
+    v_ignore_condition STRING; -- SQL condition for ignoring rows
+    v_unexpected_condition_base STRING; -- WHERE clause base condition
+    v_non_ignored_count_expr STRING;
+    v_unexpected_percent_total FLOAT DEFAULT 0;
+    v_unexpected_percent_nonmissing FLOAT DEFAULT 0;
+    v_missing_percent FLOAT DEFAULT 0;
+    
+    -- Variables for dynamic source
+    v_dataset_type STRING;
+    v_sql_query STRING;
+    v_from_clause STRING;
+    
+    -- Variables for failed row keys enhancement
+    v_key_column_names STRING;
+    v_pk_column_names STRING;
+    v_ck_column_names STRING;
+    v_key_construct_expr STRING;
+    v_key_parts_list STRING;
+    v_observed_value VARIANT;
+
+    -- INCREMENTAL LOAD VARIABLES
+    v_is_incremental BOOLEAN;
+    v_incr_date_col_1 STRING;
+    v_incr_date_col_2 STRING;
+    v_last_validated_ts TIMESTAMP_NTZ;
+    v_incremental_filter STRING DEFAULT '';
+    -- V1.9.2: one key aggregate (v_keys_sql) drives counts, failed rows and keys
+    v_uniq_scope STRING DEFAULT 'FULL';   -- FULL | INCREMENTAL | NEW_VS_ALL (set by the orchestrator)
+    v_full_src STRING;                    -- source without the incremental window
+    v_rows_src STRING;                    -- where failed rows are read: window, or whole table for NEW_VS_ALL
+    v_keys_sql STRING;                    -- <cols>, DQ_CNT per key over non-ignored rows
+    v_match_ks STRING;                    -- key match k <-> s (NULL-safe unless NULL keys are ignored)
+    v_dup_rows_sql STRING;                -- non-ignored rows of v_rows_src whose key is duplicated
+
+BEGIN
+    v_input_rule_str := TO_VARCHAR(RULE);
+
+    ----------------------------------------------------------------------------------------------------
+    -- 1. Load configuration
+    v_step := 'CONFIG_LOADING';
+    v_procedure_name := COALESCE(RULE:PROCEDURE_NAME::STRING, v_procedure_name);
+    v_run_id := COALESCE(RULE:DATASET_RUN_ID::NUMBER, -1);
+    v_check_config_id := COALESCE(RULE:RULE_CONFIG_ID::NUMBER, -1);
+
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Loading configuration');
+    
+    BEGIN
+        v_sql := 'SELECT DQ_DB_NAME, DQ_SCHEMA_NAME, SUCCESS_CODE, FAILED_CODE, EXECUTION_ERROR FROM DQ_JOB_EXEC_CONFIG LIMIT 1';
+        v_result := (EXECUTE IMMEDIATE v_sql);
+        LET v_config_cursor CURSOR FOR v_result;
+        FOR config_record IN v_config_cursor DO
+            v_dq_db_name := config_record.DQ_DB_NAME;
+            v_dq_schema_name := config_record.DQ_SCHEMA_NAME;
+            v_success_code := config_record.SUCCESS_CODE;
+            v_failed_code := config_record.FAILED_CODE;
+            v_execution_error := config_record.EXECUTION_ERROR;
+            BREAK;
+        END FOR;
+        IF (v_dq_db_name IS NULL OR v_dq_schema_name IS NULL OR v_success_code IS NULL OR v_failed_code IS NULL OR v_execution_error IS NULL ) THEN
+            v_error_message := 'Required Configurtion parameter is missing or NULL. Please check DQ_JOB_EXEC_CONFIG';
+            v_status_code := 400;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = 'Configuration Loading - failed' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+        END IF;
+        v_status_code := v_execution_error;
+    EXCEPTION
+        WHEN OTHER THEN
+            v_error_message := 'Error loading configuration: ' || SQLERRM;
+            v_status_code := 400;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+    END;
+
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Config loaded' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    ----------------------------------------------------------------------------------------------------
+    -- 2. Parse and validate the rule parameter (Build Column List and Ignore Condition)
+    v_step := 'RULE_PARSING';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', :v_input_rule_str);
+
+    IF (RULE IS NULL) THEN
+        v_error_message := 'Rule parameter is NULL';
+        v_status_code := v_execution_error;
+        UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+        RETURN v_status_code;
+    END IF;
+    
+    BEGIN
+        v_batch_id := COALESCE(RULE:BATCH_ID::NUMBER, -1);
+        v_run_id := COALESCE(RULE:DATASET_RUN_ID::NUMBER, -1);
+        v_data_asset_id := COALESCE(RULE:DATASET_ID::NUMBER, -1);
+        v_check_config_id := COALESCE(RULE:RULE_CONFIG_ID::NUMBER, -1);
+        v_expectation_id := COALESCE(RULE:EXPECTATION_ID::NUMBER, -1);
+        v_database_name := RULE:DATABASE_NAME::STRING;
+        v_schema_name := RULE:SCHEMA_NAME::STRING;
+        v_table_name := RULE:TABLE_NAME::STRING;
+        v_run_name := RULE:RUN_NAME::STRING;
+        v_data_asset_name := RULE:DATASET_NAME::STRING;
+        v_expectation_name := RULE:EXPECTATION_NAME::STRING;
+        v_dataset_type := RULE:DATASET_TYPE::STRING;
+        v_sql_query := RULE:CUSTOM_SQL::STRING;
+        v_key_column_names := RULE:KEY_COLUMN_NAMES::STRING;
+
+        v_kwargs_variant := PARSE_JSON(RULE:KWARGS);
+        v_error_flag := COALESCE(RULE:ERROR_FLAG::BOOLEAN, TRUE);
+        v_column_list_array := v_kwargs_variant:column_list::ARRAY;
+        v_allowed_deviation := COALESCE(v_kwargs_variant:mostly::FLOAT, 1.0);
+        v_failed_rows_cnt_limit := v_kwargs_variant:failed_row_count::NUMBER;
+        v_ignore_row_if := UPPER(COALESCE(v_kwargs_variant:ignore_row_if::STRING, 'NEVER')); -- Default 'never'
+        v_procedure_name := COALESCE(RULE:PROCEDURE_NAME::STRING, v_procedure_name);
+
+        -- INCREMENTAL LOAD PARAMETERS
+        v_is_incremental := COALESCE(RULE:IS_INCREMENTAL::BOOLEAN, FALSE);
+        v_incr_date_col_1 := RULE:INCR_DATE_COLUMN_1::STRING;
+        v_incr_date_col_2 := RULE:INCR_DATE_COLUMN_2::STRING;
+        v_last_validated_ts := RULE:LAST_VALIDATED_TIMESTAMP::TIMESTAMP_NTZ;
+
+
+        -- Validation
+        IF (v_column_list_array IS NULL OR ARRAY_SIZE(v_column_list_array) < 2) THEN
+            v_error_message := 'Required rule parameter column_list is missing or contains less than two columns.';
+            v_status_code := v_execution_error;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+        ELSEIF (UPPER(v_dataset_type) = 'TABLE' AND (v_database_name IS NULL OR v_schema_name IS NULL OR v_table_name IS NULL)) THEN
+            v_error_message := 'For DATASET_TYPE ''TABLE'', DATABASE_NAME, SCHEMA_NAME, and TABLE_NAME are required.';
+            v_status_code := v_execution_error;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+        ELSEIF (UPPER(v_dataset_type) = 'QUERY' AND v_sql_query IS NULL) THEN
+            v_error_message := 'For DATASET_TYPE ''QUERY'', a CUSTOM_SQL is required.';
+            v_status_code := v_execution_error;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+        END IF;
+        
+        -- Build the comma-separated list of columns, quoted for SQL
+        v_column_list_str := (
+            SELECT LISTAGG('"' || TRIM(value) || '"', ', ') WITHIN GROUP (ORDER BY SEQ) 
+            FROM TABLE(FLATTEN(input => :v_column_list_array))
+        );
+
+        -- Build the SQL condition to IGNORE rows
+        LET null_check_parts ARRAY := (
+            SELECT ARRAY_AGG('"' || TRIM(value) || '" IS NULL')
+            FROM TABLE(FLATTEN(input => :v_column_list_array))
+        );
+
+        v_ignore_condition := CASE 
+            WHEN v_ignore_row_if = 'NEVER' THEN 'FALSE'
+            WHEN v_ignore_row_if = 'ANY_VALUE_IS_MISSING' THEN ARRAY_TO_STRING(null_check_parts, ' OR ')
+            WHEN v_ignore_row_if = 'ALL_VALUES_ARE_MISSING' THEN ARRAY_TO_STRING(null_check_parts, ' AND ')
+            ELSE 'FALSE'
+        END;
+
+        -- The non-ignored count is essential for the base population (element_count)
+        v_non_ignored_count_expr := 'COUNT_IF(NOT (' || v_ignore_condition || '))';
+
+        -- The base condition for finding duplicates (used in the CTE/subquery)
+        v_unexpected_condition_base := v_column_list_str;
+
+    EXCEPTION
+        WHEN OTHER THEN
+            v_error_message := 'Error parsing rule parameter or building column/ignore condition: ' || SQLERRM;
+            v_status_code := v_execution_error;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+    END;
+
+    -- Dynamically build the FROM clause
+    IF (UPPER(v_dataset_type) = 'QUERY') THEN
+        v_full_src := '(' || v_sql_query || ') AS custom_query_source';
+    ELSE
+        v_full_src := '"' || v_database_name || '"."' || v_schema_name || '"."' || v_table_name || '"';
+    END IF;
+    v_from_clause := FN_DQ_WINDOW_SOURCE(v_full_src, RULE);
+
+    -- NEW_VS_ALL only applies when the orchestrator also passed a window (otherwise v_from_clause = v_full_src)
+    v_uniq_scope := IFF(UPPER(COALESCE(RULE:UNIQ_SCOPE::STRING, '')) = 'NEW_VS_ALL' AND v_from_clause <> v_full_src,
+                        'NEW_VS_ALL', IFF(v_from_clause <> v_full_src, 'INCREMENTAL', 'FULL'));
+    -- Plain equality prunes better; NULL-safe matching is needed when NULL keys still take part (ignore_row_if NEVER / ALL)
+    v_match_ks := (
+        SELECT LISTAGG(IFF(:v_ignore_row_if = 'ANY_VALUE_IS_MISSING',
+                           'k."' || TRIM(value) || '" = s."' || TRIM(value) || '"',
+                           'EQUAL_NULL(k."' || TRIM(value) || '", s."' || TRIM(value) || '")'), ' AND ') WITHIN GROUP (ORDER BY SEQ)
+        FROM TABLE(FLATTEN(input => :v_column_list_array))
+    );
+    -- One row per key with its row count. NEW_VS_ALL: only keys present in the window, counted across the whole table
+    IF (v_uniq_scope = 'NEW_VS_ALL') THEN
+        v_keys_sql := 'SELECT ' || v_column_list_str || ', COUNT(*) AS DQ_CNT FROM ' ||
+                      '(SELECT * FROM ' || v_full_src || ' WHERE NOT (' || v_ignore_condition || ')) s ' ||
+                      'WHERE EXISTS (SELECT 1 FROM (SELECT * FROM ' || v_from_clause || ' WHERE NOT (' || v_ignore_condition || ')) k ' ||
+                      'WHERE ' || v_match_ks || ') GROUP BY ' || v_column_list_str;
+        v_rows_src := v_full_src;
+    ELSE
+        v_keys_sql := 'SELECT ' || v_column_list_str || ', COUNT(*) AS DQ_CNT FROM ' || v_from_clause ||
+                      ' WHERE NOT (' || v_ignore_condition || ') GROUP BY ' || v_column_list_str;
+        v_rows_src := v_from_clause;
+    END IF;
+    v_dup_rows_sql := '(SELECT * FROM ' || v_rows_src || ' WHERE NOT (' || v_ignore_condition || ')) s ' ||
+                      'WHERE EXISTS (SELECT 1 FROM (' || v_keys_sql || ') k WHERE k.DQ_CNT > 1 AND ' || v_match_ks || ')';
+
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Input rule parsing completed.' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    ----------------------------------------------------------------------------------------------------
+    -- 3. Construct Incremental Filter
+    v_step := 'CONSTRUCT_INCREMENTAL_FILTER';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Checking for incremental load logic');
+
+    -- V1.9.2: the pre-V1.8 IS_INCREMENTAL / LAST_VALIDATED_TIMESTAMP filter is gone; FN_DQ_WINDOW_SOURCE applies the window
+    v_log_message := 'Uniqueness scope ' || v_uniq_scope || IFF(v_uniq_scope = 'FULL', ': whole table.',
+                     ': window ' || RULE:INCR_COL::STRING || ' > ' || COALESCE(RULE:WINDOW_START::STRING, '-') || ' and <= ' || RULE:WINDOW_END::STRING ||
+                     IFF(v_uniq_scope = 'NEW_VS_ALL', ', keys counted across the whole table.', '.'));
+
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    ----------------------------------------------------------------------------------------------------
+    -- 4. Execute the main data quality check query (Find Duplicates)
+    v_step := 'MAIN_QUERY';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Starting uniqueness check query');
+
+    -- V1.9.2: one GROUP BY pass instead of ROW_NUMBER over every row. unexpected = extra copies (count - 1 per key),
+    -- as before. NEW_VS_ALL reports the window rows, failing those whose key occurs more than once in the table.
+    IF (v_uniq_scope = 'NEW_VS_ALL') THEN
+        v_sql := 'WITH k AS (' || v_keys_sql || ') ' ||
+                 'SELECT COUNT_IF(NOT s.DQ_IGN) AS total_count, COUNT_IF(s.DQ_IGN) AS missing_count, ' ||
+                 'COUNT_IF(NOT s.DQ_IGN AND k.DQ_CNT > 1) AS unexpected_count ' ||
+                 'FROM (SELECT *, (' || v_ignore_condition || ') AS DQ_IGN FROM ' || v_from_clause || ') s ' ||
+                 'LEFT JOIN k ON ' || v_match_ks;
+    ELSE
+        v_sql := 'SELECT COALESCE(SUM(IFF(NOT DQ_IGN, DQ_CNT, 0)), 0) AS total_count, ' ||
+                 'COALESCE(SUM(IFF(DQ_IGN, DQ_CNT, 0)), 0) AS missing_count, ' ||
+                 'COALESCE(SUM(IFF(NOT DQ_IGN AND DQ_CNT > 1, DQ_CNT - 1, 0)), 0) AS unexpected_count ' ||
+                 'FROM (SELECT (' || v_ignore_condition || ') AS DQ_IGN, ' || v_column_list_str || ', COUNT(*) AS DQ_CNT ' ||
+                 'FROM ' || v_from_clause || ' GROUP BY ALL)';
+    END IF;
+
+    IF (v_error_message IS NULL) THEN
+        BEGIN
+            v_result := (EXECUTE IMMEDIATE v_sql);
+            LET v_cursor CURSOR FOR v_result;
+            
+            FOR record IN v_cursor DO
+                v_total := COALESCE(record.total_count, 0); -- Total non-ignored rows (Element Count)
+                v_missing_count := COALESCE(record.missing_count, 0); -- Ignored rows
+                v_unexpected := COALESCE(record.unexpected_count, 0); -- Duplicates
+                BREAK;
+            END FOR;
+            
+            -- Calculations
+            v_missing_percent := CASE WHEN v_total = 0 THEN 0 ELSE (v_missing_count::FLOAT / v_total) END;
+            
+            LET total_population INT := v_total; 
+            v_unexpected_percent_total := CASE WHEN total_population = 0 THEN 0 ELSE (v_unexpected::FLOAT) / total_population END;
+            
+            v_percent := v_unexpected_percent_total; -- Primary metric for framework success/fail
+
+            v_status_code := CASE WHEN v_percent <= (1 - v_allowed_deviation) THEN v_success_code ELSE v_failed_code END;
+        EXCEPTION
+            WHEN OTHER THEN
+                v_error_message := 'Error in main query execution: ' || SQLERRM || ' SQL: ' || v_sql;
+                v_status_code := v_execution_error;
+                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+                RETURN v_status_code;
+        END;
+    END IF;
+
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Validation done. Duplicates found: ' || :v_unexpected WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    ----------------------------------------------------------------------------------------------------
+    -- 5. Capture Failed Row Keys (Capture the rows marked as rn > 1 AND NOT ignored)
+    v_step := 'CAPTURE_FAILED_KEYS';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Processing failed row keys');
+    
+    IF (v_unexpected > 0 AND UPPER(v_dataset_type) = 'TABLE' AND v_error_flag = TRUE) THEN
+        BEGIN
+            -- 1. Try to get PK from Metadata
+            v_sql := 'SELECT PRIMARY_KEY_COLUMNS, CANDIDATE_KEY_COLUMNS FROM DQ_DATASET WHERE DATASET_ID = ' || v_data_asset_id;
+            v_result := (EXECUTE IMMEDIATE v_sql);
+            LET v_pk_cursor CURSOR FOR v_result;
+            FOR pk_record IN v_pk_cursor DO
+                
+                v_pk_column_names := ARRAY_TO_STRING(PARSE_JSON(pk_record.PRIMARY_KEY_COLUMNS):primary_key, ',');
+                v_ck_column_names := pk_record.CANDIDATE_KEY_COLUMNS;
+                BREAK;
+            END FOR;
+
+            -- 2. Determine which columns act as the "Key" for the log
+            IF (v_pk_column_names IS NOT NULL AND TRIM(v_pk_column_names) != '') THEN
+                v_key_column_names := v_pk_column_names;
+                v_log_message := 'Using Primary Key ('||v_key_column_names||') for failed row key capture.';
+            ELSEIF (v_ck_column_names IS NOT NULL AND TRIM(v_ck_column_names) != '') THEN
+                v_key_column_names := v_ck_column_names;
+                v_log_message := 'Primary key not found, using Candidate Key ('||v_key_column_names||') for failed row key capture.';
+            ELSE
+                -- If no PK exists, we use the columns involved in the uniqueness check as the key
+                v_key_column_names := REPLACE(v_column_list_str, '"', ''); -- Remove quotes
+                v_log_message := 'No Primary/Candidate Key found. Using checked columns ('||v_key_column_names||') as the key.';
+            END IF;
+
+            -- 3. Execute Insert if keys are valid
+            IF (v_key_column_names IS NOT NULL) THEN
+                SELECT LISTAGG('''' || TRIM(value) || '''' || ', "' || TRIM(value) || '"', ', ') WITHIN GROUP (ORDER BY seq)
+                INTO v_key_parts_list
+                FROM TABLE(SPLIT_TO_TABLE(:v_key_column_names, ','));
+                
+                v_key_construct_expr := 'OBJECT_CONSTRUCT(' || v_key_parts_list || ')';
+                
+                v_sql := 'INSERT INTO DQ_FAILED_ROW_KEYS (DATASET_RUN_ID, RULE_CONFIG_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FAILED_KEY)
+                          SELECT ' || v_run_id || ', ' || v_check_config_id || ', ''' || v_database_name || ''', ''' || v_schema_name || ''', ''' || v_table_name || ''',
+                                 ' || v_key_construct_expr || '
+                          FROM ' || v_dup_rows_sql ||
+                          CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
+                
+                EXECUTE IMMEDIATE v_sql;
+                v_rows_inserted := SQLROWCOUNT;
+                v_log_message := v_rows_inserted || ' keys of failed rows captured. ' || v_log_message;
+            END IF;
+        EXCEPTION
+            WHEN OTHER THEN
+                v_error_message := 'Error capturing failed row keys: ' || SQLERRM;
+                v_status_code := v_execution_error;
+                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+                RETURN v_status_code;
+        END;
+    ELSEIF (v_unexpected > 0 AND UPPER(v_dataset_type) = 'TABLE' AND v_error_flag = FALSE) THEN
+        v_log_message := 'Error record capture skipped due to configuration (ERROR_FLAG = FALSE).';
+    ELSE
+        v_log_message := 'No failed rows or source is QUERY type. Skipping failed key capture.';
+    END IF;
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    ----------------------------------------------------------------------------------------------------
+    -- 6. Handle and log failed records
+    v_step := 'INSERT_FAILED_RECORDS';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Processing failed records');
+
+    IF (v_unexpected > 0 AND v_error_flag = TRUE) THEN
+        BEGIN
+            -- 1. Construct standard failure table name: <DATASET_NAME>_DQ_FAILURE
+            -- Remove special characters from dataset name to ensure valid table identifier
+            LET v_clean_dataset_name STRING := REGEXP_REPLACE(v_data_asset_name, '[^a-zA-Z0-9]', '_');
+            v_failed_records_table := v_clean_dataset_name || '_DQ_FAILURE';
+            LET v_full_target_table_name STRING := '"' || v_dq_db_name || '"."DQ_ERRORS"."' || v_failed_records_table || '"';
+
+            -- 2. Create Failure Table IF NOT EXISTS (Clone Source Structure + Add Audit Cols)
+            v_sql := 'CREATE TABLE IF NOT EXISTS ' || v_full_target_table_name || ' AS ' ||
+                     'SELECT ' ||
+                     v_run_id || '::NUMBER(38,0) AS DATASET_RUN_ID, ' ||
+                     v_data_asset_id || '::NUMBER(38,0) AS DATASET_ID, ' ||
+                     v_check_config_id || '::NUMBER(38,0) AS RULE_CONFIG_ID, ' ||
+                     'CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, ' ||
+                     ' * FROM ' || v_from_clause || ' WHERE 1=0';
+            EXECUTE IMMEDIATE v_sql;
+
+            IF (v_unexpected < v_failed_rows_threshold OR (v_failed_rows_cnt_limit IS NOT NULL AND v_failed_rows_cnt_limit > 0)) THEN
+                -- Direct Insert Logic using CTE to identify duplicates
+                -- Every row of a duplicated key, so all copies are visible (NEW_VS_ALL: window rows and their older copies)
+                v_sql := 'INSERT INTO ' || v_full_target_table_name || ' ' ||
+                         'SELECT ' || v_run_id || ', ' || v_data_asset_id || ', ' || v_check_config_id || ', CURRENT_TIMESTAMP(), s.* ' ||
+                         'FROM ' || v_dup_rows_sql ||
+                         CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
+
+                CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+                v_rows_inserted := v_capture_rows;
+                v_log_message := v_rows_inserted || ' rows inserted directly into failed records table: ' || v_failed_records_table;
+            ELSE
+                v_log_message := 'Skipping full failed record capture due to large volume.';
+            END IF;
+        EXCEPTION
+            WHEN OTHER THEN
+                v_error_message := 'Failed to process failed records: ' || SQLERRM;
+                v_status_code := v_execution_error;
+                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+                RETURN v_status_code;
+        END;
+    ELSEIF (v_unexpected > 0 AND v_error_flag = FALSE) THEN
+        v_log_message := 'Error record capture skipped due to configuration (ERROR_FLAG = FALSE).';
+    ELSE
+        v_failed_records_table := 'No Failed Records';
+        v_log_message := 'No failed records found.';
+    END IF;
+
+    v_observed_value := NULL;
+
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    ----------------------------------------------------------------------------------------------------
+    -- 7. Insert results into the DQ_RULE_RESULTS table
+    v_step := 'INSERT_DQ_RESULTS_TABLE';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Loading results');
+
+    IF (v_error_message IS NULL) THEN
+        BEGIN
+            -- Construct JSONs safely using OBJECT_CONSTRUCT (Best Practice)
+            LET v_details_obj VARIANT := OBJECT_CONSTRUCT(
+                'column_list', v_column_list_array,
+                'ignore_row_if', v_ignore_row_if,
+                'uniqueness_scope', v_uniq_scope
+            );
+            LET v_results_obj VARIANT := OBJECT_CONSTRUCT(
+                'element_count', v_total,
+                'unexpected_count', v_unexpected,
+                'unexpected_percent', v_percent * 100,
+                'missing_count', v_missing_count,
+                'missing_percent', v_missing_percent * 100,
+                'failed_records_table', v_failed_records_table
+            );
+
+            -- Safe string conversion for SQL injection
+            LET v_safe_details_str STRING := REPLACE(REPLACE(TO_JSON(v_details_obj), '\\', '\\\\'), '\'', '\'\'');
+            LET v_safe_results_str STRING := REPLACE(REPLACE(TO_JSON(v_results_obj), '\\', '\\\\'), '\'', '\'\'');
+            LET v_safe_rule_str STRING := REPLACE(REPLACE(COALESCE(RULE::STRING, 'null'), '\\', '\\\\'), '\'', '\'\'');
+            LET v_safe_run_name STRING := REPLACE(COALESCE(v_run_name, 'null'), '\'', '\'\'');
+            LET v_safe_dataset_name STRING := REPLACE(COALESCE(v_data_asset_name, 'null'), '\'', '\'\'');
+            LET v_safe_expectation_name STRING := REPLACE(COALESCE(v_expectation_name, 'null'), '\'', '\'\'');
+
+            LET v_observed_value_sql_inject STRING := 'NULL::VARIANT';
+
+            v_sql := 'INSERT INTO "' || v_dq_db_name || '"."' || v_dq_schema_name || '".DQ_RULE_RESULTS (
+                BATCH_ID, DATASET_RUN_ID, DATASET_ID, RULE_CONFIG_ID, EXPECTATION_ID, RUN_NAME, RUN_TIMESTAMP, DATASET_NAME,
+                EXPECTATION_CONFIG, IS_SUCCESS, RESULTS, EXPECTATION_NAME, DETAILS, ELEMENT_COUNT, MISSING_COUNT, MISSING_PERCENT,
+                OBSERVED_VALUE, UNEXPECTED_COUNT, UNEXPECTED_PERCENT, UNEXPECTED_PERCENT_TOTAL, FAILED_ROWS
+                )
+                SELECT
+                ' || COALESCE(v_batch_id::STRING, 'null') || ', ' ||
+                COALESCE(v_run_id::STRING, 'null') || ', ' ||
+                COALESCE(v_data_asset_id::STRING, 'null') || ', ' ||
+                COALESCE(v_check_config_id::STRING, 'null') || ', ' ||
+                COALESCE(v_expectation_id::STRING, 'null') || ', \'' || v_safe_run_name || '\', CURRENT_TIMESTAMP(), \'' || v_safe_dataset_name || '\', 
+                PARSE_JSON(\'' || v_safe_rule_str || '\'), ' || 
+                CASE WHEN v_status_code = v_success_code THEN 'TRUE' ELSE 'FALSE' END || ', 
+                PARSE_JSON(\'' || v_safe_results_str || '\'), 
+                \'' || v_safe_expectation_name || '\', 
+                PARSE_JSON(\'' || v_safe_details_str || '\'), ' ||
+                COALESCE(v_total::STRING, 'null') || ', ' ||
+                COALESCE(v_missing_count::STRING, 'null') || ', ' ||
+                COALESCE(v_missing_percent * 100::STRING, 'null') || ', ' ||
+                v_observed_value_sql_inject || ', ' ||
+                COALESCE(v_unexpected::STRING, 'null') || ', ' ||
+                COALESCE(v_percent * 100::STRING, 'null') || ', ' ||
+                COALESCE(v_unexpected_percent_total * 100::STRING, 'null') || ', NULL::VARIANT';
+
+            EXECUTE IMMEDIATE v_sql;
+        EXCEPTION
+            WHEN OTHER THEN
+                v_error_message := 'Failed to insert into DQ_RULE_RESULTS: ' || SQLERRM;
+                v_status_code := v_execution_error;
+                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+                RETURN v_status_code;
+        END;
+    END IF;
+
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Results is loaded' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    RETURN v_status_code;
+
+EXCEPTION
+    WHEN OTHER THEN
+        BEGIN
+            v_error_message := 'Global exception in step ' || COALESCE(v_step, 'UNKNOWN') || ': ' || SQLERRM;
+
+            INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, END_TIMESTAMP, STATUS, ERROR_MESSAGE)
+            VALUES (COALESCE(v_run_id, -1), COALESCE(v_check_config_id, -1), COALESCE(v_procedure_name, 'SP_COMPOUND_COLUMNS_UNIQUE_CHECK'), COALESCE(v_step, 'UNKNOWN'), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), 'FAILED', v_error_message);
+
+        EXCEPTION WHEN OTHER THEN NULL;
+        END;
+        RETURN COALESCE(v_execution_error, 400);
+END;
+$$;
+*
+©ÄûŸ 256dd681634228f0f206203516317937
+˝”
+.procedures/Handlers/R__sp_uniqueness_check.sqlù”-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
+-- V1.9.2: single GROUP BY key aggregate; scope NEW_VS_ALL checks window keys against the whole table
+-- Co-authored with CoCo
+USE DATABASE {{framework_db}};
+USE SCHEMA {{framework_schema}};
+CREATE OR REPLACE PROCEDURE SP_UNIQUENESS_CHECK("RULE" VARIANT)
+RETURNS NUMBER(38, 0)
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS '
+DECLARE
+    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
+    v_error_flag BOOLEAN DEFAULT TRUE;
+    v_sql TEXT;
+    v_result RESULTSET;
+    v_total INT DEFAULT 0;
+    v_unexpected INT DEFAULT 0;
+    v_percent FLOAT DEFAULT 0;
+    v_status_code NUMBER;
+    v_allowed_deviation FLOAT DEFAULT 0;
+    v_error_message STRING;
+    v_step STRING DEFAULT ''INITIALIZATION'';
+    v_run_id NUMBER DEFAULT -1;
+    v_column_nm STRING;
+    v_database_name STRING;
+    v_schema_name STRING;
+    v_table_name STRING;
+    v_data_asset_id NUMBER;
+    v_check_config_id NUMBER;
+    v_expectation_id NUMBER;
+    v_run_name STRING;
+    v_data_asset_name STRING;
+    v_expectation_name STRING;
+    v_dq_db_name STRING;
+    v_dq_schema_name STRING;
+    v_success_code NUMBER;
+    v_failed_code NUMBER;
+    v_execution_error NUMBER;
+    v_failed_records_table STRING;
+    v_failed_rows_cnt_limit NUMBER;
+    v_kwargs_variant VARIANT;
+    v_batch_id NUMBER DEFAULT -1;
+    v_procedure_name STRING;
+    v_stage_path STRING;
+    v_input_rule_str STRING;
+    v_log_message STRING;
+    v_rows_inserted NUMBER DEFAULT 0;
+    v_failed_rows_threshold INT DEFAULT 10000000;
+    v_dimension STRING;
+    v_observed_value VARIANT;
+
+    v_dataset_type STRING;
+    v_sql_query STRING;
+    v_from_clause STRING;
+    v_column_expr STRING;
+    -- V1.9.2: one key aggregate (v_keys_sql) drives counts, failed rows, keys and value counts
+    v_uniq_scope STRING DEFAULT ''FULL'';   -- FULL | INCREMENTAL | NEW_VS_ALL (set by the orchestrator)
+    v_full_src STRING;                    -- source without the incremental window
+    v_rows_src STRING;                    -- where failed rows are read: window, or whole table for NEW_VS_ALL
+    v_not_blank STRING;
+    v_keys_sql STRING;
+    v_dup_filter STRING;
+
+    v_unique_count INT DEFAULT 0;
+    v_missing_count INT DEFAULT 0;
+    v_unexpected_percent_total FLOAT DEFAULT 0;
+    v_unexpected_percent_nonmissing FLOAT DEFAULT 0;
+    v_missing_percent FLOAT DEFAULT 0;
+
+    v_key_column_names STRING;
+    v_pk_column_names STRING;
+    v_ck_column_names STRING;
+    v_key_construct_expr STRING;
+    v_key_parts_list STRING;
+    v_partial_unexpected_list VARIANT;
+
+    v_clean_dataset_name STRING;
+    v_full_target_table_name STRING;
+
+    v_column_profile VARIANT;
+    v_value_counts VARIANT;
+    v_col_unique_count NUMBER;
+    v_col_unique_percent FLOAT;
+
+BEGIN
+    v_input_rule_str := TO_VARCHAR(RULE);
+
+    v_step := ''CONFIG_LOADING'';
+    v_procedure_name := COALESCE(RULE:PROCEDURE_NAME::STRING, ''SP_UNIQUENESS_CHECK2'');
+    v_run_id := COALESCE(RULE:DATASET_RUN_ID::NUMBER, -1);
+    v_check_config_id := COALESCE(RULE:RULE_CONFIG_ID::NUMBER, -1);
+
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Loading configuration'');
+
+    BEGIN
+        v_sql := ''SELECT DQ_DB_NAME, DQ_SCHEMA_NAME, SUCCESS_CODE, FAILED_CODE, EXECUTION_ERROR FROM DQ_JOB_EXEC_CONFIG LIMIT 1'';
+        v_result := (EXECUTE IMMEDIATE v_sql);
+        LET v_config_cursor CURSOR FOR v_result;
+        FOR config_record IN v_config_cursor DO
+            v_dq_db_name := config_record.DQ_DB_NAME;
+            v_dq_schema_name := config_record.DQ_SCHEMA_NAME;
+            v_success_code := config_record.SUCCESS_CODE;
+            v_failed_code := config_record.FAILED_CODE;
+            v_execution_error := config_record.EXECUTION_ERROR;
+            BREAK;
+        END FOR;
+
+        IF (v_dq_db_name IS NULL OR v_dq_schema_name IS NULL) THEN
+            v_error_message := ''Required Configuration parameter is missing in DQ_JOB_EXEC_CONFIG'';
+            v_status_code := 400;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+        END IF;
+        v_status_code := v_execution_error; 
+    EXCEPTION
+        WHEN OTHER THEN
+            v_error_message := ''Error loading config: '' || SQLERRM;
+            v_status_code := 400;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+    END;
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = ''Config Loaded'' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    v_step := ''RULE_PARSING'';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', :v_input_rule_str);
+
+    BEGIN
+        v_column_nm := RULE:COLUMN_NAME::STRING;
+        v_database_name := RULE:DATABASE_NAME::STRING;
+        v_schema_name := RULE:SCHEMA_NAME::STRING;
+        v_table_name := RULE:TABLE_NAME::STRING;
+        v_dataset_type := RULE:DATASET_TYPE::STRING;
+        v_sql_query := RULE:CUSTOM_SQL::STRING;
+        v_data_asset_name := RULE:DATASET_NAME::STRING;
+        v_kwargs_variant := PARSE_JSON(RULE:KWARGS);
+        v_error_flag := COALESCE(RULE:ERROR_FLAG::BOOLEAN, TRUE);
+        v_allowed_deviation := COALESCE(v_kwargs_variant:mostly::FLOAT, 1.0);
+        v_failed_rows_cnt_limit := v_kwargs_variant:failed_row_count::NUMBER;
+        v_expectation_id := COALESCE(RULE:EXPECTATION_ID::NUMBER, -1);
+        v_dimension := RULE:DIMENSION;
+        v_data_asset_id := COALESCE(RULE:DATASET_ID::NUMBER, -1);
+        v_run_name := RULE:RUN_NAME::STRING;
+        v_expectation_name := RULE:EXPECTATION_NAME::STRING;
+        v_key_column_names := RULE:KEY_COLUMN_NAMES::STRING;
+
+        IF (v_column_nm IS NULL) THEN
+            v_error_message := ''COLUMN_NAME is required.'';
+            v_status_code := v_execution_error;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+        END IF;
+
+        IF (UPPER(v_dataset_type) = ''QUERY'') THEN
+             IF (v_sql_query IS NULL) THEN
+                 v_error_message := ''CUSTOM_SQL is required for QUERY type.'';
+                 v_status_code := v_execution_error;
+                 RETURN v_status_code;
+             END IF;
+             v_full_src := ''('' || v_sql_query || '') AS custom_query_source'';
+             v_from_clause := FN_DQ_WINDOW_SOURCE(v_full_src, RULE);
+             v_column_expr := ''"'' || v_column_nm || ''"'';
+        ELSE
+             IF (v_database_name IS NULL OR v_table_name IS NULL) THEN
+                 v_error_message := ''DATABASE_NAME and TABLE_NAME are required for TABLE type.'';
+                 v_status_code := v_execution_error;
+                 RETURN v_status_code;
+             END IF;
+             v_full_src := ''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'';
+             v_from_clause := FN_DQ_WINDOW_SOURCE(v_full_src, RULE);
+             v_column_expr := ''"'' || v_column_nm || ''"'';
+        END IF;
+
+        -- NEW_VS_ALL only applies when the orchestrator also passed a window (otherwise v_from_clause = v_full_src)
+        v_uniq_scope := IFF(UPPER(COALESCE(RULE:UNIQ_SCOPE::STRING, '''')) = ''NEW_VS_ALL'' AND v_from_clause <> v_full_src,
+                            ''NEW_VS_ALL'', IFF(v_from_clause <> v_full_src, ''INCREMENTAL'', ''FULL''));
+        v_not_blank := v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''''';
+        -- One row per key with its row count. NEW_VS_ALL: only keys present in the window, counted across the whole table
+        v_keys_sql := ''SELECT '' || v_column_expr || '' AS col_val, COUNT(*) AS cnt FROM '' ||
+                      IFF(v_uniq_scope = ''NEW_VS_ALL'',
+                          v_full_src || '' WHERE '' || v_not_blank || '' AND '' || v_column_expr || '' IN (SELECT '' || v_column_expr ||
+                          '' FROM '' || v_from_clause || '' WHERE '' || v_not_blank || '')'',
+                          v_from_clause || '' WHERE '' || v_not_blank) || '' GROUP BY 1'';
+        v_dup_filter := '' WHERE '' || v_not_blank || '' AND '' || v_column_expr ||
+                        '' IN (SELECT col_val FROM ('' || v_keys_sql || '') WHERE cnt > 1)'';
+        v_rows_src := IFF(v_uniq_scope = ''NEW_VS_ALL'', v_full_src, v_from_clause);
+    EXCEPTION
+        WHEN OTHER THEN
+            v_error_message := ''Parsing Error: '' || SQLERRM;
+            v_status_code := v_execution_error;
+            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+            RETURN v_status_code;
+    END;
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = ''Rule Parsed'' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    v_step := ''MAIN_QUERY'';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Validation'');
+
+    IF (v_error_message IS NULL) THEN
+        BEGIN
+            -- V1.9.2: one pass. FULL / INCREMENTAL group the (windowed) source once; the NULL/blank group holds the
+            -- missing rows. NEW_VS_ALL reports the window rows, failing those whose key occurs more than once in the table.
+            IF (v_uniq_scope = ''NEW_VS_ALL'') THEN
+                v_sql := ''WITH k AS ('' || v_keys_sql || '') '' ||
+                         ''SELECT COUNT(*) AS total_count, '' ||
+                         ''COUNT(DISTINCT IFF('' || v_not_blank || '', '' || v_column_expr || '', NULL)) AS unique_count, '' ||
+                         ''COUNT_IF(NOT ('' || v_not_blank || '')) AS missing_count, '' ||
+                         ''COUNT_IF(k.cnt > 1) AS unexpected_count '' ||
+                         ''FROM '' || v_from_clause || '' LEFT JOIN k ON k.col_val = '' || v_column_expr;
+            ELSE
+                v_sql := ''SELECT COALESCE(SUM(cnt), 0) AS total_count, COUNT(col_val) AS unique_count, '' ||
+                         ''COALESCE(SUM(IFF(col_val IS NULL, cnt, 0)), 0) AS missing_count, '' ||
+                         ''COALESCE(SUM(IFF(col_val IS NOT NULL AND cnt > 1, cnt, 0)), 0) AS unexpected_count '' ||
+                         ''FROM (SELECT IFF('' || v_not_blank || '', '' || v_column_expr || '', NULL) AS col_val, COUNT(*) AS cnt '' ||
+                         ''FROM '' || v_from_clause || '' GROUP BY 1)'';
+            END IF;
+
+            v_result := (EXECUTE IMMEDIATE v_sql);
+            LET v_cursor CURSOR FOR v_result;
+            FOR record IN v_cursor DO
+                v_total := COALESCE(record.total_count, 0);
+                v_unique_count := COALESCE(record.unique_count, 0);
+                v_missing_count := COALESCE(record.missing_count, 0);
+                v_unexpected := COALESCE(record.unexpected_count, 0);
+                BREAK;
+            END FOR;
+            
+            v_missing_percent := CASE WHEN v_total = 0 THEN 0 ELSE (v_missing_count::FLOAT / v_total) END;
+            v_unexpected_percent_total := CASE WHEN v_total = 0 THEN 0 ELSE (v_unexpected::FLOAT) / v_total END;
+            v_unexpected_percent_nonmissing := CASE WHEN (v_total - v_missing_count) = 0 THEN 0 ELSE (v_unexpected::FLOAT / (v_total - v_missing_count)) END;
+            v_percent := v_unexpected_percent_total;
+
+            v_status_code := CASE WHEN (1.0 - v_percent) >= v_allowed_deviation THEN v_success_code ELSE v_failed_code END;
+            v_log_message := ''Uniqueness adherence: '' || ((1.0 - v_percent) * 100)::STRING || ''%. Required: '' || (v_allowed_deviation * 100)::STRING || ''%.'';
+
+            v_observed_value := OBJECT_CONSTRUCT(
+                ''observed_uniqueness_percent'', (1.0 - v_percent) * 100,
+                ''unique_count'', v_unique_count,
+                ''element_count'', v_total,
+                ''missing_count'', v_missing_count,
+                ''unexpected_count'', v_unexpected
+            );
+        EXCEPTION
+            WHEN OTHER THEN
+                v_error_message := ''Validation Error: '' || SQLERRM;
+                v_status_code := v_execution_error;
+                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+                RETURN v_status_code;
+        END;
+    END IF;
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    v_step := ''CAPTURE_FAILED_KEYS'';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Key Capture'');
+
+    IF (v_unexpected > 0 AND UPPER(v_dataset_type) = ''TABLE'' AND v_error_flag = TRUE) THEN
+        BEGIN
+            v_sql := ''SELECT PRIMARY_KEY_COLUMNS FROM DQ_DATASET WHERE DATASET_ID = '' || v_data_asset_id;
+            v_result := (EXECUTE IMMEDIATE v_sql);
+            LET v_pk_cursor CURSOR FOR v_result;
+            FOR pk_record IN v_pk_cursor DO
+                v_pk_column_names := ARRAY_TO_STRING(PARSE_JSON(pk_record.PRIMARY_KEY_COLUMNS):primary_key, '','');
+                BREAK;
+            END FOR;
+            v_key_column_names := COALESCE(v_pk_column_names, v_key_column_names);
+
+            IF (v_key_column_names IS NOT NULL) THEN
+                SELECT LISTAGG('''''''' || TRIM(value) || '''''''' || '', '' || TRIM(value), '', '') WITHIN GROUP (ORDER BY seq)
+                INTO v_key_parts_list FROM TABLE(SPLIT_TO_TABLE(:v_key_column_names, '',''));
+                v_key_construct_expr := ''OBJECT_CONSTRUCT('' || v_key_parts_list || '')'';
+
+                v_sql := ''INSERT INTO DQ_FAILED_ROW_KEYS (DATASET_RUN_ID, RULE_CONFIG_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FAILED_KEY) SELECT '' ||
+                         v_run_id || '', '' || v_check_config_id || '', '''''' || COALESCE(v_database_name, ''N/A'') || '''''', '''''' || COALESCE(v_schema_name, ''N/A'') || '''''', '''''' || COALESCE(v_table_name, ''N/A'') || '''''', '' || v_key_construct_expr ||
+                         '' FROM '' || v_rows_src || v_dup_filter ||
+                         CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
+                EXECUTE IMMEDIATE v_sql;
+                v_rows_inserted := SQLROWCOUNT;
+                v_log_message := v_rows_inserted || '' keys captured.'';
+            ELSE
+                 v_log_message := ''Skipped key capture - No Primary Key found.'';
+            END IF;
+        EXCEPTION
+             WHEN OTHER THEN 
+                v_log_message := ''Key Capture Failed: '' || SQLERRM;
+        END;
+    ELSEIF (v_unexpected > 0 AND UPPER(v_dataset_type) = ''TABLE'' AND v_error_flag = FALSE) THEN
+        v_log_message := ''Error record capture skipped due to configuration (ERROR_FLAG = FALSE).'';
+    ELSE
+         v_log_message := ''Skipped key capture - No unexpected rows or Query type.'';
+    END IF;
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    v_step := ''INSERT_FAILED_RECORDS'';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Failed Records'');
+
+    IF (v_unexpected > 0 AND v_error_flag = TRUE) THEN
+        BEGIN
+            v_clean_dataset_name := REGEXP_REPLACE(v_data_asset_name, ''[^a-zA-Z0-9]'', ''_'');
+            v_failed_records_table := v_clean_dataset_name || ''_DQ_FAILURE'';
+            v_full_target_table_name := ''"'' || v_dq_db_name || ''"."DQ_ERRORS"."'' || v_failed_records_table || ''"'';
+            
+            v_sql := ''CREATE TABLE IF NOT EXISTS '' || v_full_target_table_name || '' AS SELECT '' ||
+                     v_run_id || ''::NUMBER(38,0) AS DATASET_RUN_ID, '' ||
+                     v_data_asset_id || ''::NUMBER(38,0) AS DATASET_ID, '' ||
+                     v_check_config_id || ''::NUMBER(38,0) AS RULE_CONFIG_ID, '' ||
+                     ''CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, * FROM '' || v_from_clause || '' WHERE 1=0'';
+            EXECUTE IMMEDIATE v_sql;
+
+            -- NEW_VS_ALL: the window rows and their older copies, so both sides of each duplicate are visible
+            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_rows_src ||
+                     v_dup_filter ||
+                     CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
+            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
+            v_rows_inserted := v_capture_rows;
+            v_log_message := v_rows_inserted || '' records stored in '' || v_failed_records_table;
+        EXCEPTION
+             WHEN OTHER THEN 
+                v_log_message := ''Failed Record Capture Error: '' || SQLERRM;
+                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+                RETURN 400;
+        END;
+    ELSEIF (v_unexpected > 0 AND v_error_flag = FALSE) THEN
+        v_log_message := ''Error record capture skipped due to configuration (ERROR_FLAG = FALSE).'';
+    ELSE
+        v_log_message := ''No failed records to capture.'';
+    END IF;
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    v_step := ''COMPUTE_ERROR_METRICS'';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Computing column profile metrics for error records'');
+    
+    IF (v_unexpected > 0) THEN
+        BEGIN
+            v_sql := ''SELECT COUNT(*) AS unique_cnt, '' ||
+                     ''CASE WHEN SUM(cnt) > 0 THEN (COUNT(*)::FLOAT / SUM(cnt)) * 100 ELSE 0 END AS unique_pct '' ||
+                     ''FROM ('' || v_keys_sql || '') WHERE cnt > 1'';
+            
+            v_result := (EXECUTE IMMEDIATE v_sql);
+            LET v_profile_cursor CURSOR FOR v_result;
+            FOR profile_rec IN v_profile_cursor DO
+                v_col_unique_count := profile_rec.unique_cnt;
+                v_col_unique_percent := profile_rec.unique_pct;
+                BREAK;
+            END FOR;
+            
+            v_column_profile := OBJECT_CONSTRUCT(
+                ''column_name'', v_column_nm,
+                ''error_total_count'', v_unexpected,
+                ''error_unique_percent'', v_col_unique_percent,
+                ''error_unique_count'', v_col_unique_count,
+                ''missing_percentage'', v_missing_percent * 100,
+                ''missing_count'', v_missing_count
+            );
+            
+            v_sql := ''SELECT OBJECT_AGG(TRIM(col_val::STRING), cnt) AS value_counts FROM ('' ||
+                     ''SELECT col_val, cnt FROM ('' || v_keys_sql || '') WHERE cnt > 1 ORDER BY cnt DESC LIMIT 1000)'';
+            
+            v_result := (EXECUTE IMMEDIATE v_sql);
+            LET v_vc_cursor CURSOR FOR v_result;
+            FOR vc_rec IN v_vc_cursor DO
+                v_value_counts := OBJECT_CONSTRUCT(''value_counts_without_nan'', vc_rec.value_counts);
+                BREAK;
+            END FOR;
+            
+            v_log_message := ''Column profile and value counts computed for error records'';
+        EXCEPTION
+            WHEN OTHER THEN
+                v_error_message := ''Error computing error metrics: '' || SQLERRM;
+                v_column_profile := NULL;
+                v_value_counts := NULL;
+                v_log_message := ''Warning: Could not compute error metrics - '' || SQLERRM;
+        END;
+    ELSE
+        v_column_profile := NULL;
+        v_value_counts := NULL;
+        v_log_message := ''No error records - skipping metrics computation'';
+    END IF;
+    
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+
+    v_step := ''INSERT_DQ_RESULTS_TABLE'';
+    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
+    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Results'');
+
+    IF (v_error_message IS NULL) THEN
+        BEGIN
+            LET v_details_obj VARIANT := OBJECT_CONSTRUCT(''column'', v_column_nm, ''mostly'', v_allowed_deviation, ''uniqueness_scope'', v_uniq_scope);
+            LET v_results_obj VARIANT := OBJECT_CONSTRUCT(''element_count'', v_total, ''unexpected_count'', v_unexpected, ''unexpected_percent'', v_percent * 100, ''failed_records_table'', v_failed_records_table, ''missing_count'', v_missing_count);
+
+            LET v_safe_details_str STRING := REPLACE(REPLACE(TO_JSON(v_details_obj), ''\\\\'', ''\\\\\\\\''), '''''''', '''''''''''');
+            LET v_safe_results_str STRING := REPLACE(REPLACE(TO_JSON(v_results_obj), ''\\\\'', ''\\\\\\\\''), '''''''', '''''''''''');
+            LET v_safe_rule_str STRING := REPLACE(REPLACE(COALESCE(RULE::STRING, ''null''), ''\\\\'', ''\\\\\\\\''), '''''''', '''''''''''');
+
+            v_sql := ''INSERT INTO "'' || v_dq_db_name || ''"."'' || v_dq_schema_name || ''".DQ_RULE_RESULTS (
+                BATCH_ID, DATASET_RUN_ID, DATASET_ID, RULE_CONFIG_ID, EXPECTATION_ID, RUN_NAME, RUN_TIMESTAMP, DATASET_NAME,
+                EXPECTATION_CONFIG, IS_SUCCESS, RESULTS, EXPECTATION_NAME, DETAILS, ELEMENT_COUNT,
+                MISSING_COUNT, MISSING_PERCENT, OBSERVED_VALUE, PARTIAL_UNEXPECTED_COUNTS, PARTIAL_UNEXPECTED_INDEX_LIST, PARTIAL_UNEXPECTED_LIST,
+                UNEXPECTED_COUNT, UNEXPECTED_PERCENT, UNEXPECTED_PERCENT_NONMISSING, UNEXPECTED_PERCENT_TOTAL, UNEXPECTED_ROWS, DATA_ROWS, FAILED_ROWS, DIMENSION
+                ) SELECT '' || 
+                COALESCE(v_batch_id::STRING, ''null'') || '', '' || COALESCE(v_run_id::STRING, ''null'') || '', '' || COALESCE(v_data_asset_id::STRING, ''null'') || '', '' ||
+                COALESCE(v_check_config_id::STRING, ''null'') || '', '' || COALESCE(v_expectation_id::STRING, ''null'') || '', '''''' || REPLACE(COALESCE(v_run_name, ''null''), '''''''', '''''''''''') || '''''', CURRENT_TIMESTAMP(), '''''' || REPLACE(COALESCE(v_data_asset_name, ''null''), '''''''', '''''''''''') || '''''', 
+                PARSE_JSON('''''' || v_safe_rule_str || ''''''), '' || 
+                CASE WHEN v_status_code = v_success_code THEN ''TRUE'' ELSE ''FALSE'' END || '', 
+                PARSE_JSON('''''' || v_safe_results_str || ''''''), '''''' || REPLACE(COALESCE(v_expectation_name, ''null''), '''''''', '''''''''''') || '''''', 
+                PARSE_JSON('''''' || v_safe_details_str || ''''''), '' ||
+                COALESCE(v_total::STRING, ''null'') || '', '' ||
+                COALESCE(v_missing_count::STRING, ''null'') || '', '' ||
+                COALESCE(v_missing_percent*100::STRING, ''null'') || '', '' ||
+                ''PARSE_JSON('''''' || REPLACE(COALESCE(v_observed_value::STRING, ''null''), '''''''', '''''''''''') || ''''''), '' ||
+                ''PARSE_JSON('''''' || REPLACE(COALESCE(v_value_counts::STRING, ''null''), '''''''', '''''''''''') || ''''''), NULL::VARIANT, NULL::VARIANT, '' ||
+                COALESCE(v_unexpected::STRING, ''null'') || '', '' ||
+                COALESCE(v_percent*100::STRING, ''null'') || '', '' ||
+                COALESCE(v_unexpected_percent_nonmissing*100::STRING, ''null'') || '', '' ||
+                COALESCE(v_unexpected_percent_total*100::STRING, ''null'') || '', PARSE_JSON('''''' || REPLACE(COALESCE(v_column_profile::STRING, ''null''), '''''''', '''''''''''') || ''''''), NULL::VARIANT, NULL::VARIANT, '''''' || COALESCE(v_dimension, ''null'') || '''''''';
+            
+            EXECUTE IMMEDIATE v_sql;
+        EXCEPTION
+            WHEN OTHER THEN
+                v_error_message := ''Result Insert Failed: '' || SQLERRM;
+                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+                RETURN 400;
+        END;
+    END IF;
+
+    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = ''Results stored'' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
+    RETURN v_status_code;
+
+EXCEPTION
+    WHEN OTHER THEN
+        INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, END_TIMESTAMP, STATUS, ERROR_MESSAGE)
+        VALUES (COALESCE(:v_run_id, -1), COALESCE(:v_check_config_id, -1), COALESCE(:v_procedure_name, ''SP_UNIQUENESS_CHECK''), ''UNKNOWN'', CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), ''FAILED'', SQLERRM);
+        RETURN 400;
+END;
+';
+*
+ÁˇùŸ 4630e649df844448c39dabc7654fb011
+Ñª
+)procedures/R__execute_dq_rules_master.sql©∫-- DQ rules master orchestrator: full + selective (Option B) rule execution with RUN_SCOPE tracking
 -- V1.8.0: P_MODE (AUTO | FULL | INCREMENTAL) - incremental window, per-rule scope and dataset watermark
 -- V1.9.0: schema drift check before the rules run; DQ_DATASET.DRIFT_POLICY = WARN | SKIP_BROKEN | BLOCK; returns 409
 --         when rules were skipped or the run was blocked by drift
+-- V1.9.1: a failed drift check blocks the run (409) unless DRIFT_POLICY = WARN
+-- V1.9.2: uniqueness rules default to scope NEW_VS_ALL in incremental runs (UNIQ_SCOPE in the rule payload)
 -- Co-authored with CoCo
 USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -10334,14 +11593,39 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         _chg = ", ".join((str(c.get("change_type")) + " " + str(c.get("column_name") or "")).strip() for c in (drift.get("changes") or [])[:20])
         master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK",
                                   f"Drift {drift_status} (policy {drift_policy})" + (f": {_chg}" if _chg else "")
+                                  + (f"; {drift.get(''error'')}" if drift.get("error") else "")
+                                  + ("; INFO changes auto-accepted as the new baseline" if drift.get("auto_accepted") else "")
                                   + (f"; skipping rules {sorted(drift_skip_ids)}" if drift_skip_ids else ""),
                                   step_start_time, datetime.datetime.now(),
-                                  "WARNING" if drift_status == "BREAKING" else "COMPLETED", None))
+                                  "WARNING" if drift_status in ("BREAKING", "CHECK_FAILED") else "COMPLETED", None))
     except Exception as e:
+        # V1.9.1: the check procedure itself failed. Logged as an OPEN CHECK_FAILED change so it is alerted once.
         drift_status = "CHECK_FAILED"
-        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Drift check failed, rules run as usual: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
+        drift = {"error": str(e)[:300]}
+        try:
+            drift_policy = str(session.sql(f"SELECT COALESCE(DRIFT_POLICY, ''SKIP_BROKEN'') AS P FROM {FRAMEWORK_PATH}.DQ_DATASET WHERE DATASET_ID = ?",
+                                           params=[int(P_DATASET_ID)]).collect()[0]["P"]).upper()
+        except Exception:
+            pass
+        try:
+            session.sql(f"""
+                MERGE INTO {FRAMEWORK_PATH}.DQ_SCHEMA_DRIFT_LOG t
+                USING (SELECT ?::NUMBER AS DATASET_ID, ?::NUMBER AS RUN_ID) s
+                ON t.DATASET_ID = s.DATASET_ID AND t.STATUS = ''OPEN'' AND t.CHANGE_TYPE = ''CHECK_FAILED''
+                WHEN MATCHED THEN UPDATE SET LAST_SEEN_AT = CURRENT_TIMESTAMP(), SEEN_COUNT = t.SEEN_COUNT + 1, LAST_RUN_ID = s.RUN_ID
+                WHEN NOT MATCHED THEN INSERT (DATASET_ID, CHANGE_TYPE, SEVERITY, FIRST_RUN_ID, LAST_RUN_ID, CHECK_SOURCE)
+                    VALUES (s.DATASET_ID, ''CHECK_FAILED'', ''BREAKING'', s.RUN_ID, s.RUN_ID, ''RUN'')
+            """, params=[int(P_DATASET_ID), int(run_id)]).collect()
+        except Exception:
+            pass
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Drift check failed (policy {drift_policy}): {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
+    # V1.9.1: a failed check is not proof that the schema is fine. Only WARN runs the rules anyway.
+    if drift_status == "CHECK_FAILED" and drift_policy != "WARN":
+        drift_blocked = True
+        drift_skip_ids = set(int(x) for x in rules_df["RULE_CONFIG_ID"])
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Schema check failed: run blocked (policy {drift_policy}; set WARN to run rules when the check fails)", step_start_time, datetime.datetime.now(), "WARNING", None))
     drift_summary = {"status": drift_status, "policy": drift_policy, "blocked": drift_blocked,
-                     "skipped_rule_ids": sorted(drift_skip_ids),
+                     "skipped_rule_ids": sorted(drift_skip_ids), "check_error": drift.get("error"),
                      "changes": [{k: c.get(k) for k in ("change_type", "column_name", "new_column_name", "old_type",
                                                          "new_type", "severity", "affected_rule_ids", "affects")}
                                  for c in (drift.get("changes") or [])]}
@@ -10437,9 +11721,12 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     # uniqueness defaults to the full table because a new row can duplicate an older one.
     ALWAYS_FULL = {"expect_table_row_count_to_equal_other_table", "expect_table_row_count_to_equal_source_file",
                    "unexpected_rows_expectation"}
-    DEFAULT_FULL = {"expect_column_values_to_be_unique", "expect_compound_columns_to_be_unique"}
+    # V1.9.2: uniqueness defaults to NEW_VS_ALL - keys of the window rows are counted across the whole table, so a new
+    # row duplicating an old one is caught without re-reporting old-only duplicates (full runs still report those).
+    UNIQUENESS = {"expect_column_values_to_be_unique", "expect_compound_columns_to_be_unique"}
 
     def _rule_scope(rule):
+        """FULL | INCREMENTAL | NEW_VS_ALL (uniqueness only; counts and tagging are those of an incremental rule)."""
         if run_mode != "INCREMENTAL":
             return "FULL"
         vname = _txt(rule["VALIDATION_NAME"]).lower()
@@ -10447,10 +11734,12 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         scope = _txt(rule["INCR_SCOPE"]).upper() or "DEFAULT"
         if vname in ALWAYS_FULL or level == "SCHEMA":
             return "FULL"
+        if scope == "NEW_VS_ALL":
+            return "NEW_VS_ALL" if vname in UNIQUENESS else "INCREMENTAL"
         if scope in ("INCREMENTAL", "FULL"):
             return scope
-        if vname in DEFAULT_FULL:
-            return "FULL"
+        if vname in UNIQUENESS:
+            return "NEW_VS_ALL"
         return "INCREMENTAL" if level == "ROW" else "FULL"
 
     rule_configs = []
@@ -10470,12 +11759,13 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                     continue
             rule_scope = _rule_scope(rule)
             rule_entry = {
-                "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": rule_scope
+                "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": "INCREMENTAL" if rule_scope == "NEW_VS_ALL" else rule_scope,
+                "UNIQ_SCOPE": rule_scope
             }
             if int(rule["RULE_CONFIG_ID"]) in drift_skip_ids:
                 drift_skipped.append(rule_entry)
                 continue
-            if rule_scope == "INCREMENTAL":
+            if rule_scope in ("INCREMENTAL", "NEW_VS_ALL"):
                 if rows_in_window == 0:
                     # Nothing new to check: recorded as a NO_NEW_ROWS result instead of calling the handler
                     skipped_rules.append(rule_entry)
@@ -10531,7 +11821,9 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         step_end_time = datetime.datetime.now()
         
         if drift_blocked:
-            log_message = f"Run blocked by schema drift (policy BLOCK): {len(drift_skipped)} rule(s) not run."
+            log_message = (f"Run blocked: schema check failed (policy {drift_policy}): {len(drift_skipped)} rule(s) not run."
+                           if drift_status == "CHECK_FAILED" else
+                           f"Run blocked by schema drift (policy BLOCK): {len(drift_skipped)} rule(s) not run.")
             log_status = "SCHEMA_DRIFT"
             error_message = None
         elif not rule_configs and error_count == 0:
@@ -10596,7 +11888,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                 f"SELECT ?, ?, ?, TRY_TO_NUMBER(?), ?, CURRENT_TIMESTAMP(), ?, ?, NULL, ?, PARSE_JSON(?), ?, ''SCHEMA_DRIFT''",
                 params=[int(run_id), int(rc["DATASET_ID"]), _rid, str(rc["EXPECTATION_ID"]), rc["RUN_NAME"],
                         rc["DATASET_NAME"], rc["EXPECTATION_NAME"], rc["DIMENSION"],
-                        json.dumps({"schema_drift": _why, "policy": drift_policy}), rc.get("RUN_MODE")]).collect()
+                        json.dumps({"schema_drift": _why, "policy": drift_policy, "check_error": drift_summary.get("check_error")}), rc.get("RUN_MODE")]).collect()
         if incr_ids or full_ids or skipped_rules or drift_skipped:
             master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagged {len(incr_ids)} incremental, {len(full_ids)} full, {len(skipped_rules)} no-new-rows and {len(drift_skipped)} schema-drift result(s)", step_start_time, datetime.datetime.now(), "COMPLETED", None))
     except Exception as e:
@@ -10811,7 +12103,817 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         return int(config["SUCCESS_CODE"])
 ';
 *
-—”ùŸ f21c3609882f261528159625335ac57b
+“˛ùŸ 1ad79acd46d1833863e5d1186d537ccf
+Û~
+#ddl_dml/V1.4.0__scheduled_tasks.sqlü~-- Scheduled task infrastructure: metadata-driven Snowflake Tasks for automated DQ execution
+-- Co-authored with CoCo
+
+USE DATABASE {{framework_db}};
+USE SCHEMA {{framework_schema}};
+
+-- ============================================================================
+-- SCHEDULE CONFIGURATION TABLE
+-- Stores desired schedules; a stored procedure reconciles these into actual
+-- Snowflake Tasks (CREATE/ALTER/DROP).
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS DQ_SCHEDULE_CONFIG (
+    SCHEDULE_ID         NUMBER(38, 0) NOT NULL AUTOINCREMENT START 1 INCREMENT 1,
+    SCHEDULE_NAME       VARCHAR(255) NOT NULL,
+    SCHEDULE_TYPE       VARCHAR(20) NOT NULL,   -- 'DATASET' or 'PROJECT'
+    TARGET_ID           NUMBER(38, 0) NOT NULL, -- DATASET_ID or PROJECT_ID
+    CRON_EXPRESSION     VARCHAR(100) NOT NULL,  -- 5-field cron (e.g., '0 6 * * *')
+    TIMEZONE            VARCHAR(100) DEFAULT 'UTC',
+    WAREHOUSE           VARCHAR(255) DEFAULT 'DQ_EXECUTION_WH',
+    PARALLEL_JOBS       NUMBER(38, 0) DEFAULT 2,  -- for PROJECT schedules
+    IS_ACTIVE           BOOLEAN DEFAULT TRUE,
+    TASK_NAME           VARCHAR(255),           -- auto-populated by reconcile proc
+    LAST_RECONCILED_AT  TIMESTAMP_NTZ(9),
+    CREATED_BY          VARCHAR(255) DEFAULT CURRENT_USER(),
+    CREATED_AT          TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    UPDATED_AT          TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    CONSTRAINT PK_DQ_SCHEDULE_CONFIG PRIMARY KEY (SCHEDULE_ID),
+    CONSTRAINT CHK_SCHEDULE_TYPE CHECK (SCHEDULE_TYPE IN ('DATASET', 'PROJECT'))
+);
+
+-- Schedule execution log ‚Äî tracks each scheduled run outcome
+CREATE TABLE IF NOT EXISTS DQ_SCHEDULE_RUN_LOG (
+    SCHEDULE_RUN_ID     NUMBER(38, 0) NOT NULL AUTOINCREMENT START 1 INCREMENT 1,
+    SCHEDULE_ID         NUMBER(38, 0) NOT NULL,
+    TASK_NAME           VARCHAR(255),
+    RUN_STATUS          VARCHAR(50),   -- SUCCESS, FAILURE, ERROR
+    RESULT_CODE         NUMBER(38, 0),
+    RUN_STARTED_AT      TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    RUN_COMPLETED_AT    TIMESTAMP_NTZ(9),
+    ERROR_MESSAGE       VARCHAR(16777216),
+    BATCH_ID            NUMBER(38, 0),
+    CONSTRAINT PK_DQ_SCHEDULE_RUN_LOG PRIMARY KEY (SCHEDULE_RUN_ID)
+);
+
+-- ============================================================================
+-- STORED PROCEDURE: SP_DQ_SCHEDULED_RUN_WRAPPER
+-- Wrapper called by tasks. Executes the DQ run and logs the outcome to
+-- DQ_SCHEDULE_RUN_LOG for observability.
+-- ============================================================================
+
+CREATE OR REPLACE PROCEDURE SP_DQ_SCHEDULED_RUN_WRAPPER(
+    "P_SCHEDULE_ID" NUMBER(38, 0),
+    "P_SCHEDULE_TYPE" VARCHAR,
+    "P_TARGET_ID" NUMBER(38, 0),
+    "P_PARALLEL_JOBS" NUMBER(38, 0) DEFAULT 2
+)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python==*')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS $$
+import json
+import datetime
+
+
+def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
+    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
+
+    _cfg = session.sql(
+        f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME, SUCCESS_CODE, FAILED_CODE, EXECUTION_ERROR "
+        f"FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1"
+    ).collect()[0]
+    fw = f"{_cfg['DQ_DB_NAME']}.{_cfg['DQ_SCHEMA_NAME']}"
+    success_code = int(_cfg["SUCCESS_CODE"])
+
+    started = datetime.datetime.now()
+    result_code = None
+    run_status = None
+    error_msg = None
+    batch_id = None
+    project_drift = 0   # datasets of a project run that returned 409 (rules skipped / blocked by drift)
+
+    try:
+        if P_SCHEDULE_TYPE == "PROJECT":
+            result = session.call(f"{fw}.EXECUTE_DQ_RULES_PROJECT", int(P_TARGET_ID), int(P_PARALLEL_JOBS))
+            if isinstance(result, str):
+                result = json.loads(result)
+            run_status = result.get("status", "UNKNOWN")
+            result_code = result.get("overall_code")
+            project_drift = int(result.get("schema_drift") or 0)
+            if project_drift and run_status != "ERROR":
+                run_status = "SCHEMA_DRIFT"
+            batch_id = result.get("batch_id")
+        else:
+            result_code = int(session.call(f"{fw}.EXECUTE_DQ_RULES_MASTER", int(P_TARGET_ID)))
+            run_status = ("SUCCESS" if result_code == success_code
+                          else "SCHEMA_DRIFT" if result_code == 409 else "FAILURE")
+    except Exception as e:
+        run_status = "ERROR"
+        error_msg = str(e)[:2000]
+
+    completed = datetime.datetime.now()
+
+    # Schema drift alert (V1.9.0, de-duplicated in V1.9.1): email BREAKING / CHECK_FAILED changes found by the
+    # dataset runs of this schedule that were never emailed (DQ_SCHEMA_DRIFT_LOG.ALERTED_AT, shared with the daily
+    # scan). A drift that stays open is reported once, not on every run. ALERTED_AT is set only when the email is sent.
+    # SP_SEND_DQ_ALERT is a no-op unless DQ_ALERT_CONFIG has SCHEMA_DRIFT enabled.
+    try:
+        if P_SCHEDULE_TYPE == "PROJECT" and batch_id is not None:
+            where, wparams = "l.BATCH_ID = ?", [batch_id]
+        else:
+            where, wparams = ("l.DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM " + fw +
+                              ".DQ_DATASET_RUN_LOG WHERE DATASET_ID = ?)"), [int(P_TARGET_ID)]
+        drift_rows = session.sql(
+            f"SELECT l.DATASET_ID, d.DATASET_NAME, l.DATASET_RUN_ID, l.RUN_STATUS, l.DRIFT_STATUS, l.DRIFT_SUMMARY "
+            f"FROM {fw}.DQ_DATASET_RUN_LOG l LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
+            f"WHERE {where} AND l.DRIFT_STATUS IN ('BREAKING', 'CHECK_FAILED')", params=wparams).collect()
+        if drift_rows:
+            ds_ids = [int(r["DATASET_ID"]) for r in drift_rows]
+            unalerted = session.sql(
+                f"SELECT DRIFT_ID, DATASET_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME FROM {fw}.DQ_SCHEMA_DRIFT_LOG "
+                f"WHERE STATUS = 'OPEN' AND SEVERITY = 'BREAKING' AND ALERTED_AT IS NULL "
+                f"AND ARRAY_CONTAINS(DATASET_ID::VARIANT, PARSE_JSON(?)::ARRAY) ORDER BY DATASET_ID, DRIFT_ID",
+                params=[json.dumps(ds_ids)]).collect()
+            lines = []
+            for r in drift_rows:
+                new = [c for c in unalerted if int(c["DATASET_ID"]) == int(r["DATASET_ID"])]
+                if not new:
+                    continue
+                info = json.loads(r["DRIFT_SUMMARY"]) if r["DRIFT_SUMMARY"] else {}
+                changes = "; ".join(
+                    f"{c['CHANGE_TYPE']} {c['COLUMN_NAME'] or ''}".strip()
+                    + (f" -> {c['NEW_COLUMN_NAME']}" if c["NEW_COLUMN_NAME"] else "") for c in new)
+                if r["DRIFT_STATUS"] == "CHECK_FAILED" and info.get("check_error"):
+                    changes += f" ({str(info.get('check_error'))[:200]})"
+                lines.append(f"- {r['DATASET_NAME']} (dataset {r['DATASET_ID']}, run {r['DATASET_RUN_ID']}, "
+                             f"{r['RUN_STATUS']}, policy {info.get('policy')}): {changes}; "
+                             f"rules skipped: {info.get('skipped_rule_ids') or 'none'}")
+            if lines:
+                sent = session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
+                                    f"DQ schema drift in scheduled run (schedule {int(P_SCHEDULE_ID)})",
+                                    "Breaking schema changes were found when the scheduled DQ run started:\n\n"
+                                    + "\n".join(lines)
+                                    + "\n\nLater runs skip the same rules until the change is accepted; "
+                                      "they are not emailed again.\n"
+                                      "Review and accept them on the DQ app's Datasets > Schema page.")
+                if sent == "SENT":
+                    session.sql(f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET ALERTED_AT = CURRENT_TIMESTAMP() "
+                                f"WHERE ARRAY_CONTAINS(DRIFT_ID::VARIANT, PARSE_JSON(?)::ARRAY)",
+                                params=[json.dumps([int(c["DRIFT_ID"]) for c in unalerted])]).collect()
+    except Exception:
+        pass
+
+    # Log the run
+    try:
+        task_name = f"TASK_DQ_SCHEDULE_{int(P_SCHEDULE_ID)}"
+        session.sql(
+            f"INSERT INTO {fw}.DQ_SCHEDULE_RUN_LOG "
+            f"(SCHEDULE_ID, TASK_NAME, RUN_STATUS, RESULT_CODE, "
+            f" RUN_STARTED_AT, RUN_COMPLETED_AT, ERROR_MESSAGE, BATCH_ID) "
+            f"VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params=[int(P_SCHEDULE_ID), task_name, run_status, result_code,
+                    started, completed, error_msg, batch_id]
+        ).collect()
+    except Exception:
+        pass
+
+    # V1.9.1: fail the task (after logging) when the run errored or hit schema drift, so Snowflake task history and
+    # task monitoring show it. Rule failures (FAILURE) keep the task green; they are DQ results, not job problems.
+    # Schedule tasks are created with SUSPEND_TASK_AFTER_NUM_FAILURES = 0, so this never suspends a schedule.
+    # WARN-policy drift runs every rule, so it is emailed but does not fail the task.
+    if run_status in ("ERROR", "SCHEMA_DRIFT") or project_drift:
+        raise Exception(
+            f"DQ schedule {int(P_SCHEDULE_ID)} ({P_SCHEDULE_TYPE} {int(P_TARGET_ID)}): "
+            + ("schema drift - rules skipped or run blocked; see Datasets > Schema"
+               if run_status != "ERROR" else f"execution error: {error_msg}")
+            + f" (result code {result_code}, batch {batch_id})")
+
+    return {
+        "schedule_id": int(P_SCHEDULE_ID),
+        "schedule_type": P_SCHEDULE_TYPE,
+        "target_id": int(P_TARGET_ID),
+        "run_status": run_status,
+        "result_code": result_code,
+        "batch_id": batch_id,
+        "duration_seconds": (completed - started).total_seconds(),
+        "error": error_msg,
+    }
+$$;
+
+-- ============================================================================
+-- STORED PROCEDURE: SP_MANAGE_DQ_SCHEDULES
+-- Reads DQ_SCHEDULE_CONFIG and reconciles Snowflake Tasks accordingly.
+-- - Active configs ‚Üí CREATE OR REPLACE TASK (resumed); tasks call
+--   SP_DQ_SCHEDULED_RUN_WRAPPER so every run is logged to DQ_SCHEDULE_RUN_LOG
+-- - Inactive configs ‚Üí suspend the task
+-- - Deleted configs (task exists but no config row) ‚Üí DROP TASK
+-- ============================================================================
+
+CREATE OR REPLACE PROCEDURE SP_MANAGE_DQ_SCHEDULES()
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python==*')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS $$
+import json
+import datetime
+
+
+def main(session):
+    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
+
+    _cfg = session.sql(
+        f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME "
+        f"FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1"
+    ).collect()[0]
+    fw = f"{_cfg['DQ_DB_NAME']}.{_cfg['DQ_SCHEMA_NAME']}"
+
+    results = {"created": [], "updated": [], "suspended": [], "dropped": [], "errors": []}
+
+    schedules = session.sql(
+        f"SELECT SCHEDULE_ID, SCHEDULE_NAME, SCHEDULE_TYPE, TARGET_ID, "
+        f"CRON_EXPRESSION, TIMEZONE, WAREHOUSE, PARALLEL_JOBS, IS_ACTIVE, TASK_NAME "
+        f"FROM {fw}.DQ_SCHEDULE_CONFIG ORDER BY SCHEDULE_ID"
+    ).collect()
+
+    managed_tasks = set()
+
+    for row in schedules:
+        schedule_id = int(row["SCHEDULE_ID"])
+        schedule_name = row["SCHEDULE_NAME"]
+        schedule_type = row["SCHEDULE_TYPE"]
+        target_id = int(row["TARGET_ID"])
+        cron_expr = row["CRON_EXPRESSION"]
+        timezone = row["TIMEZONE"] or "UTC"
+        warehouse = row["WAREHOUSE"] or "DQ_EXECUTION_WH"
+        parallel_jobs = int(row["PARALLEL_JOBS"]) if row["PARALLEL_JOBS"] else 2
+        is_active = row["IS_ACTIVE"]
+        existing_task = row["TASK_NAME"]
+
+        task_name = f"TASK_DQ_SCHEDULE_{schedule_id}"
+        fq_task = f"{fw}.{task_name}"
+        managed_tasks.add(task_name)
+
+        try:
+            if is_active:
+                # Use the wrapper proc for logging
+                call_stmt = (
+                    f"CALL {fw}.SP_DQ_SCHEDULED_RUN_WRAPPER("
+                    f"{schedule_id}, '{schedule_type}', {target_id}, {parallel_jobs})"
+                )
+
+                create_sql = (
+                    f"CREATE OR REPLACE TASK {fq_task}\n"
+                    f"  WAREHOUSE = {warehouse}\n"
+                    f"  SCHEDULE = 'USING CRON {cron_expr} {timezone}'\n"
+                    # V1.9.1: the wrapper fails the task on drift / errors; never auto-suspend the schedule for it
+                    f"  SUSPEND_TASK_AFTER_NUM_FAILURES = 0\n"
+                    f"  QUERY_TAG = '{{\"app\":\"DQ_FRAMEWORK\",\"component\":\"SCHEDULE\",\"schedule\":\"{''.join(ch for ch in schedule_name if ch.isalnum() or ch in '_- ')}\"}}'\n"
+                    f"  COMMENT = 'DQ Schedule: {schedule_name} ({schedule_type} ID={target_id})'\n"
+                    f"AS\n"
+                    f"  {call_stmt}"
+                )
+                session.sql(create_sql).collect()
+                session.sql(f"ALTER TASK {fq_task} RESUME").collect()
+
+                action = "updated" if existing_task else "created"
+                results[action].append({"schedule_id": schedule_id, "task": task_name})
+            else:
+                if existing_task:
+                    try:
+                        session.sql(f"ALTER TASK {fq_task} SUSPEND").collect()
+                        results["suspended"].append({"schedule_id": schedule_id, "task": task_name})
+                    except Exception:
+                        pass
+
+            session.sql(
+                f"UPDATE {fw}.DQ_SCHEDULE_CONFIG "
+                f"SET TASK_NAME = '{task_name}', LAST_RECONCILED_AT = CURRENT_TIMESTAMP(), "
+                f"    UPDATED_AT = CURRENT_TIMESTAMP() "
+                f"WHERE SCHEDULE_ID = {schedule_id}"
+            ).collect()
+
+        except Exception as e:
+            results["errors"].append({
+                "schedule_id": schedule_id,
+                "task": task_name,
+                "error": str(e)[:500]
+            })
+
+    # Drop orphaned tasks
+    try:
+        existing_tasks = session.sql(f"SHOW TASKS IN SCHEMA {fw}").collect()
+        for t in existing_tasks:
+            t_name = t["name"]
+            if t_name.startswith("TASK_DQ_SCHEDULE_") and t_name not in managed_tasks:
+                try:
+                    session.sql(f"DROP TASK IF EXISTS {fw}.{t_name}").collect()
+                    results["dropped"].append({"task": t_name})
+                except Exception as e:
+                    results["errors"].append({"task": t_name, "error": str(e)[:300]})
+    except Exception as e:
+        results["errors"].append({"step": "orphan_cleanup", "error": str(e)[:300]})
+
+    results["reconciled_at"] = datetime.datetime.now().isoformat()
+    results["total_schedules"] = len(schedules)
+    return results
+$$;
+
+-- ============================================================================
+-- RBAC: Grant task management privileges
+-- ============================================================================
+
+-- (obsolete since single owner role) GRANT CREATE TASK ON SCHEMA {{framework_db}}.{{framework_schema}} TO ROLE DQ_DEVELOPER;
+-- (obsolete since single owner role) GRANT CREATE TASK ON SCHEMA {{framework_db}}.{{framework_schema}} TO ROLE DQ_APP_OWNER;
+
+-- GRANT CREATE TASK ON SCHEMA DQ_FRAMEWORK.METADATA TO ROLE DQ_DEVELOPER;
+-- GRANT CREATE TASK ON SCHEMA  DQ_FRAMEWORK.METADATA TO ROLE DQ_APP_OWNER;
+-- EXECUTE TASK is an account-level privilege, so it is granted by ACCOUNTADMIN in
+-- infra/V0.0.0__platform_setup.sql (this file runs as the schema owner DWHBI_DEVELOPER).
+
+-- ============================================================================
+-- NOTE: After deploying this migration, call SP_MANAGE_DQ_SCHEDULES() to
+-- reconcile any existing rows in DQ_SCHEDULE_CONFIG into live Snowflake Tasks.
+-- Tasks are automatically managed ‚Äî insert/update/delete rows in
+-- DQ_SCHEDULE_CONFIG then call SP_MANAGE_DQ_SCHEDULES() to apply changes.
+-- ============================================================================
+*
+˙ÙùŸ fb22a99e2c2e500f791e21cf1357d690
+Á¡
+!procedures/R__sp_schema_drift.sqlî¡-- Schema drift procedures (V1.9.0)
+--   SP_CHECK_SCHEMA_DRIFT(dataset_id, persist, source, run_id)  live columns vs baseline + impact on active rules
+--   SP_ACCEPT_SCHEMA_BASELINE(dataset_id, column_map, source)   live schema becomes the baseline; optional rule fix-up
+--   SP_SEND_DQ_ALERT(alert_type, subject, body)                 email via DQ_ALERT_CONFIG; never raises
+--   SP_SCHEMA_DRIFT_SCAN()                                      checks every dataset with active rules, emails new drift
+-- Co-authored with CoCo
+USE DATABASE {{framework_db}};
+USE SCHEMA {{framework_schema}};
+
+CREATE OR REPLACE PROCEDURE SP_CHECK_SCHEMA_DRIFT("P_DATASET_ID" NUMBER(38, 0), "P_PERSIST" BOOLEAN DEFAULT FALSE,
+                                                  "P_SOURCE" VARCHAR DEFAULT 'PREFLIGHT', "P_RUN_ID" NUMBER(38, 0) DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS $$
+import datetime
+import json
+
+# Rule-argument keys that hold column names (values may be a string, a comma list or a JSON list)
+COLUMN_KEY_HINTS = ("column", "partition_key", "business_key", "key_column", "date_col", "timestamp_col")
+
+
+def q(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _names(value):
+    if value is None:
+        return []
+    if isinstance(value, list):
+        out = []
+        for v in value:
+            out += _names(v)
+        return out
+    if isinstance(value, str):
+        return [p.strip().strip('"') for p in value.split(",") if p.strip()]
+    return []
+
+
+def rule_columns(rule):
+    cols = set(c.upper() for c in _names(rule["COLUMN_NAME"]))
+    kw = rule["KWARGS"]
+    try:
+        kw = json.loads(kw) if isinstance(kw, str) else (kw or {})
+    except Exception:
+        kw = {}
+    if isinstance(kw, dict):
+        for k, v in kw.items():
+            if any(h in str(k).lower() for h in COLUMN_KEY_HINTS):
+                cols.update(c.upper() for c in _names(v))
+    return cols
+
+
+def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=None):
+    """Unexpected errors return CHECK_FAILED (and are logged as an OPEN CHECK_FAILED change when persisting),
+    so the caller can apply its policy instead of treating a broken check as no drift (V1.9.1)."""
+    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
+    try:
+        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
+        fw = f"{q(_cfg['DQ_DB_NAME'])}.{q(_cfg['DQ_SCHEMA_NAME'])}"
+    except Exception:
+        fw = _DEFAULT_FQN
+    ds_id = int(P_DATASET_ID)
+    try:
+        return _check(session, fw, ds_id, P_PERSIST, P_SOURCE, P_RUN_ID)
+    except Exception as e:
+        err = str(e).splitlines()[0][:300] if str(e) else type(e).__name__
+        policy = "SKIP_BROKEN"
+        try:
+            policy = str(session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P FROM {fw}.DQ_DATASET "
+                                     f"WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]["P"]).upper()
+        except Exception:
+            pass
+        change = {"change_type": "CHECK_FAILED", "column_name": None, "severity": "BREAKING",
+                  "affected_rule_ids": [], "affects": ["CHECK"], "detail": err}
+        if P_PERSIST:
+            try:
+                _persist(session, fw, ds_id, [change], P_SOURCE, P_RUN_ID, resolve_missing=False)
+            except Exception:
+                pass
+        return {"dataset_id": ds_id, "status": "CHECK_FAILED", "policy": policy, "error": err,
+                "checked_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "changes": [change], "broken_rule_ids": [], "live_columns": []}
+
+
+def _check(session, fw, ds_id, P_PERSIST, P_SOURCE, P_RUN_ID):
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+
+    ds_rows = session.sql(
+        f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, CUSTOM_SQL, PRIMARY_KEY_COLUMNS, "
+        f"INCR_DATE_COLUMN_1, COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS DRIFT_POLICY, "
+        f"COALESCE(AUTO_ACCEPT_INFO_DRIFT, TRUE) AS AUTO_ACCEPT_INFO "
+        f"FROM {fw}.DQ_DATASET WHERE DATASET_ID = ?", params=[ds_id]).collect()
+    if not ds_rows:
+        raise ValueError("dataset not found")
+    ds = ds_rows[0].as_dict()
+    policy = str(ds["DRIFT_POLICY"]).upper()
+    src = (f"({ds['CUSTOM_SQL']}) AS dq_src" if str(ds["DATASET_TYPE"]).upper() == "QUERY"
+           else f"{q(ds['DATABASE_NAME'])}.{q(ds['SCHEMA_NAME'])}.{q(ds['TABLE_NAME'])}")
+
+    rules = [r.as_dict() for r in session.sql(
+        f"SELECT RULE_CONFIG_ID, COLUMN_NAME, KWARGS FROM {fw}.DQ_RULE_CONFIG "
+        f"WHERE DATASET_ID = ? AND IS_ACTIVE = TRUE", params=[ds_id]).collect()]
+    all_rule_ids = sorted(int(r["RULE_CONFIG_ID"]) for r in rules)
+    rule_cols = {int(r["RULE_CONFIG_ID"]): rule_columns(r) for r in rules}
+    try:
+        pk_cols = set(c.upper() for c in _names(json.loads(ds["PRIMARY_KEY_COLUMNS"] or "{}").get("primary_key")))
+    except Exception:
+        pk_cols = set()
+    incr_col = (ds["INCR_DATE_COLUMN_1"] or "").upper()
+
+    # Live columns: describe a zero-row query, which works for tables, views and QUERY datasets alike
+    try:
+        job = session.sql(f"SELECT * FROM {src} LIMIT 0").collect_nowait()
+        job.result()
+        live = [(r["name"], r["type"]) for r in session.sql(f"DESCRIBE RESULT '{job.query_id}'").collect()]
+    except Exception as e:
+        result = {"dataset_id": ds_id, "status": "BREAKING", "policy": policy, "checked_at": now,
+                  "changes": [{"change_type": "SOURCE_MISSING", "column_name": None, "severity": "BREAKING",
+                               "affected_rule_ids": all_rule_ids, "affects": ["SOURCE"],
+                               "detail": str(e).splitlines()[0][:300]}],
+                  "broken_rule_ids": all_rule_ids, "live_columns": []}
+        if P_PERSIST:
+            _persist(session, fw, ds_id, result["changes"], P_SOURCE, P_RUN_ID)
+        return result
+    live_cols = [{"name": n, "type": t, "position": i + 1} for i, (n, t) in enumerate(live)]
+
+    base = [r.as_dict() for r in session.sql(
+        f"SELECT COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION FROM {fw}.DQ_DATASET_SCHEMA_BASELINE "
+        f"WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION", params=[ds_id]).collect()]
+    if not base:
+        _write_baseline(session, fw, ds_id, live_cols, "AUTO")
+        if P_PERSIST:
+            _persist(session, fw, ds_id, [], P_SOURCE, P_RUN_ID)   # closes an OPEN CHECK_FAILED, if any
+        return {"dataset_id": ds_id, "status": "BASELINE_CREATED", "policy": policy, "checked_at": now,
+                "changes": [], "broken_rule_ids": [], "live_columns": live_cols}
+
+    base_map = {b["COLUMN_NAME"]: b for b in base}
+    live_map = {c["name"]: c for c in live_cols}
+    dropped = [b for b in base if b["COLUMN_NAME"] not in live_map]
+    added = [c for c in live_cols if c["name"] not in base_map]
+    changes = []
+
+    # Likely rename: a dropped and an added column at the same position with the same type
+    for d in list(dropped):
+        match = next((a for a in added if a["position"] == d["ORDINAL_POSITION"]
+                      and str(a["type"]).upper() == str(d["DATA_TYPE"]).upper()), None)
+        if match:
+            dropped.remove(d)
+            added.remove(match)
+            changes.append({"change_type": "RENAMED", "column_name": d["COLUMN_NAME"], "new_column_name": match["name"],
+                            "old_type": d["DATA_TYPE"], "new_type": match["type"],
+                            "old_position": d["ORDINAL_POSITION"], "new_position": match["position"]})
+    for d in dropped:
+        changes.append({"change_type": "DROPPED", "column_name": d["COLUMN_NAME"], "old_type": d["DATA_TYPE"],
+                        "old_position": d["ORDINAL_POSITION"]})
+    for a in added:
+        changes.append({"change_type": "ADDED", "column_name": a["name"], "new_type": a["type"],
+                        "new_position": a["position"]})
+    for b in base:
+        c = live_map.get(b["COLUMN_NAME"])
+        if c and str(c["type"]).upper() != str(b["DATA_TYPE"]).upper():
+            changes.append({"change_type": "TYPE_CHANGED", "column_name": b["COLUMN_NAME"], "old_type": b["DATA_TYPE"],
+                            "new_type": c["type"], "old_position": b["ORDINAL_POSITION"], "new_position": c["position"]})
+    common_base = [b["COLUMN_NAME"] for b in base if b["COLUMN_NAME"] in live_map]
+    common_live = [c["name"] for c in live_cols if c["name"] in base_map]
+    if common_base != common_live:
+        changes.append({"change_type": "REORDERED", "column_name": None,
+                        "detail": "Column order changed: " + ", ".join(common_live[:50])})
+
+    # Impact and severity
+    broken = set()
+    for ch in changes:
+        col = (ch.get("column_name") or "").upper()
+        ch["affected_rule_ids"], ch["affects"] = [], []
+        if ch["change_type"] in ("DROPPED", "RENAMED", "TYPE_CHANGED") and col:
+            ch["affected_rule_ids"] = sorted(rid for rid, cols in rule_cols.items() if col in cols)
+            if col in pk_cols:
+                ch["affects"].append("PRIMARY_KEY")
+            if col == incr_col:
+                ch["affects"].append("INCREMENTAL_COLUMN")
+        if ch["affected_rule_ids"] or ch["affects"]:
+            ch["severity"] = "BREAKING"
+            # A broken key or incremental column affects every rule; a broken rule column only its rules
+            broken.update(all_rule_ids if ch["affects"] else ch["affected_rule_ids"])
+        else:
+            ch["severity"] = "INFO"
+
+    status = ("BREAKING" if any(c["severity"] == "BREAKING" for c in changes)
+              else "INFO" if changes else "NO_DRIFT")
+    auto_accepted = False
+    if P_PERSIST:
+        _persist(session, fw, ds_id, changes, P_SOURCE, P_RUN_ID)
+        # INFO-only drift (V1.9.1): no rule depends on the change, so the live schema becomes the baseline and the
+        # changes are closed. Not done for previews, or when any change is BREAKING (it would hide that change).
+        if status == "INFO" and ds["AUTO_ACCEPT_INFO"]:
+            _write_baseline(session, fw, ds_id, live_cols, "AUTO_INFO")
+            session.sql(f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET STATUS = 'ACCEPTED', RESOLVED_BY = 'AUTO_INFO', "
+                        f"RESOLVED_AT = CURRENT_TIMESTAMP() WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND SEVERITY = 'INFO'",
+                        params=[ds_id]).collect()
+            auto_accepted = True
+    return {"dataset_id": ds_id, "status": status, "policy": policy, "checked_at": now, "changes": changes,
+            "broken_rule_ids": sorted(broken), "live_columns": live_cols, "auto_accepted": auto_accepted}
+
+
+def _write_baseline(session, fw, ds_id, live_cols, source):
+    session.sql(f"DELETE FROM {fw}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ?", params=[ds_id]).collect()
+    if live_cols:
+        session.sql(
+            f"INSERT INTO {fw}.DQ_DATASET_SCHEMA_BASELINE (DATASET_ID, COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION, BASELINE_SOURCE) "
+            f"SELECT ?, f.value:name::VARCHAR, f.value:type::VARCHAR, f.value:position::NUMBER, ? "
+            f"FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f",
+            params=[ds_id, source, json.dumps(live_cols)]).collect()
+
+
+def _persist(session, fw, ds_id, changes, source, run_id, resolve_missing=True):
+    """Upsert OPEN drift rows; OPEN rows whose change is no longer present become RESOLVED.
+    resolve_missing=False (failed check) only upserts: a failed check proves nothing about other open changes."""
+    log = f"{fw}.DQ_SCHEMA_DRIFT_LOG"
+    keys = []
+    for ch in changes:
+        key = [ch["change_type"], ch.get("column_name") or "", ch.get("new_column_name") or "", ch.get("new_type") or ""]
+        keys.append("|".join(key))
+        params = [ds_id] + key
+        existing = session.sql(
+            f"SELECT DRIFT_ID FROM {log} WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND CHANGE_TYPE = ? "
+            f"AND COALESCE(COLUMN_NAME, '') = ? AND COALESCE(NEW_COLUMN_NAME, '') = ? AND COALESCE(NEW_TYPE, '') = ?",
+            params=params).collect()
+        if existing:
+            session.sql(
+                f"UPDATE {log} SET LAST_SEEN_AT = CURRENT_TIMESTAMP(), SEEN_COUNT = SEEN_COUNT + 1, "
+                f"LAST_RUN_ID = COALESCE(TRY_TO_NUMBER(?), LAST_RUN_ID), SEVERITY = ?, "
+                f"AFFECTED_RULE_IDS = PARSE_JSON(?), AFFECTS = PARSE_JSON(?) WHERE DRIFT_ID = ?",
+                params=["" if run_id is None else str(run_id), ch["severity"], json.dumps(ch["affected_rule_ids"]),
+                        json.dumps(ch["affects"]), int(existing[0]["DRIFT_ID"])]).collect()
+        else:
+            session.sql(
+                f"INSERT INTO {log} (DATASET_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME, OLD_TYPE, NEW_TYPE, "
+                f"OLD_POSITION, NEW_POSITION, SEVERITY, AFFECTED_RULE_IDS, AFFECTS, FIRST_RUN_ID, LAST_RUN_ID, CHECK_SOURCE) "
+                f"SELECT ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), TRY_TO_NUMBER(?), TRY_TO_NUMBER(?), ?, "
+                f"PARSE_JSON(?), PARSE_JSON(?), TRY_TO_NUMBER(?), TRY_TO_NUMBER(?), ?",
+                params=[ds_id, ch["change_type"], key[1], key[2], ch.get("old_type"), key[3],
+                        str(ch.get("old_position") or ""), str(ch.get("new_position") or ""), ch["severity"],
+                        json.dumps(ch["affected_rule_ids"]), json.dumps(ch["affects"]),
+                        "" if run_id is None else str(run_id), "" if run_id is None else str(run_id), source]).collect()
+    if not resolve_missing:
+        return
+    session.sql(
+        f"UPDATE {log} SET STATUS = 'RESOLVED', RESOLVED_BY = CURRENT_USER(), RESOLVED_AT = CURRENT_TIMESTAMP() "
+        f"WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND NOT ARRAY_CONTAINS("
+        f"(CHANGE_TYPE || '|' || COALESCE(COLUMN_NAME, '') || '|' || COALESCE(NEW_COLUMN_NAME, '') || '|' || "
+        f"COALESCE(NEW_TYPE, ''))::VARIANT, PARSE_JSON(?)::ARRAY)",
+        params=[ds_id, json.dumps(keys)]).collect()
+$$;
+
+CREATE OR REPLACE PROCEDURE SP_ACCEPT_SCHEMA_BASELINE("P_DATASET_ID" NUMBER(38, 0), "P_COLUMN_MAP" VARCHAR DEFAULT NULL,
+                                                      "P_SOURCE" VARCHAR DEFAULT 'ACCEPTED')
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS $$
+import json
+
+
+def q(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _remap(value, cmap):
+    """Replace mapped column names in a rule value (string, comma list or list), case-insensitive."""
+    if isinstance(value, list):
+        return [_remap(v, cmap) for v in value]
+    if isinstance(value, str):
+        parts = value.split(",")
+        if not any(p.strip().strip('"').upper() in cmap for p in parts):
+            return value
+        return ",".join(cmap.get(p.strip().strip('"').upper(), p.strip()) for p in parts)
+    return value
+
+
+def main(session, P_DATASET_ID, P_COLUMN_MAP=None, P_SOURCE="ACCEPTED"):
+    """Make the live schema the baseline, close OPEN drift rows and optionally point rules at renamed columns.
+    P_COLUMN_MAP: JSON object {"OLD_COLUMN": "NEW_COLUMN", ...}."""
+    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
+    try:
+        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
+        fw = f"{q(_cfg['DQ_DB_NAME'])}.{q(_cfg['DQ_SCHEMA_NAME'])}"
+    except Exception:
+        fw = _DEFAULT_FQN
+    ds_id = int(P_DATASET_ID)
+    check = session.call(f"{fw}.SP_CHECK_SCHEMA_DRIFT", ds_id, False, "ACCEPT", None)
+    check = json.loads(check) if isinstance(check, str) else check
+    live = check.get("live_columns") or []
+    if not live:
+        return {"dataset_id": ds_id, "status": "FAILED", "error": "source columns could not be read"}
+
+    session.sql(f"DELETE FROM {fw}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ?", params=[ds_id]).collect()
+    session.sql(
+        f"INSERT INTO {fw}.DQ_DATASET_SCHEMA_BASELINE (DATASET_ID, COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION, BASELINE_SOURCE) "
+        f"SELECT ?, f.value:name::VARCHAR, f.value:type::VARCHAR, f.value:position::NUMBER, ? "
+        f"FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f", params=[ds_id, P_SOURCE, json.dumps(live)]).collect()
+    closed = session.sql(
+        f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET STATUS = 'ACCEPTED', RESOLVED_BY = CURRENT_USER(), "
+        f"RESOLVED_AT = CURRENT_TIMESTAMP() WHERE DATASET_ID = ? AND STATUS = 'OPEN'", params=[ds_id]).collect()
+
+    updated_rules = []
+    cmap = {}
+    if P_COLUMN_MAP:
+        try:
+            cmap = {str(k).strip().upper(): str(v).strip() for k, v in json.loads(P_COLUMN_MAP).items() if v}
+        except Exception as e:
+            return {"dataset_id": ds_id, "status": "BASELINE_ACCEPTED", "rules_updated": [],
+                    "warning": f"column map ignored: {e}"}
+    if cmap:
+        for r in session.sql(f"SELECT RULE_CONFIG_ID, COLUMN_NAME, KWARGS FROM {fw}.DQ_RULE_CONFIG WHERE DATASET_ID = ?",
+                             params=[ds_id]).collect():
+            col = _remap(r["COLUMN_NAME"], cmap) if r["COLUMN_NAME"] else r["COLUMN_NAME"]
+            try:
+                kw = json.loads(r["KWARGS"]) if r["KWARGS"] else None
+            except Exception:
+                kw = None
+            new_kw = ({k: (_remap(v, cmap) if "column" in k.lower() or "key" in k.lower() else v) for k, v in kw.items()}
+                      if isinstance(kw, dict) else kw)
+            if col != r["COLUMN_NAME"] or new_kw != kw:
+                session.sql(f"UPDATE {fw}.DQ_RULE_CONFIG SET COLUMN_NAME = ?, KWARGS = ? WHERE RULE_CONFIG_ID = ?",
+                            params=[col, json.dumps(new_kw) if new_kw is not None else r["KWARGS"],
+                                    int(r["RULE_CONFIG_ID"])]).collect()
+                updated_rules.append(int(r["RULE_CONFIG_ID"]))
+        ds = session.sql(f"SELECT PRIMARY_KEY_COLUMNS, INCR_DATE_COLUMN_1 FROM {fw}.DQ_DATASET WHERE DATASET_ID = ?",
+                         params=[ds_id]).collect()[0]
+        try:
+            pk = json.loads(ds["PRIMARY_KEY_COLUMNS"]) if ds["PRIMARY_KEY_COLUMNS"] else None
+        except Exception:
+            pk = None
+        new_pk = {**pk, "primary_key": _remap(pk.get("primary_key"), cmap)} if isinstance(pk, dict) else pk
+        incr = cmap.get((ds["INCR_DATE_COLUMN_1"] or "").upper(), ds["INCR_DATE_COLUMN_1"])
+        session.sql(f"UPDATE {fw}.DQ_DATASET SET PRIMARY_KEY_COLUMNS = ?, INCR_DATE_COLUMN_1 = ? WHERE DATASET_ID = ?",
+                    params=[json.dumps(new_pk) if new_pk is not None else ds["PRIMARY_KEY_COLUMNS"], incr, ds_id]).collect()
+    return {"dataset_id": ds_id, "status": "BASELINE_ACCEPTED", "columns": len(live),
+            "drift_rows_closed": int(closed[0][0]) if closed else 0, "rules_updated": updated_rules}
+$$;
+
+CREATE OR REPLACE PROCEDURE SP_SEND_DQ_ALERT("P_ALERT_TYPE" VARCHAR, "P_SUBJECT" VARCHAR, "P_BODY" VARCHAR)
+RETURNS VARCHAR
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS $$
+def main(session, P_ALERT_TYPE, P_SUBJECT, P_BODY):
+    """Email an alert if DQ_ALERT_CONFIG has it enabled. Returns SENT / DISABLED / FAILED: ...; never raises."""
+    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
+    try:
+        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
+        fw = f"\"{_cfg['DQ_DB_NAME']}\".\"{_cfg['DQ_SCHEMA_NAME']}\""
+    except Exception:
+        fw = _DEFAULT_FQN
+    try:
+        rows = session.sql(f"SELECT IS_ENABLED, NOTIFICATION_INTEGRATION, RECIPIENTS FROM {fw}.DQ_ALERT_CONFIG "
+                           f"WHERE ALERT_TYPE = ?", params=[P_ALERT_TYPE]).collect()
+        if not rows or not rows[0]["IS_ENABLED"] or not rows[0]["NOTIFICATION_INTEGRATION"] or not rows[0]["RECIPIENTS"]:
+            return "DISABLED"
+        session.sql("CALL SYSTEM$SEND_EMAIL(?, ?, ?, ?)",
+                    params=[rows[0]["NOTIFICATION_INTEGRATION"], rows[0]["RECIPIENTS"],
+                            (P_SUBJECT or "DQ alert")[:250], P_BODY or "-"]).collect()
+        return "SENT"
+    except Exception as e:
+        return "FAILED: " + str(e)[:300]
+$$;
+
+CREATE OR REPLACE PROCEDURE SP_SCHEMA_DRIFT_SCAN()
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'main'
+EXECUTE AS CALLER
+AS $$
+import json
+
+
+def _line(r):
+    text = f"- [{r['SEVERITY']}] {r['DATASET_NAME']} (dataset {r['DATASET_ID']}): {r['CHANGE_TYPE']} {r['COLUMN_NAME'] or ''}"
+    if r["NEW_COLUMN_NAME"]:
+        text += f" -> {r['NEW_COLUMN_NAME']}"
+    if r["CHANGE_TYPE"] == "TYPE_CHANGED":
+        text += f" ({r['OLD_TYPE']} -> {r['NEW_TYPE']})"
+    rules = json.loads(r["AFFECTED_RULE_IDS"]) if r["AFFECTED_RULE_IDS"] else []
+    if rules:
+        text += " | rules " + ", ".join(str(x) for x in rules)
+    return text
+
+
+def main(session):
+    """Check every dataset with active rules; email changes not emailed before (plus open BREAKING count)."""
+    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
+    try:
+        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
+        fw = f"\"{_cfg['DQ_DB_NAME']}\".\"{_cfg['DQ_SCHEMA_NAME']}\""
+    except Exception:
+        fw = _DEFAULT_FQN
+    datasets = session.sql(
+        f"SELECT d.DATASET_ID, d.DATASET_NAME FROM {fw}.DQ_DATASET d WHERE EXISTS (SELECT 1 FROM {fw}.DQ_RULE_CONFIG r "
+        f"WHERE r.DATASET_ID = d.DATASET_ID AND r.IS_ACTIVE = TRUE) ORDER BY d.DATASET_ID").collect()
+    summary = {"datasets_checked": 0, "breaking": [], "info": [], "baseline_created": [], "check_failed": [],
+               "errors": []}
+    for d in datasets:
+        try:
+            res = session.call(f"{fw}.SP_CHECK_SCHEMA_DRIFT", int(d["DATASET_ID"]), True, "SCAN", None)
+            res = json.loads(res) if isinstance(res, str) else res
+            summary["datasets_checked"] += 1
+            bucket = {"BREAKING": "breaking", "INFO": "info", "BASELINE_CREATED": "baseline_created",
+                      "CHECK_FAILED": "check_failed"}.get(res.get("status"))
+            if bucket:
+                summary[bucket].append(int(d["DATASET_ID"]))
+        except Exception as e:
+            summary["errors"].append({"dataset_id": int(d["DATASET_ID"]), "error": str(e)[:300]})
+
+    # Changes not emailed yet (V1.9.1: ALERTED_AT, shared with scheduled runs), incl. INFO changes auto-accepted
+    new_rows = session.sql(
+        f"SELECT d.DATASET_NAME, l.DRIFT_ID, l.DATASET_ID, l.CHANGE_TYPE, l.COLUMN_NAME, l.NEW_COLUMN_NAME, l.OLD_TYPE, "
+        f"l.NEW_TYPE, l.SEVERITY, l.AFFECTED_RULE_IDS, l.STATUS FROM {fw}.DQ_SCHEMA_DRIFT_LOG l "
+        f"LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
+        f"WHERE l.ALERTED_AT IS NULL AND (l.STATUS = 'OPEN' OR (l.STATUS = 'ACCEPTED' AND l.RESOLVED_BY = 'AUTO_INFO')) "
+        f"ORDER BY l.SEVERITY, l.DATASET_ID").collect()
+    open_breaking = session.sql(f"SELECT COUNT(*) AS C FROM {fw}.DQ_SCHEMA_DRIFT_LOG WHERE STATUS = 'OPEN' "
+                                f"AND SEVERITY = 'BREAKING'").collect()[0]["C"]
+    summary["new_changes"] = len(new_rows)
+    if new_rows:
+        lines = [_line(r) + (" (auto-accepted)" if r["STATUS"] == "ACCEPTED" else "") for r in new_rows]
+        body = ("New schema changes found by the daily DQ schema drift scan:\n\n" + "\n".join(lines) +
+                f"\n\nOpen BREAKING changes in total: {open_breaking}.\n"
+                "Review and accept them on the DQ app's Datasets > Schema page.")
+        summary["email"] = session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
+                                        f"DQ schema drift: {len(new_rows)} new change(s)", body)
+        # Only a sent email counts: DISABLED / FAILED changes are reported once alerts work
+        if summary["email"] == "SENT":
+            session.sql(f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET ALERTED_AT = CURRENT_TIMESTAMP() "
+                        f"WHERE ARRAY_CONTAINS(DRIFT_ID::VARIANT, PARSE_JSON(?)::ARRAY)",
+                        params=[json.dumps([int(r["DRIFT_ID"]) for r in new_rows])]).collect()
+    return summary
+$$;
+
+-- Daily drift scan, created suspended. Resume with: ALTER TASK TASK_DQ_SCHEMA_DRIFT_SCAN RESUME;
+CREATE TASK IF NOT EXISTS TASK_DQ_SCHEMA_DRIFT_SCAN
+    WAREHOUSE = DWHBI_DEVELOPER_WH
+    SCHEDULE = 'USING CRON 0 6 * * * UTC'
+    COMMENT = 'DQ framework: daily schema drift scan of all datasets with active rules (V1.9.0)'
+AS
+    CALL SP_SCHEMA_DRIFT_SCAN();
+*
+∂ÛùŸ 263299b356ba4f4ad1fac14070c854ea
+É
+)ddl_dml/V1.9.1__schema_drift_alerting.sql©-- Schema drift follow-up (V1.9.1): alert de-duplication and auto-accept of INFO-only drift. Additive and idempotent.
+--   DQ_SCHEMA_DRIFT_LOG.ALERTED_AT       set when a change was emailed; scheduled runs and the daily scan only email
+--                                        changes with ALERTED_AT NULL, so a persistent drift is reported once
+--   DQ_DATASET.AUTO_ACCEPT_INFO_DRIFT    NULL/TRUE = when a run or scan finds only INFO changes, the live schema becomes
+--                                        the baseline and the changes are closed as ACCEPTED by AUTO_INFO
+
+USE DATABASE {{framework_db}};
+USE SCHEMA {{framework_schema}};
+
+ALTER TABLE DQ_SCHEMA_DRIFT_LOG ADD COLUMN IF NOT EXISTS ALERTED_AT TIMESTAMP_NTZ(9);
+
+ALTER TABLE DQ_DATASET ADD COLUMN IF NOT EXISTS AUTO_ACCEPT_INFO_DRIFT BOOLEAN;
+*
+±ÚùŸ 7fdb1b8e249e5f3f6a89736622fcc240
 ∫∂
 CI.sqlÇ∂-- Complete initial Snowflake account setup: cost intelligence, warehouses, budgets, tagging, and RBAC for the DQ Framework
 -- Co-authored with CoCo
@@ -11240,7 +13342,7 @@ SHOW GRANTS TO ROLE DQ_APP_EARLY_ACCESS;
 --   ‚îî‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚î¥‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚î¥‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚î¥‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îò
 -- ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
 *
-‡œùŸ 387902aad692cf539bc6d3e22121774b
+õËùŸ b0ca8d9236778ee2538c26368adb76ad
 ø∂
 Misc/CI.sqlÇ∂-- Complete initial Snowflake account setup: cost intelligence, warehouses, budgets, tagging, and RBAC for the DQ Framework
 -- Co-authored with CoCo
@@ -11669,7 +13771,7 @@ SHOW GRANTS TO ROLE DQ_APP_EARLY_ACCESS;
 --   ‚îî‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚î¥‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚î¥‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚î¥‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îò
 -- ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
 *
-‡œùŸ fda88cbbb1d8d396bbdcacf61e2035ab
+õËùŸ bfe14013640f7620eb90e39a9ad1af3e
 Ól
 Misc/customer_scd2.sqlßl-- Incremental SCD2 recon demo: table setup, initial load, and PASS/FAIL test scenarios
 
@@ -11873,7 +13975,7 @@ VALUES (12, 105, 'Eve Davis', 'eve@example.com', 'Rome', 'SILVER', 'Y', '2025-03
 -- DELETE FROM CUSTOMERS_CONFORMED WHERE CUSTOMER_SK >= 9;
 -- UPDATE CUSTOMERS_CONFORMED SET IS_ACTIVE = 'Y', UPDATE_DATE_TIME = '2025-01-24 14:15:00.000' WHERE CUSTOMER_ID IN (104, 105) AND IS_ACTIVE = 'N' AND UPDATE_DATE_TIME > '2025-01-25';
 *
-‡œùŸ 96694de890a9e99d43d89e18508d2ec3
+õËùŸ ea02f0090c9ec2a42bd924c80dc1679f
 €¬
 Misc/data.sqlú¬-- Sample data for DQ framework: ROW_COUNT_MATCH (plain + SCD2) and SOURCE_FILE_COUNT_MATCH checks
 -- Co-authored with CoCo
@@ -12258,7 +14360,7 @@ select * from sample_data.public.customers_conformed;
 
 
 *
-‡œùŸ 5c4804705ab4ae2097e2d4f8af1f3e3e
+õËùŸ 3ca8e9de9faecded6dc12fe73989b707
 ”c
 Misc/early_access_rollout.sqlÖc-- Consolidated SQL for secure early-access Streamlit rollout with RBAC, cost tracking, and read-only enforcement
 -- ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
@@ -12475,7 +14577,7 @@ SHOW RESOURCE MONITORS LIKE 'DQ_EARLY_ACCESS_MONITOR';
 -- Option B: Reassign warehouse to a shared one for GA
 -- ALTER STREAMLIT <APP_DB>.<APP_SCHEMA>.<APP_NAME> SET QUERY_WAREHOUSE = COMPUTE_WH;
 *
-‡œùŸ f4fcc9c024248171dde2635af47f287e
+õËùŸ 2f7f5cbe758ea3f9fe9b1c4a8cb49ea6
 Èl
 customer_scd2.sqlßl-- Incremental SCD2 recon demo: table setup, initial load, and PASS/FAIL test scenarios
 
@@ -12679,7 +14781,7 @@ VALUES (12, 105, 'Eve Davis', 'eve@example.com', 'Rome', 'SILVER', 'Y', '2025-03
 -- DELETE FROM CUSTOMERS_CONFORMED WHERE CUSTOMER_SK >= 9;
 -- UPDATE CUSTOMERS_CONFORMED SET IS_ACTIVE = 'Y', UPDATE_DATE_TIME = '2025-01-24 14:15:00.000' WHERE CUSTOMER_ID IN (104, 105) AND IS_ACTIVE = 'N' AND UPDATE_DATE_TIME > '2025-01-25';
 *
-‡œùŸ d4ccbd575b6197c2635450dcf5d2b2b1
+õËùŸ 9a89ae5787a08296b35369df81e922d8
 â¬
 data.sqlœ¡-- Sample data for DQ framework: ROW_COUNT_MATCH (plain + SCD2) and SOURCE_FILE_COUNT_MATCH checks
 -- Co-authored with CoCo
@@ -13062,7 +15164,7 @@ select * from sample_data.public.customers_conformed;
 
 
 *
-‡œùŸ 11479015f2b433b6a4c65c67c0deb8f3
+õËùŸ d0ef4bbe30dc14a2c53570f882c95053
 ÕH
 +ddl_dml/V1.0.0__create_framework_tables.sqlÒG-- DQ Framework: baseline DDL for all metadata tables (schemachange versioned, DDL only)
 -- Co-authored with CoCo
@@ -13324,7 +15426,7 @@ CREATE TABLE IF NOT EXISTS DQ_RECON_RESULTS (
     PRIMARY KEY (RECON_RESULT_ID)
 );
 *
-‡œùŸ 7731c7d335c9d01cb499db9f4d116845
+õËùŸ b6f7d11155f82ee381ec880bcb47d196
 Öé
 !ddl_dml/V1.1.0__seed_metadata.sql≤ç-- DQ Framework: seed data for reference/config tables (schemachange versioned)
 -- Co-authored with CoCo
@@ -13521,7 +15623,7 @@ INSERT INTO DQ_FRAMEWORK.METADATA.DQ_EXPECTATION_ARGUMENTS (EXPECTATION_ARG_ID, 
     (221, 26, 'expect_table_row_count_to_equal_source_file', 'sync_level', 'str', 'Sync level filter value', FALSE, 'SOURCE_TO_CORE', 'SOURCE_TO_CORE'),
     (222, 26, 'expect_table_row_count_to_equal_source_file', 'target_table', 'str', 'Target table override (defaults to dataset table)', FALSE, 'None', 'MY_DB.MY_SCHEMA.MY_TABLE');
 *
-‡œùŸ 28df7783ca1c77c06c698781a42f7456
+õËùŸ 90accad09cd0739036c6afa703cf8412
 ª#
 +ddl_dml/V1.2.0__data_retention_policies.sqlﬂ"-- Data retention policies: TTL-based cleanup tasks for DQ_RULE_AUDIT_LOG and DQ_FAILED_ROW_KEYS
 
@@ -13644,7 +15746,7 @@ AS
 -- NOTE: Tasks are created in SUSPENDED state. Run this to activate:
 -- ALTER TASK DQ_FRAMEWORK.METADATA.TASK_DATA_RETENTION_CLEANUP RESUME;
 *
-‡œùŸ cd6120279de7edfeba34a8bdacd2d5c0
+õËùŸ cbc6c8e0a693379ada3f3eeb89ffa303
 –
 'ddl_dml/V1.3.0__add_clustering_keys.sql¯-- Add clustering keys to high-volume tables for query performance
 
@@ -13667,306 +15769,7 @@ ALTER TABLE IF EXISTS DQ_FAILED_ROW_KEYS
 ALTER TABLE IF EXISTS DQ_DATASET_RUN_LOG
     CLUSTER BY (DATASET_ID, CREATED_TIMESTAMP);
 *
-‡œùŸ 338e2859f32b5a0f0c0c9b3fe63f1d7e
-˚g
-#ddl_dml/V1.4.0__scheduled_tasks.sqlßg-- Scheduled task infrastructure: metadata-driven Snowflake Tasks for automated DQ execution
--- Co-authored with CoCo
-
-USE DATABASE {{framework_db}};
-USE SCHEMA {{framework_schema}};
-
--- ============================================================================
--- SCHEDULE CONFIGURATION TABLE
--- Stores desired schedules; a stored procedure reconciles these into actual
--- Snowflake Tasks (CREATE/ALTER/DROP).
--- ============================================================================
-
-CREATE TABLE IF NOT EXISTS DQ_SCHEDULE_CONFIG (
-    SCHEDULE_ID         NUMBER(38, 0) NOT NULL AUTOINCREMENT START 1 INCREMENT 1,
-    SCHEDULE_NAME       VARCHAR(255) NOT NULL,
-    SCHEDULE_TYPE       VARCHAR(20) NOT NULL,   -- 'DATASET' or 'PROJECT'
-    TARGET_ID           NUMBER(38, 0) NOT NULL, -- DATASET_ID or PROJECT_ID
-    CRON_EXPRESSION     VARCHAR(100) NOT NULL,  -- 5-field cron (e.g., '0 6 * * *')
-    TIMEZONE            VARCHAR(100) DEFAULT 'UTC',
-    WAREHOUSE           VARCHAR(255) DEFAULT 'DQ_EXECUTION_WH',
-    PARALLEL_JOBS       NUMBER(38, 0) DEFAULT 2,  -- for PROJECT schedules
-    IS_ACTIVE           BOOLEAN DEFAULT TRUE,
-    TASK_NAME           VARCHAR(255),           -- auto-populated by reconcile proc
-    LAST_RECONCILED_AT  TIMESTAMP_NTZ(9),
-    CREATED_BY          VARCHAR(255) DEFAULT CURRENT_USER(),
-    CREATED_AT          TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
-    UPDATED_AT          TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
-    CONSTRAINT PK_DQ_SCHEDULE_CONFIG PRIMARY KEY (SCHEDULE_ID),
-    CONSTRAINT CHK_SCHEDULE_TYPE CHECK (SCHEDULE_TYPE IN ('DATASET', 'PROJECT'))
-);
-
--- Schedule execution log ‚Äî tracks each scheduled run outcome
-CREATE TABLE IF NOT EXISTS DQ_SCHEDULE_RUN_LOG (
-    SCHEDULE_RUN_ID     NUMBER(38, 0) NOT NULL AUTOINCREMENT START 1 INCREMENT 1,
-    SCHEDULE_ID         NUMBER(38, 0) NOT NULL,
-    TASK_NAME           VARCHAR(255),
-    RUN_STATUS          VARCHAR(50),   -- SUCCESS, FAILURE, ERROR
-    RESULT_CODE         NUMBER(38, 0),
-    RUN_STARTED_AT      TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
-    RUN_COMPLETED_AT    TIMESTAMP_NTZ(9),
-    ERROR_MESSAGE       VARCHAR(16777216),
-    BATCH_ID            NUMBER(38, 0),
-    CONSTRAINT PK_DQ_SCHEDULE_RUN_LOG PRIMARY KEY (SCHEDULE_RUN_ID)
-);
-
--- ============================================================================
--- STORED PROCEDURE: SP_DQ_SCHEDULED_RUN_WRAPPER
--- Wrapper called by tasks. Executes the DQ run and logs the outcome to
--- DQ_SCHEDULE_RUN_LOG for observability.
--- ============================================================================
-
-CREATE OR REPLACE PROCEDURE SP_DQ_SCHEDULED_RUN_WRAPPER(
-    "P_SCHEDULE_ID" NUMBER(38, 0),
-    "P_SCHEDULE_TYPE" VARCHAR,
-    "P_TARGET_ID" NUMBER(38, 0),
-    "P_PARALLEL_JOBS" NUMBER(38, 0) DEFAULT 2
-)
-RETURNS VARIANT
-LANGUAGE PYTHON
-RUNTIME_VERSION = '3.11'
-PACKAGES = ('snowflake-snowpark-python==*')
-HANDLER = 'main'
-EXECUTE AS CALLER
-AS $$
-import json
-import datetime
-
-
-def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
-    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
-
-    _cfg = session.sql(
-        f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME, SUCCESS_CODE, FAILED_CODE, EXECUTION_ERROR "
-        f"FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1"
-    ).collect()[0]
-    fw = f"{_cfg['DQ_DB_NAME']}.{_cfg['DQ_SCHEMA_NAME']}"
-    success_code = int(_cfg["SUCCESS_CODE"])
-
-    started = datetime.datetime.now()
-    result_code = None
-    run_status = None
-    error_msg = None
-    batch_id = None
-
-    try:
-        if P_SCHEDULE_TYPE == "PROJECT":
-            result = session.call(f"{fw}.EXECUTE_DQ_RULES_PROJECT", int(P_TARGET_ID), int(P_PARALLEL_JOBS))
-            if isinstance(result, str):
-                result = json.loads(result)
-            run_status = result.get("status", "UNKNOWN")
-            result_code = result.get("overall_code")
-            batch_id = result.get("batch_id")
-        else:
-            result_code = int(session.call(f"{fw}.EXECUTE_DQ_RULES_MASTER", int(P_TARGET_ID)))
-            run_status = ("SUCCESS" if result_code == success_code
-                          else "SCHEMA_DRIFT" if result_code == 409 else "FAILURE")
-    except Exception as e:
-        run_status = "ERROR"
-        error_msg = str(e)[:2000]
-
-    completed = datetime.datetime.now()
-
-    # Schema drift alert (V1.9.0): email when a dataset run in this schedule found BREAKING drift.
-    # SP_SEND_DQ_ALERT is a no-op unless DQ_ALERT_CONFIG has SCHEMA_DRIFT enabled.
-    try:
-        if P_SCHEDULE_TYPE == "PROJECT" and batch_id is not None:
-            where, wparams = "l.BATCH_ID = ?", [batch_id]
-        else:
-            where, wparams = ("l.DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM " + fw +
-                              ".DQ_DATASET_RUN_LOG WHERE DATASET_ID = ?)"), [int(P_TARGET_ID)]
-        drift_rows = session.sql(
-            f"SELECT l.DATASET_ID, d.DATASET_NAME, l.DATASET_RUN_ID, l.RUN_STATUS, l.DRIFT_SUMMARY "
-            f"FROM {fw}.DQ_DATASET_RUN_LOG l LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
-            f"WHERE {where} AND l.DRIFT_STATUS = 'BREAKING'", params=wparams).collect()
-        if drift_rows:
-            lines = []
-            for r in drift_rows:
-                info = json.loads(r["DRIFT_SUMMARY"]) if r["DRIFT_SUMMARY"] else {}
-                changes = "; ".join(
-                    f"{c.get('change_type')} {c.get('column_name') or ''}"
-                    + (f" -> {c.get('new_column_name')}" if c.get("new_column_name") else "")
-                    for c in info.get("changes", []) if c.get("severity") == "BREAKING")
-                lines.append(f"- {r['DATASET_NAME']} (dataset {r['DATASET_ID']}, run {r['DATASET_RUN_ID']}, "
-                             f"{r['RUN_STATUS']}, policy {info.get('policy')}): {changes}; "
-                             f"rules skipped: {info.get('skipped_rule_ids') or 'none'}")
-            session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
-                         f"DQ schema drift in scheduled run (schedule {int(P_SCHEDULE_ID)})",
-                         "Breaking schema changes were found when the scheduled DQ run started:\n\n"
-                         + "\n".join(lines)
-                         + "\n\nReview and accept them on the DQ app's Datasets > Schema page.")
-    except Exception:
-        pass
-
-    # Log the run
-    try:
-        task_name = f"TASK_DQ_SCHEDULE_{int(P_SCHEDULE_ID)}"
-        session.sql(
-            f"INSERT INTO {fw}.DQ_SCHEDULE_RUN_LOG "
-            f"(SCHEDULE_ID, TASK_NAME, RUN_STATUS, RESULT_CODE, "
-            f" RUN_STARTED_AT, RUN_COMPLETED_AT, ERROR_MESSAGE, BATCH_ID) "
-            f"VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            params=[int(P_SCHEDULE_ID), task_name, run_status, result_code,
-                    started, completed, error_msg, batch_id]
-        ).collect()
-    except Exception:
-        pass
-
-    return {
-        "schedule_id": int(P_SCHEDULE_ID),
-        "schedule_type": P_SCHEDULE_TYPE,
-        "target_id": int(P_TARGET_ID),
-        "run_status": run_status,
-        "result_code": result_code,
-        "batch_id": batch_id,
-        "duration_seconds": (completed - started).total_seconds(),
-        "error": error_msg,
-    }
-$$;
-
--- ============================================================================
--- STORED PROCEDURE: SP_MANAGE_DQ_SCHEDULES
--- Reads DQ_SCHEDULE_CONFIG and reconciles Snowflake Tasks accordingly.
--- - Active configs ‚Üí CREATE OR REPLACE TASK (resumed); tasks call
---   SP_DQ_SCHEDULED_RUN_WRAPPER so every run is logged to DQ_SCHEDULE_RUN_LOG
--- - Inactive configs ‚Üí suspend the task
--- - Deleted configs (task exists but no config row) ‚Üí DROP TASK
--- ============================================================================
-
-CREATE OR REPLACE PROCEDURE SP_MANAGE_DQ_SCHEDULES()
-RETURNS VARIANT
-LANGUAGE PYTHON
-RUNTIME_VERSION = '3.11'
-PACKAGES = ('snowflake-snowpark-python==*')
-HANDLER = 'main'
-EXECUTE AS CALLER
-AS $$
-import json
-import datetime
-
-
-def main(session):
-    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
-
-    _cfg = session.sql(
-        f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME "
-        f"FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1"
-    ).collect()[0]
-    fw = f"{_cfg['DQ_DB_NAME']}.{_cfg['DQ_SCHEMA_NAME']}"
-
-    results = {"created": [], "updated": [], "suspended": [], "dropped": [], "errors": []}
-
-    schedules = session.sql(
-        f"SELECT SCHEDULE_ID, SCHEDULE_NAME, SCHEDULE_TYPE, TARGET_ID, "
-        f"CRON_EXPRESSION, TIMEZONE, WAREHOUSE, PARALLEL_JOBS, IS_ACTIVE, TASK_NAME "
-        f"FROM {fw}.DQ_SCHEDULE_CONFIG ORDER BY SCHEDULE_ID"
-    ).collect()
-
-    managed_tasks = set()
-
-    for row in schedules:
-        schedule_id = int(row["SCHEDULE_ID"])
-        schedule_name = row["SCHEDULE_NAME"]
-        schedule_type = row["SCHEDULE_TYPE"]
-        target_id = int(row["TARGET_ID"])
-        cron_expr = row["CRON_EXPRESSION"]
-        timezone = row["TIMEZONE"] or "UTC"
-        warehouse = row["WAREHOUSE"] or "DQ_EXECUTION_WH"
-        parallel_jobs = int(row["PARALLEL_JOBS"]) if row["PARALLEL_JOBS"] else 2
-        is_active = row["IS_ACTIVE"]
-        existing_task = row["TASK_NAME"]
-
-        task_name = f"TASK_DQ_SCHEDULE_{schedule_id}"
-        fq_task = f"{fw}.{task_name}"
-        managed_tasks.add(task_name)
-
-        try:
-            if is_active:
-                # Use the wrapper proc for logging
-                call_stmt = (
-                    f"CALL {fw}.SP_DQ_SCHEDULED_RUN_WRAPPER("
-                    f"{schedule_id}, '{schedule_type}', {target_id}, {parallel_jobs})"
-                )
-
-                create_sql = (
-                    f"CREATE OR REPLACE TASK {fq_task}\n"
-                    f"  WAREHOUSE = {warehouse}\n"
-                    f"  SCHEDULE = 'USING CRON {cron_expr} {timezone}'\n"
-                    f"  QUERY_TAG = '{{\"app\":\"DQ_FRAMEWORK\",\"component\":\"SCHEDULE\",\"schedule\":\"{''.join(ch for ch in schedule_name if ch.isalnum() or ch in '_- ')}\"}}'\n"
-                    f"  COMMENT = 'DQ Schedule: {schedule_name} ({schedule_type} ID={target_id})'\n"
-                    f"AS\n"
-                    f"  {call_stmt}"
-                )
-                session.sql(create_sql).collect()
-                session.sql(f"ALTER TASK {fq_task} RESUME").collect()
-
-                action = "updated" if existing_task else "created"
-                results[action].append({"schedule_id": schedule_id, "task": task_name})
-            else:
-                if existing_task:
-                    try:
-                        session.sql(f"ALTER TASK {fq_task} SUSPEND").collect()
-                        results["suspended"].append({"schedule_id": schedule_id, "task": task_name})
-                    except Exception:
-                        pass
-
-            session.sql(
-                f"UPDATE {fw}.DQ_SCHEDULE_CONFIG "
-                f"SET TASK_NAME = '{task_name}', LAST_RECONCILED_AT = CURRENT_TIMESTAMP(), "
-                f"    UPDATED_AT = CURRENT_TIMESTAMP() "
-                f"WHERE SCHEDULE_ID = {schedule_id}"
-            ).collect()
-
-        except Exception as e:
-            results["errors"].append({
-                "schedule_id": schedule_id,
-                "task": task_name,
-                "error": str(e)[:500]
-            })
-
-    # Drop orphaned tasks
-    try:
-        existing_tasks = session.sql(f"SHOW TASKS IN SCHEMA {fw}").collect()
-        for t in existing_tasks:
-            t_name = t["name"]
-            if t_name.startswith("TASK_DQ_SCHEDULE_") and t_name not in managed_tasks:
-                try:
-                    session.sql(f"DROP TASK IF EXISTS {fw}.{t_name}").collect()
-                    results["dropped"].append({"task": t_name})
-                except Exception as e:
-                    results["errors"].append({"task": t_name, "error": str(e)[:300]})
-    except Exception as e:
-        results["errors"].append({"step": "orphan_cleanup", "error": str(e)[:300]})
-
-    results["reconciled_at"] = datetime.datetime.now().isoformat()
-    results["total_schedules"] = len(schedules)
-    return results
-$$;
-
--- ============================================================================
--- RBAC: Grant task management privileges
--- ============================================================================
-
-GRANT CREATE TASK ON SCHEMA {{framework_db}}.{{framework_schema}} TO ROLE DQ_DEVELOPER;
-GRANT CREATE TASK ON SCHEMA {{framework_db}}.{{framework_schema}} TO ROLE DQ_APP_OWNER;
-
--- GRANT CREATE TASK ON SCHEMA DQ_FRAMEWORK.METADATA TO ROLE DQ_DEVELOPER;
--- GRANT CREATE TASK ON SCHEMA  DQ_FRAMEWORK.METADATA TO ROLE DQ_APP_OWNER;
--- EXECUTE TASK is an account-level privilege, so it is granted by ACCOUNTADMIN in
--- infra/V0.0.0__platform_setup.sql (this file runs as the schema owner DWHBI_DEVELOPER).
-
--- ============================================================================
--- NOTE: After deploying this migration, call SP_MANAGE_DQ_SCHEDULES() to
--- reconcile any existing rows in DQ_SCHEDULE_CONFIG into live Snowflake Tasks.
--- Tasks are automatically managed ‚Äî insert/update/delete rows in
--- DQ_SCHEDULE_CONFIG then call SP_MANAGE_DQ_SCHEDULES() to apply changes.
--- ============================================================================
-*
-‡œùŸ 5c4f1e340eafacff8af602354c4e1a0c
+õËùŸ abc8bc075e1886a68cc92678bfdccb19
 ∞$
 0ddl_dml/V1.5.0__profiler_and_recommendations.sqlœ#-- Profiler statistics and AI/heuristic rule recommendation tables
 USE DATABASE {{framework_db}};
@@ -14071,7 +15874,7 @@ CREATE TABLE IF NOT EXISTS DQ_RULE_RECOMMENDATIONS (
     REVIEWED_AT         TIMESTAMP_NTZ(9)
 );
 *
-‡œùŸ 844103cae6252c1f20ad63031b59c83b
+õËùŸ 1deb228a9c96f76b6d1cd55502c9d42e
 ê%
 &ddl_dml/V1.6.0__cost_observability.sqlπ$-- Cost observability: query-id log + views attributing warehouse, AI and compute-pool credits
 -- to framework components (PROFILER, AI_RECOMMEND, DQ_RUN, APP), datasets and rules.
@@ -14167,7 +15970,7 @@ FROM SNOWFLAKE.ACCOUNT_USAGE.SNOWPARK_CONTAINER_SERVICES_HISTORY
 WHERE COMPUTE_POOL_NAME = 'DQM_COMPUTE_POOL_XS'
 GROUP BY ALL;
 *
-‡œùŸ b9a5ed2cb7b6fb806ca7a87eb67651c8
+õËùŸ e23956a1a8d4b8f9f4b41be4681e9c47
 Æ
  ddl_dml/V1.7.0__rule_library.sql›-- Rule library: reusable rule templates, rule sets, and links from applied rules back to templates.
 -- Templates store column references as {{COL:<original name>}} and source tables as {{SOURCE_*}} /
@@ -14226,7 +16029,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ 46087583f408c3d9f3ed759f40c261a9
+õËùŸ c97813bc6f1174d60f474b1c5c9774ac
 ¸2
 "ddl_dml/V1.8.0__incremental_dq.sql©2-- Incremental DQ checks: per-dataset watermark, run window on run log / rule results, per-rule scope,
 -- shared window filter used by every handler, and a cumulative view across incremental runs.
@@ -14335,7 +16138,7 @@ SELECT COALESCE(lf.DATASET_ID, i.DATASET_ID)         AS DATASET_ID,
 FROM last_full lf
 FULL OUTER JOIN incr i ON i.DATASET_ID = lf.DATASET_ID AND i.RULE_CONFIG_ID = lf.RULE_CONFIG_ID;
 *
-‡œùŸ 33170968bdfc71c10aa9e4b04d5abc2d
+õËùŸ f157d65a15cdf2ddc136b3a64e76248c
 Ï
  ddl_dml/V1.9.0__schema_drift.sqlõ-- Schema drift detection (V1.9.0): per-dataset column baseline, drift log, run policy and alert settings.
 -- Additive and idempotent. SP_CHECK_SCHEMA_DRIFT (procedures/R__sp_schema_drift.sql) compares a dataset's live
@@ -14407,7 +16210,7 @@ ALTER TABLE DQ_RULE_RESULTS ADD COLUMN IF NOT EXISTS SKIP_REASON VARCHAR(50);
 ALTER TABLE DQ_DATASET_RUN_LOG ADD COLUMN IF NOT EXISTS DRIFT_STATUS VARCHAR(20);
 ALTER TABLE DQ_DATASET_RUN_LOG ADD COLUMN IF NOT EXISTS DRIFT_SUMMARY VARIANT;
 *
-‡œùŸ 3a172732de0bf48f3f37c152877ef70a
+õËùŸ 88b71c2167fbfac0159bee5d96d33a4d
 Ÿ
 demo/00_reset_run_history.sqlã
 TRUNCATE TABLE DQ_FRAMEWORK.METADATA.DQ_RULE_RESULTS;
@@ -14418,7 +16221,7 @@ TRUNCATE TABLE DQ_FRAMEWORK.METADATA.DQ_PROJECT_RUN_LOG;
 TRUNCATE TABLE DQ_FRAMEWORK.METADATA.DQ_FAILED_ROW_KEYS;
 TRUNCATE TABLE DQ_FRAMEWORK.METADATA.DQ_SCHEDULE_RUN_LOG;
 *
-‡œùŸ dfae53cfd3b274a7c68ec957bd9b6f36
+õËùŸ 958efc2c8066f915ed8badea147447b2
 ∏/
 demo/01_demo_data_pass.sqlÌ.-- SCD recon demo, step 1: PRISM-style CORE/CONFORMED tables with a PASS baseline
 -- SCD2: CORE.MDM_PRODUCT -> CONFORMED.PRODUCT_MASTER   (keys: PRODUCT_MDM_ID, BRAND_NAME, MARKET_NAME, UNITS_PER_PACKAGE)
@@ -14538,7 +16341,7 @@ COMMENT ON TABLE PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER IS 'Conformed SCD1 cus
 COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER.CUSTOMER_MDM_ID IS 'MDM customer identifier: the letter C followed by 3 digits';
 COMMENT ON COLUMN PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER.CITY IS 'US city of the customer site';
 *
-‡œùŸ 20c2adc5929a80cb7d855613fd2d7bc5
+õËùŸ 6b36178aa7702960265d0d7d90e66b38
 Ì
 demo/02_framework_config.sql†-- SCD recon demo, step 2: register project, datasets and one recon rule per dataset (idempotent)
 -- Same rule type (expect_table_row_count_to_equal_other_table) handles SCD1 and SCD2 via KWARGS.scd_type
@@ -14585,7 +16388,7 @@ SELECT 90121, 4, 9012, 'expect_table_row_count_to_equal_other_table', 'expect_ta
        'VOLUME', 'SCD1 CORE vs CONFORMED total count recon', 'ROW_COUNT_MATCH', 'HIGH', 'SQL',
        TRUE, FALSE, CURRENT_USER(), CURRENT_TIMESTAMP();
 *
-‡œùŸ 759b771387843e5c88a169b0f9789dda
+õËùŸ 5aad61f54c100da5ed1cc9b76119ea63
 »
 demo/03_run_and_results.sql¸-- SCD recon demo, step 3: run the project and show the recon output in the client template shape
 CALL DQ_FRAMEWORK.METADATA.EXECUTE_DQ_RULES_PROJECT(901, 2);
@@ -14606,7 +16409,7 @@ JOIN DQ_FRAMEWORK.METADATA.DQ_DATASET d USING (DATASET_ID)
 WHERE l.DATASET_ID IN (9011, 9012)
 QUALIFY l.DATASET_RUN_ID = MAX(l.DATASET_RUN_ID) OVER (PARTITION BY l.DATASET_ID);
 *
-‡œùŸ 2d14072e1d81dd641d291abcf13570b0
+õËùŸ 58f57a3ca8a73899a460c87eb1dbfbb0
 î
 %demo/04a_scenario_fail_extra_rows.sqlæ
 -- ‚ïê‚ïê‚ïê29-Nov 10:00 - source files land in CORE (correct) ‚ïê‚ïê‚ïê
@@ -14669,7 +16472,7 @@ UPDATE PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER
 --     ('C006', 'Oakridge Medical', 'Phoenix', '2026-11-29 12:00:00', '2026-11-29 12:00:00'),
 --     ('C006', 'Oakridge Medical', 'Phoenix', '2026-11-29 12:00:00', '2026-11-29 12:00:00');
 *
-‡œùŸ 27a205dac8d11717d96caca5d2dcc28e
+õËùŸ d82b987536fcf2831654366ca5c266f5
 ø
 -demo/04b_scenario_fail_attribute_mismatch.sql·-- SCD recon demo, scenario B (FAIL): the latest CONFORMED load wrote a wrong attribute value
 -- Run after 01_demo_data_pass.sql (PASS baseline). Run 01 again afterwards to reset.
@@ -14680,7 +16483,7 @@ UPDATE PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER SET MARKET_NAME = 'UK' WHERE PROD
 
 UPDATE PRISM_MDM_DEMO.CONFORMED.CUSTOMER_MASTER SET CITY = 'Aust' WHERE CUSTOMER_MDM_ID = 'C004';
 *
-‡œùŸ cef2fdf7bc980f5938a1fcfbd200475b
+õËùŸ 5b326c9ebca499a713fe5ad6dfafe0e9
 Ê
 "demo/05_parity_client_template.sqlì
 SELECT 'CONFORMED' AS LAYER, 'MDM' AS DATA_SOURCE, 'PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER' AS TABLE_NAME,
@@ -14716,7 +16519,7 @@ JOIN (SELECT 1 AS ID, TO_VARCHAR(COUNT(*)::INT) AS CONFORMED_VALUE
       WHERE UPDATE_DATE_TIME = (SELECT MAX(INSERT_DATE_TIME) FROM PRISM_MDM_DEMO.CONFORMED.PRODUCT_MASTER) AND IS_ACTIVE = 'Y') CONFORMED
   ON CORE.ID = CONFORMED.ID;
 *
-‡œùŸ 005e2d2318dea9df7d546f56477c3aeb
+õËùŸ 56259ce99c9b909f03ee89e4fb53e179
 •
 demo/06_ai_recommend.sql‹-- SCD recon demo, step 6: CoCo recommends rules from the profile + column descriptions
 -- In the app: Rules > (dataset) > Recommend tab > Profile > Recommend > tick rows > Accept.
@@ -14763,7 +16566,7 @@ WHERE rr.DATASET_ID = 9011
 QUALIFY rr.DATASET_RUN_ID = MAX(rr.DATASET_RUN_ID) OVER ()
 ORDER BY c.RULE_CONFIG_ID;
 *
-‡œùŸ 614075b2d8074a6657bd805f5b19fc33
+õËùŸ 670543671ce26dbfdf35b1ea719aaa45
 ﬁT
  demo/07_sample_library_setup.sqlçT-- Rule library demo: sample table + 2 rules on it, plus a second table with renamed columns as a REUSE target
 -- Co-authored with CoCo
@@ -14909,141 +16712,7 @@ SELECT 80112, 10, 8011, 'expect_column_values_to_be_between', 'expect_column_val
        '{"column": "SCORE", "min_value": 0, "max_value": 100}', 'NUMERIC', 'SCORE', 'Score must be between 0 and 100',
        'EXPECT_COLUMN_VALUES_TO_BE_BETWEEN', 'MEDIUM', 'SQL', TRUE, TRUE, CURRENT_USER(), CURRENT_TIMESTAMP();
 *
-‡œùŸ 4292c9eb2a60aec1e709205f4f459f8e
-…K
-demo/08_incremental_test.sql¸J-- Incremental DQ checks (V1.8.0): end-to-end test on DQ_SAMPLE.TEST_DATA (dataset 8011).
--- Prerequisites: V1.8.0 + procedures + handlers deployed, and demo/07_sample_library_setup.sql run
--- (creates TEST_DATA, dataset 8011, rules 80111 EMAIL not null and 80112 SCORE 0-100).
--- Run step by step and compare with the "Expect" comments. Re-runnable: step 0 resets everything.
--- Timestamps are fixed (2026-03-01 ...) so every window and count is predictable.
-
-USE ROLE DWHBI_DEVELOPER;
-USE WAREHOUSE DWHBI_DEVELOPER_WH;
-USE SCHEMA DQ_FRAMEWORK.METADATA;
-
--- ‚îÄ‚îÄ 0. Reset: original 100 sample rows, no watermark, no run history for 8011 ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
-DELETE FROM DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA WHERE ROW_ID >= 9000;
-DELETE FROM DQ_DATASET_WATERMARK WHERE DATASET_ID = 8011;
-DELETE FROM DQ_RULE_RESULTS      WHERE DATASET_ID = 8011;
-DELETE FROM DQ_DATASET_RUN_LOG   WHERE DATASET_ID = 8011;
-DELETE FROM DQ_RULE_CONFIG       WHERE RULE_CONFIG_ID IN (80115, 80116);
-
--- Table-level rule: row count 1..1,000,000 (CHECK_LEVEL TABLE -> whole table even in incremental runs)
-INSERT INTO DQ_RULE_CONFIG (RULE_CONFIG_ID, EXPECTATION_ID, DATASET_ID, EXPECTATION_NAME, EXPECTATION_TYPE,
-                            KWARGS, DIMENSION, COLUMN_NAME, RULE_DESCRIPTION, CHECK_TYPE, SEVERITY, DQ_ENGINE,
-                            IS_ACTIVE, ERROR_FLAG, CREATED_BY, CREATED_TIMESTAMP)
-SELECT 80115, 3, 8011, 'expect_table_row_count_to_be_between', 'expect_table_row_count_to_be_between',
-       '{"min_value": 1, "max_value": 1000000}', 'VOLUME', NULL, 'Table is not empty',
-       'ROW_COUNT_RANGE', 'LOW', 'SQL', TRUE, TRUE, CURRENT_USER(), CURRENT_TIMESTAMP();
-
--- Incremental on CREATED_AT, no look-back yet, no periodic full run
-UPDATE DQ_DATASET SET IS_INCREMENTAL = TRUE, INCR_DATE_COLUMN_1 = 'CREATED_AT',
-                      INCR_LOOKBACK_MINUTES = 0, FULL_RUN_EVERY_DAYS = NULL
-WHERE DATASET_ID = 8011;
-
--- The sample has a future-dated CREATED_AT (9999-12-31 sentinel). The window end is capped at the current time,
--- so BASE_MAX is the latest non-future value and the sentinel row is only checked by FULL runs.
-SELECT COUNT(*) AS BASE_ROWS,
-       MAX(IFF(CREATED_AT <= CURRENT_TIMESTAMP()::TIMESTAMP_NTZ, CREATED_AT, NULL)) AS BASE_MAX,
-       COUNT_IF(CREATED_AT > CURRENT_TIMESTAMP()::TIMESTAMP_NTZ) AS FUTURE_ROWS
-FROM DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA;
-
--- Helper queries used after every run
--- (a) last run:
---   SELECT DATASET_RUN_ID, RUN_STATUS, RUN_MODE, WINDOW_START, WINDOW_END, ROWS_IN_WINDOW, RULES_SKIPPED,
---          EVALUATED_EXPECTATIONS, MAX_VALIDATED_TIMESTAMP
---   FROM DQ_DATASET_RUN_LOG WHERE DATASET_ID = 8011 ORDER BY DATASET_RUN_ID DESC LIMIT 1;
--- (b) rule results of the last run:
---   SELECT RULE_CONFIG_ID, RUN_MODE, NO_NEW_ROWS, IS_SUCCESS, ELEMENT_COUNT, UNEXPECTED_COUNT
---   FROM DQ_RULE_RESULTS WHERE DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM DQ_DATASET_RUN_LOG WHERE DATASET_ID = 8011)
---   ORDER BY RULE_CONFIG_ID;
--- (c) watermark:
---   SELECT * FROM DQ_DATASET_WATERMARK WHERE DATASET_ID = 8011;
-
--- ‚îÄ‚îÄ 1. First run: no watermark -> FULL over all rows, sets the watermark ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
-CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
--- Expect (a): RUN_MODE = FULL, MAX_VALIDATED_TIMESTAMP = BASE_MAX
--- Expect (b): all rules RUN_MODE = FULL, ELEMENT_COUNT = BASE_ROWS
--- Expect (c): WATERMARK_VALUE = BASE_MAX, LAST_RUN_MODE = FULL, LAST_FULL_RUN_AT set
-
--- ‚îÄ‚îÄ 2. Five new rows (2 bad: one NULL email, one SCORE 150) -> INCREMENTAL, 5 rows checked ‚îÄ‚îÄ‚îÄ
-INSERT INTO DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA (ROW_ID, USER_ID, STATUS, SCORE, CREATED_AT, EMAIL, ISSUES, START_VAL, END_VAL) VALUES
-    (9001, 9001, 'Active', 50,  '2026-03-01 10:00:00', 'n1@test.com', NULL, 1, 2),
-    (9002, 9002, 'Active', 60,  '2026-03-01 10:00:00', NULL,          NULL, 1, 2),
-    (9003, 9003, 'Active', 150, '2026-03-01 10:00:00', 'n3@test.com', NULL, 1, 2),
-    (9004, 9004, 'Active', 70,  '2026-03-01 10:00:00', 'n4@test.com', NULL, 1, 2),
-    (9005, 9005, 'Active', 80,  '2026-03-01 10:00:00', 'n5@test.com', NULL, 1, 2);
-CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
--- Expect (a): RUN_MODE = INCREMENTAL, WINDOW_START = BASE_MAX, WINDOW_END = 2026-03-01 10:00, ROWS_IN_WINDOW = 5
--- Expect (b): 80111 INCREMENTAL ELEMENT_COUNT 5 UNEXPECTED 1 FAIL
---             80112 INCREMENTAL ELEMENT_COUNT 5 UNEXPECTED 1 FAIL
---             80115 FULL (whole table, BASE_ROWS + 5) PASS
--- Expect (c): WATERMARK_VALUE = 2026-03-01 10:00 (rule failures still advance it)
-SELECT ROW_ID, RULE_CONFIG_ID FROM DQ_FRAMEWORK.DQ_ERRORS.TEST_DATA_DQ_FAILURE
-WHERE DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM DQ_DATASET_RUN_LOG WHERE DATASET_ID = 8011);
--- Expect: only rows 9002 (80111) and 9003 (80112) - no older rows re-captured
-
--- ‚îÄ‚îÄ 3. No new rows -> row-level rules recorded as NO_NEW_ROWS, watermark unchanged ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
-CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
--- Expect (a): RUN_MODE = INCREMENTAL, ROWS_IN_WINDOW = 0, RULES_SKIPPED = 2, RUN_STATUS = SUCCESS
--- Expect (b): 80111/80112 NO_NEW_ROWS = TRUE, ELEMENT_COUNT 0, IS_SUCCESS TRUE; 80115 FULL PASS
--- Expect (c): WATERMARK_VALUE still 2026-03-01 10:00
-
--- ‚îÄ‚îÄ 4. Late-arriving row inside the look-back is picked up ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
-UPDATE DQ_DATASET SET INCR_LOOKBACK_MINUTES = 120 WHERE DATASET_ID = 8011;
-INSERT INTO DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA (ROW_ID, USER_ID, STATUS, SCORE, CREATED_AT, EMAIL, ISSUES, START_VAL, END_VAL) VALUES
-    (9006, 9006, 'Active', 40, '2026-03-01 09:00:00', NULL, NULL, 1, 2);   -- late, and bad (NULL email)
-CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
--- Expect (a): WINDOW_START = 2026-03-01 08:00, WINDOW_END = 2026-03-01 10:00, ROWS_IN_WINDOW = 6
---             (the late row + the five 10:00 rows re-checked by the look-back)
--- Expect (b): 80111 ELEMENT_COUNT 6 UNEXPECTED 2 (9002 again + 9006)
-UPDATE DQ_DATASET SET INCR_LOOKBACK_MINUTES = 0 WHERE DATASET_ID = 8011;
-
--- ‚îÄ‚îÄ 5. A run with an execution ERROR does not move the watermark ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
-INSERT INTO DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA (ROW_ID, USER_ID, STATUS, SCORE, CREATED_AT, EMAIL, ISSUES, START_VAL, END_VAL) VALUES
-    (9007, 9007, 'Active', 90, '2026-03-01 11:00:00', 'n7@test.com', NULL, 1, 2);
-INSERT INTO DQ_RULE_CONFIG (RULE_CONFIG_ID, EXPECTATION_ID, DATASET_ID, EXPECTATION_NAME, EXPECTATION_TYPE,
-                            KWARGS, DIMENSION, COLUMN_NAME, RULE_DESCRIPTION, CHECK_TYPE, SEVERITY, DQ_ENGINE,
-                            IS_ACTIVE, ERROR_FLAG, CREATED_BY, CREATED_TIMESTAMP)
-SELECT 80116, 2, 8011, 'expect_column_values_to_not_be_null', 'expect_column_values_to_not_be_null',
-       '{"column": "NO_SUCH_COLUMN"}', 'COMPLETENESS', 'NO_SUCH_COLUMN', 'Broken on purpose',
-       'EXPECT_COLUMN_VALUES_TO_NOT_BE_NULL', 'LOW', 'SQL', TRUE, TRUE, CURRENT_USER(), CURRENT_TIMESTAMP();
-CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
--- Expect: returns 400; (a) RUN_STATUS = ERROR, WINDOW_END = 2026-03-01 11:00
--- Expect (c): WATERMARK_VALUE still 2026-03-01 10:00
-SELECT STEP_NAME, STATUS, LOG_MESSAGE FROM DQ_RULE_AUDIT_LOG
-WHERE DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM DQ_DATASET_RUN_LOG WHERE DATASET_ID = 8011)
-  AND STEP_NAME IN ('INCREMENTAL_WINDOW', 'WATERMARK_UPDATE');
--- Expect: WATERMARK_UPDATE SKIPPED "Run ended in ERROR: watermark not moved"
-
-UPDATE DQ_RULE_CONFIG SET IS_ACTIVE = FALSE WHERE RULE_CONFIG_ID = 80116;
-CALL EXECUTE_DQ_RULES_MASTER(8011, 2);
--- Expect (a): window (10:00, 11:00], ROWS_IN_WINDOW = 1 (row 9007 was not skipped); (c) watermark 11:00
-
--- ‚îÄ‚îÄ 6. Selective run re-checks the last window and never moves the watermark ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
-CALL EXECUTE_DQ_RULES_MASTER(8011, 2, '80111');
--- Expect (a): RUN_SCOPE = SELECTIVE, RUN_MODE = INCREMENTAL, same window as step 5b; (c) unchanged
-
--- ‚îÄ‚îÄ 7. Forced FULL run: whole table, watermark reset to the table maximum ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
-CALL EXECUTE_DQ_RULES_MASTER(8011, 2, NULL, 'FULL');
--- Expect (a): RUN_MODE = FULL; (b) 80111 ELEMENT_COUNT = BASE_ROWS + 7, UNEXPECTED includes 9002 and 9006
--- Expect (c): WATERMARK_VALUE = 2026-03-01 11:00, LAST_RUN_MODE = FULL, LAST_FULL_RUN_AT updated
-
--- ‚îÄ‚îÄ 8. Project run passes the mode through ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
-CALL EXECUTE_DQ_RULES_PROJECT(801, 2, 'AUTO');
--- Expect: dataset 8011 runs INCREMENTAL with ROWS_IN_WINDOW = 0 (nothing new since step 7)
-
--- ‚îÄ‚îÄ 9. Cumulative view: totals of incremental results since each rule's last full run ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
-SELECT * FROM VW_DQ_RULE_RESULTS_CUMULATIVE WHERE DATASET_ID = 8011 ORDER BY RULE_CONFIG_ID;
--- Expect: LAST_FULL_RUN_ID = the step 7 run; INCREMENTAL_RUNS counts only runs after it
-
--- ‚îÄ‚îÄ Cleanup (optional): back to the plain demo/07 state ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ‚îÄ
--- DELETE FROM DQ_FRAMEWORK.DQ_SAMPLE.TEST_DATA WHERE ROW_ID >= 9000;
--- DELETE FROM DQ_RULE_CONFIG WHERE RULE_CONFIG_ID IN (80115, 80116);
--- DELETE FROM DQ_DATASET_WATERMARK WHERE DATASET_ID = 8011;
--- UPDATE DQ_DATASET SET IS_INCREMENTAL = NULL, INCR_DATE_COLUMN_1 = NULL, INCR_LOOKBACK_MINUTES = NULL WHERE DATASET_ID = 8011;
-*
-‡œùŸ 10a5c26e1404c605d36e14f363ba7301
+õËùŸ a2bca4d1a07d2d8ba9f6cb389b86936c
 òY
 demo/09_schema_drift_test.sql X-- Schema drift (V1.9.0): end-to-end test on a copy of the sample table (dataset 8021).
 -- Prerequisites: V1.9.0 + procedures + handlers deployed, and demo/07_sample_library_setup.sql run
@@ -15201,7 +16870,7 @@ CALL SP_SCHEMA_DRIFT_SCAN();
 -- DELETE FROM DQ_RULE_CONFIG WHERE DATASET_ID = 8021;  DELETE FROM DQ_DATASET WHERE DATASET_ID = 8021;
 -- DELETE FROM DQ_SCHEMA_DRIFT_LOG WHERE DATASET_ID = 8021;  DELETE FROM DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = 8021;
 *
-‡œùŸ 044046628f5e1c6ddbd621b6ad1dc2d3
+õËùŸ a0cd046b667a7752cfb53f869ab38f02
 Í
 "dq_native_app/app/setup_script.sqló-- DQ Framework Native App: setup script (hand-written; runs on install and every upgrade).
 -- scripts/framework.sql is generated by build.py from the repo's ddl_dml/ and procedures/.
@@ -15240,7 +16909,7 @@ GRANT USAGE ON STREAMLIT core.dq_app TO APPLICATION ROLE app_admin;
 GRANT USAGE ON SCHEMA METADATA TO APPLICATION ROLE app_admin;
 GRANT USAGE ON PROCEDURE METADATA.SP_ENABLE_COST_VIEWS() TO APPLICATION ROLE app_admin;
 *
-‡œùŸ 3adce16705f39a6f64be774cfbec0323
+õËùŸ 0460a9b474c66ddcaa6ba16083f7849f
 ˘b
 early_access_rollout.sql∞b-- Consolidated SQL for secure early-access Streamlit rollout with RBAC, cost tracking, and read-only enforcement
 -- ‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê‚ïê
@@ -15451,7 +17120,7 @@ SHOW RESOURCE MONITORS LIKE 'DQ_EARLY_ACCESS_MONITOR';
 -- GRANT USAGE ON STREAMLIT DQ_FRAMEWORK.APP.DQAPP_EA TO ROLE DQ_APP_VIEWER;
 -- (repeat read-only grants from Section 4 for DQ_APP_VIEWER)
 *
-‡œùŸ f9add32d5b6e183312e14c8fce0b0ecf
+õËùŸ 77ebe4ea2ca39518fe608a635a043c8f
 ˇ/
  infra/V0.0.0__platform_setup.sqlÆ/-- Platform bootstrap for the DQ Framework: owner role, warehouse, compute pool, database/schemas, ownership
 -- Co-authored with CoCo
@@ -15543,7 +17212,7 @@ GRANT OWNERSHIP ON ALL STAGES     IN DATABASE DQ_FRAMEWORK           TO ROLE DWH
 -- Tasks must be suspended to change owner; framework tasks are created suspended.
 GRANT OWNERSHIP ON ALL TASKS      IN DATABASE DQ_FRAMEWORK           TO ROLE DWHBI_DEVELOPER COPY CURRENT GRANTS;
 *
-‡œùŸ b6baaddfd50ceb66590346b04c0d635b
+õËùŸ fbe3b7fb2e055c8c33fc6774a1209e95
 êÅ
 Cprocedures/Handlers/R__sp_column_distinct_values_to_contain_set.sqlõÄUSE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -15857,7 +17526,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ 5ea526505df561cecb9b311b4fea7fab
+õËùŸ f2a2d11dca850504fd5efce18436ff2e
 Â–
 :procedures/Handlers/R__sp_column_pair_a_greater_than_b.sql˘œ-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -16314,7 +17983,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ a32f72f5275558c2a55fab46404f1c0b
+õËùŸ 0abef274441b196694b0c5752b26b408
 ∑Ω
 5procedures/Handlers/R__sp_column_pair_equal_check.sql–º-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -16715,7 +18384,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 1d232322eb46b2a1fc42f581c6eb34f6
+õËùŸ 152c78139bb78cc3d9171337b632e8ec
 “ø
 6procedures/Handlers/R__sp_column_pair_in_set_check.sqlÍæ-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -17109,7 +18778,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 971e4ed85ad24ef5d5b4943aae368596
+õËùŸ 8777548c11aceedbe9585d4a7410b7f2
 åî
 3procedures/Handlers/R__sp_column_to_exist_check.sqlßìUSE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -17444,534 +19113,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 9aa898eb6327d930947fabdab01dad4c
-°Ú
-;procedures/Handlers/R__sp_compound_columns_unique_check.sql¥Ò-- Set the context (Ensure the session is pointed to the correct location)
-USE DATABASE {{framework_db}};
-USE SCHEMA {{framework_schema}};
-
-CREATE OR REPLACE PROCEDURE SP_COMPOUND_COLUMNS_UNIQUE_CHECK("RULE" VARIANT)
-RETURNS NUMBER(38, 0)
-LANGUAGE SQL
-EXECUTE AS CALLER
-AS
-$$
-DECLARE
-    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
-    v_error_flag BOOLEAN DEFAULT TRUE;
-    -- Standard Framework Variables
-    v_sql TEXT;
-    v_result RESULTSET;
-    v_total INT DEFAULT 0;
-    v_missing_count INT DEFAULT 0; -- Count of ignored rows for documentation
-    v_unexpected INT DEFAULT 0;
-    v_percent FLOAT DEFAULT 0;
-    v_status_code NUMBER;
-    v_allowed_deviation FLOAT DEFAULT 0;
-    v_error_message STRING;
-    v_step STRING DEFAULT 'INITIALIZATION';
-    v_run_id NUMBER DEFAULT -1;
-    v_column_list_array ARRAY; -- Input array of column names
-    v_column_list_str STRING;  -- Comma-separated list of column names (e.g., "col1","col2")
-    v_database_name STRING;
-    v_schema_name STRING;
-    v_table_name STRING;
-    v_data_asset_id NUMBER;
-    v_check_config_id NUMBER;
-    v_expectation_id NUMBER;
-    v_run_name STRING;
-    v_data_asset_name STRING;
-    v_expectation_name STRING;
-    v_dq_db_name STRING;
-    v_dq_schema_name STRING;
-    v_success_code NUMBER;
-    v_failed_code NUMBER;
-    v_execution_error NUMBER;
-    v_failed_records_table STRING;
-    v_failed_rows_cnt_limit NUMBER;
-    v_kwargs_variant VARIANT;
-    v_batch_id NUMBER DEFAULT -1;
-    v_procedure_name STRING DEFAULT 'SP_COMPOUND_COLUMNS_UNIQUE_CHECK';
-    v_stage_path STRING;
-    v_input_rule_str STRING;
-    v_log_message STRING;
-    v_rows_inserted NUMBER DEFAULT 0;
-    v_failed_rows_threshold INT DEFAULT 10000000;
-    
-    -- Expectation specific variables
-    v_ignore_row_if STRING DEFAULT 'NEVER';
-    v_ignore_condition STRING; -- SQL condition for ignoring rows
-    v_unexpected_condition_base STRING; -- WHERE clause base condition
-    v_non_ignored_count_expr STRING;
-    v_unexpected_percent_total FLOAT DEFAULT 0;
-    v_unexpected_percent_nonmissing FLOAT DEFAULT 0;
-    v_missing_percent FLOAT DEFAULT 0;
-    
-    -- Variables for dynamic source
-    v_dataset_type STRING;
-    v_sql_query STRING;
-    v_from_clause STRING;
-    
-    -- Variables for failed row keys enhancement
-    v_key_column_names STRING;
-    v_pk_column_names STRING;
-    v_ck_column_names STRING;
-    v_key_construct_expr STRING;
-    v_key_parts_list STRING;
-    v_observed_value VARIANT;
-
-    -- INCREMENTAL LOAD VARIABLES
-    v_is_incremental BOOLEAN;
-    v_incr_date_col_1 STRING;
-    v_incr_date_col_2 STRING;
-    v_last_validated_ts TIMESTAMP_NTZ;
-    v_incremental_filter STRING DEFAULT '';
-
-BEGIN
-    v_input_rule_str := TO_VARCHAR(RULE);
-
-    ----------------------------------------------------------------------------------------------------
-    -- 1. Load configuration
-    v_step := 'CONFIG_LOADING';
-    v_procedure_name := COALESCE(RULE:PROCEDURE_NAME::STRING, v_procedure_name);
-    v_run_id := COALESCE(RULE:DATASET_RUN_ID::NUMBER, -1);
-    v_check_config_id := COALESCE(RULE:RULE_CONFIG_ID::NUMBER, -1);
-
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Loading configuration');
-    
-    BEGIN
-        v_sql := 'SELECT DQ_DB_NAME, DQ_SCHEMA_NAME, SUCCESS_CODE, FAILED_CODE, EXECUTION_ERROR FROM DQ_JOB_EXEC_CONFIG LIMIT 1';
-        v_result := (EXECUTE IMMEDIATE v_sql);
-        LET v_config_cursor CURSOR FOR v_result;
-        FOR config_record IN v_config_cursor DO
-            v_dq_db_name := config_record.DQ_DB_NAME;
-            v_dq_schema_name := config_record.DQ_SCHEMA_NAME;
-            v_success_code := config_record.SUCCESS_CODE;
-            v_failed_code := config_record.FAILED_CODE;
-            v_execution_error := config_record.EXECUTION_ERROR;
-            BREAK;
-        END FOR;
-        IF (v_dq_db_name IS NULL OR v_dq_schema_name IS NULL OR v_success_code IS NULL OR v_failed_code IS NULL OR v_execution_error IS NULL ) THEN
-            v_error_message := 'Required Configurtion parameter is missing or NULL. Please check DQ_JOB_EXEC_CONFIG';
-            v_status_code := 400;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = 'Configuration Loading - failed' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-        END IF;
-        v_status_code := v_execution_error;
-    EXCEPTION
-        WHEN OTHER THEN
-            v_error_message := 'Error loading configuration: ' || SQLERRM;
-            v_status_code := 400;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-    END;
-
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Config loaded' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    ----------------------------------------------------------------------------------------------------
-    -- 2. Parse and validate the rule parameter (Build Column List and Ignore Condition)
-    v_step := 'RULE_PARSING';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', :v_input_rule_str);
-
-    IF (RULE IS NULL) THEN
-        v_error_message := 'Rule parameter is NULL';
-        v_status_code := v_execution_error;
-        UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-        RETURN v_status_code;
-    END IF;
-    
-    BEGIN
-        v_batch_id := COALESCE(RULE:BATCH_ID::NUMBER, -1);
-        v_run_id := COALESCE(RULE:DATASET_RUN_ID::NUMBER, -1);
-        v_data_asset_id := COALESCE(RULE:DATASET_ID::NUMBER, -1);
-        v_check_config_id := COALESCE(RULE:RULE_CONFIG_ID::NUMBER, -1);
-        v_expectation_id := COALESCE(RULE:EXPECTATION_ID::NUMBER, -1);
-        v_database_name := RULE:DATABASE_NAME::STRING;
-        v_schema_name := RULE:SCHEMA_NAME::STRING;
-        v_table_name := RULE:TABLE_NAME::STRING;
-        v_run_name := RULE:RUN_NAME::STRING;
-        v_data_asset_name := RULE:DATASET_NAME::STRING;
-        v_expectation_name := RULE:EXPECTATION_NAME::STRING;
-        v_dataset_type := RULE:DATASET_TYPE::STRING;
-        v_sql_query := RULE:CUSTOM_SQL::STRING;
-        v_key_column_names := RULE:KEY_COLUMN_NAMES::STRING;
-
-        v_kwargs_variant := PARSE_JSON(RULE:KWARGS);
-        v_error_flag := COALESCE(RULE:ERROR_FLAG::BOOLEAN, TRUE);
-        v_column_list_array := v_kwargs_variant:column_list::ARRAY;
-        v_allowed_deviation := COALESCE(v_kwargs_variant:mostly::FLOAT, 1.0);
-        v_failed_rows_cnt_limit := v_kwargs_variant:failed_row_count::NUMBER;
-        v_ignore_row_if := UPPER(COALESCE(v_kwargs_variant:ignore_row_if::STRING, 'NEVER')); -- Default 'never'
-        v_procedure_name := COALESCE(RULE:PROCEDURE_NAME::STRING, v_procedure_name);
-
-        -- INCREMENTAL LOAD PARAMETERS
-        v_is_incremental := COALESCE(RULE:IS_INCREMENTAL::BOOLEAN, FALSE);
-        v_incr_date_col_1 := RULE:INCR_DATE_COLUMN_1::STRING;
-        v_incr_date_col_2 := RULE:INCR_DATE_COLUMN_2::STRING;
-        v_last_validated_ts := RULE:LAST_VALIDATED_TIMESTAMP::TIMESTAMP_NTZ;
-
-
-        -- Validation
-        IF (v_column_list_array IS NULL OR ARRAY_SIZE(v_column_list_array) < 2) THEN
-            v_error_message := 'Required rule parameter column_list is missing or contains less than two columns.';
-            v_status_code := v_execution_error;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-        ELSEIF (UPPER(v_dataset_type) = 'TABLE' AND (v_database_name IS NULL OR v_schema_name IS NULL OR v_table_name IS NULL)) THEN
-            v_error_message := 'For DATASET_TYPE ''TABLE'', DATABASE_NAME, SCHEMA_NAME, and TABLE_NAME are required.';
-            v_status_code := v_execution_error;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-        ELSEIF (UPPER(v_dataset_type) = 'QUERY' AND v_sql_query IS NULL) THEN
-            v_error_message := 'For DATASET_TYPE ''QUERY'', a CUSTOM_SQL is required.';
-            v_status_code := v_execution_error;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-        END IF;
-        
-        -- Build the comma-separated list of columns, quoted for SQL
-        v_column_list_str := (
-            SELECT LISTAGG('"' || TRIM(value) || '"', ', ') WITHIN GROUP (ORDER BY SEQ) 
-            FROM TABLE(FLATTEN(input => :v_column_list_array))
-        );
-
-        -- Build the SQL condition to IGNORE rows
-        LET null_check_parts ARRAY := (
-            SELECT ARRAY_AGG('"' || TRIM(value) || '" IS NULL')
-            FROM TABLE(FLATTEN(input => :v_column_list_array))
-        );
-
-        v_ignore_condition := CASE 
-            WHEN v_ignore_row_if = 'NEVER' THEN 'FALSE'
-            WHEN v_ignore_row_if = 'ANY_VALUE_IS_MISSING' THEN ARRAY_TO_STRING(null_check_parts, ' OR ')
-            WHEN v_ignore_row_if = 'ALL_VALUES_ARE_MISSING' THEN ARRAY_TO_STRING(null_check_parts, ' AND ')
-            ELSE 'FALSE'
-        END;
-
-        -- The non-ignored count is essential for the base population (element_count)
-        v_non_ignored_count_expr := 'COUNT_IF(NOT (' || v_ignore_condition || '))';
-
-        -- The base condition for finding duplicates (used in the CTE/subquery)
-        v_unexpected_condition_base := v_column_list_str;
-
-    EXCEPTION
-        WHEN OTHER THEN
-            v_error_message := 'Error parsing rule parameter or building column/ignore condition: ' || SQLERRM;
-            v_status_code := v_execution_error;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message, LOG_MESSAGE = :v_input_rule_str WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-    END;
-
-    -- Dynamically build the FROM clause
-    IF (UPPER(v_dataset_type) = 'QUERY') THEN
-        v_from_clause := FN_DQ_WINDOW_SOURCE('(' || v_sql_query || ') AS custom_query_source', RULE);
-    ELSE
-        v_from_clause := FN_DQ_WINDOW_SOURCE('"' || v_database_name || '"."' || v_schema_name || '"."' || v_table_name || '"', RULE);
-    END IF;
-
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Input rule parsing completed.' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    ----------------------------------------------------------------------------------------------------
-    -- 3. Construct Incremental Filter
-    v_step := 'CONSTRUCT_INCREMENTAL_FILTER';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Checking for incremental load logic');
-
-    IF (v_is_incremental = TRUE AND v_last_validated_ts IS NOT NULL) THEN
-        LET v_incr_col STRING := COALESCE(v_incr_date_col_1, v_incr_date_col_2);
-
-        IF (v_incr_col IS NOT NULL) THEN
-            v_incremental_filter := ' AND "' || v_incr_col || '" > ''' || v_last_validated_ts::STRING || '''';
-            v_log_message := 'Incremental filter applied on ' || v_incr_col || ' > ' || v_last_validated_ts::STRING;
-        ELSE
-            v_log_message := 'Incremental enabled, but no INCR_DATE_COLUMN found. Executing full load for DQ.';
-        END IF;
-    ELSE
-        v_log_message := IFF(COALESCE(TRY_TO_BOOLEAN(RULE:INCR_ACTIVE::STRING), FALSE), 'Incremental window applied to source: ' || RULE:INCR_COL::STRING || ' > ' || COALESCE(RULE:WINDOW_START::STRING, '-') || ' and <= ' || RULE:WINDOW_END::STRING, 'Full scope: no incremental window for this rule.');
-    END IF;
-    
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    ----------------------------------------------------------------------------------------------------
-    -- 4. Execute the main data quality check query (Find Duplicates)
-    v_step := 'MAIN_QUERY';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Starting uniqueness check query');
-
-    -- We use a CTE with a Window Function (COUNT OVER PARTITION) to efficiently find duplicates.
-    v_sql := 'WITH RowCheck AS (
-                  SELECT 
-                      *,
-                      -- ROW_NUMBER() will be > 1 for every duplicate row based on the compound key.
-                      ROW_NUMBER() OVER (PARTITION BY ' || v_unexpected_condition_base || ' ORDER BY 1) AS rn
-                  FROM ' || v_from_clause || ' 
-                  WHERE 1=1 ' || v_incremental_filter || '
-              )
-              SELECT
-                  ' || v_non_ignored_count_expr || ' AS total_count, -- Total non-ignored rows
-                  COUNT_IF(' || v_ignore_condition || ') AS missing_count, -- Ignored rows count
-                  COUNT_IF(RC.rn > 1 AND NOT (' || v_ignore_condition || ')) AS unexpected_count -- Duplicates, excluding ignored rows
-              FROM RowCheck RC';
-
-    IF (v_error_message IS NULL) THEN
-        BEGIN
-            v_result := (EXECUTE IMMEDIATE v_sql);
-            LET v_cursor CURSOR FOR v_result;
-            
-            FOR record IN v_cursor DO
-                v_total := COALESCE(record.total_count, 0); -- Total non-ignored rows (Element Count)
-                v_missing_count := COALESCE(record.missing_count, 0); -- Ignored rows
-                v_unexpected := COALESCE(record.unexpected_count, 0); -- Duplicates
-                BREAK;
-            END FOR;
-            
-            -- Calculations
-            v_missing_percent := CASE WHEN v_total = 0 THEN 0 ELSE (v_missing_count::FLOAT / v_total) END;
-            
-            LET total_population INT := v_total; 
-            v_unexpected_percent_total := CASE WHEN total_population = 0 THEN 0 ELSE (v_unexpected::FLOAT) / total_population END;
-            
-            v_percent := v_unexpected_percent_total; -- Primary metric for framework success/fail
-
-            v_status_code := CASE WHEN v_percent <= (1 - v_allowed_deviation) THEN v_success_code ELSE v_failed_code END;
-        EXCEPTION
-            WHEN OTHER THEN
-                v_error_message := 'Error in main query execution: ' || SQLERRM || ' SQL: ' || v_sql;
-                v_status_code := v_execution_error;
-                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-                RETURN v_status_code;
-        END;
-    END IF;
-
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Validation done. Duplicates found: ' || :v_unexpected WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    ----------------------------------------------------------------------------------------------------
-    -- 5. Capture Failed Row Keys (Capture the rows marked as rn > 1 AND NOT ignored)
-    v_step := 'CAPTURE_FAILED_KEYS';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Processing failed row keys');
-    
-    IF (v_unexpected > 0 AND UPPER(v_dataset_type) = 'TABLE' AND v_error_flag = TRUE) THEN
-        BEGIN
-            -- 1. Try to get PK from Metadata
-            v_sql := 'SELECT PRIMARY_KEY_COLUMNS, CANDIDATE_KEY_COLUMNS FROM DQ_DATASET WHERE DATASET_ID = ' || v_data_asset_id;
-            v_result := (EXECUTE IMMEDIATE v_sql);
-            LET v_pk_cursor CURSOR FOR v_result;
-            FOR pk_record IN v_pk_cursor DO
-                
-                v_pk_column_names := ARRAY_TO_STRING(PARSE_JSON(pk_record.PRIMARY_KEY_COLUMNS):primary_key, ',');
-                v_ck_column_names := pk_record.CANDIDATE_KEY_COLUMNS;
-                BREAK;
-            END FOR;
-
-            -- 2. Determine which columns act as the "Key" for the log
-            IF (v_pk_column_names IS NOT NULL AND TRIM(v_pk_column_names) != '') THEN
-                v_key_column_names := v_pk_column_names;
-                v_log_message := 'Using Primary Key ('||v_key_column_names||') for failed row key capture.';
-            ELSEIF (v_ck_column_names IS NOT NULL AND TRIM(v_ck_column_names) != '') THEN
-                v_key_column_names := v_ck_column_names;
-                v_log_message := 'Primary key not found, using Candidate Key ('||v_key_column_names||') for failed row key capture.';
-            ELSE
-                -- If no PK exists, we use the columns involved in the uniqueness check as the key
-                v_key_column_names := REPLACE(v_column_list_str, '"', ''); -- Remove quotes
-                v_log_message := 'No Primary/Candidate Key found. Using checked columns ('||v_key_column_names||') as the key.';
-            END IF;
-
-            -- 3. Execute Insert if keys are valid
-            IF (v_key_column_names IS NOT NULL) THEN
-                SELECT LISTAGG('''' || TRIM(value) || '''' || ', "' || TRIM(value) || '"', ', ') WITHIN GROUP (ORDER BY seq)
-                INTO v_key_parts_list
-                FROM TABLE(SPLIT_TO_TABLE(:v_key_column_names, ','));
-                
-                v_key_construct_expr := 'OBJECT_CONSTRUCT(' || v_key_parts_list || ')';
-                
-                v_sql := 'INSERT INTO DQ_FAILED_ROW_KEYS (DATASET_RUN_ID, RULE_CONFIG_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FAILED_KEY)
-                          WITH Duplicates AS (
-                              SELECT 
-                                  *,
-                                  ROW_NUMBER() OVER (PARTITION BY ' || v_unexpected_condition_base || ' ORDER BY 1) AS rn
-                              FROM ' || v_from_clause || '
-                              WHERE 1=1 ' || v_incremental_filter || '
-                          )
-                          SELECT ' || v_run_id || ', ' || v_check_config_id || ', ''' || v_database_name || ''', ''' || v_schema_name || ''', ''' || v_table_name || ''', 
-                                 ' || v_key_construct_expr || '
-                          FROM Duplicates
-                          WHERE rn > 1 AND NOT (' || v_ignore_condition || ')' ||
-                          CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
-                
-                EXECUTE IMMEDIATE v_sql;
-                v_rows_inserted := SQLROWCOUNT;
-                v_log_message := v_rows_inserted || ' keys of failed rows captured. ' || v_log_message;
-            END IF;
-        EXCEPTION
-            WHEN OTHER THEN
-                v_error_message := 'Error capturing failed row keys: ' || SQLERRM;
-                v_status_code := v_execution_error;
-                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-                RETURN v_status_code;
-        END;
-    ELSEIF (v_unexpected > 0 AND UPPER(v_dataset_type) = 'TABLE' AND v_error_flag = FALSE) THEN
-        v_log_message := 'Error record capture skipped due to configuration (ERROR_FLAG = FALSE).';
-    ELSE
-        v_log_message := 'No failed rows or source is QUERY type. Skipping failed key capture.';
-    END IF;
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    ----------------------------------------------------------------------------------------------------
-    -- 6. Handle and log failed records
-    v_step := 'INSERT_FAILED_RECORDS';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Processing failed records');
-
-    IF (v_unexpected > 0 AND v_error_flag = TRUE) THEN
-        BEGIN
-            -- 1. Construct standard failure table name: <DATASET_NAME>_DQ_FAILURE
-            -- Remove special characters from dataset name to ensure valid table identifier
-            LET v_clean_dataset_name STRING := REGEXP_REPLACE(v_data_asset_name, '[^a-zA-Z0-9]', '_');
-            v_failed_records_table := v_clean_dataset_name || '_DQ_FAILURE';
-            LET v_full_target_table_name STRING := '"' || v_dq_db_name || '"."DQ_ERRORS"."' || v_failed_records_table || '"';
-
-            -- 2. Create Failure Table IF NOT EXISTS (Clone Source Structure + Add Audit Cols)
-            v_sql := 'CREATE TABLE IF NOT EXISTS ' || v_full_target_table_name || ' AS ' ||
-                     'SELECT ' ||
-                     v_run_id || '::NUMBER(38,0) AS DATASET_RUN_ID, ' ||
-                     v_data_asset_id || '::NUMBER(38,0) AS DATASET_ID, ' ||
-                     v_check_config_id || '::NUMBER(38,0) AS RULE_CONFIG_ID, ' ||
-                     'CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, ' ||
-                     ' * FROM ' || v_from_clause || ' WHERE 1=0';
-            EXECUTE IMMEDIATE v_sql;
-
-            IF (v_unexpected < v_failed_rows_threshold OR (v_failed_rows_cnt_limit IS NOT NULL AND v_failed_rows_cnt_limit > 0)) THEN
-                -- Direct Insert Logic using CTE to identify duplicates
-                v_sql := 'INSERT INTO ' || v_full_target_table_name || ' ' ||
-                          'WITH Duplicates AS (
-                              SELECT 
-                                  *,
-                                  ROW_NUMBER() OVER (PARTITION BY ' || v_unexpected_condition_base || ' ORDER BY 1) AS rn
-                              FROM ' || v_from_clause || '
-                              WHERE 1=1 ' || v_incremental_filter || '
-                          )
-                          SELECT 
-                              ' || v_run_id || ', 
-                              ' || v_data_asset_id || ', 
-                              ' || v_check_config_id || ', 
-                              CURRENT_TIMESTAMP(),
-                              * EXCLUDE(rn)
-                          FROM Duplicates
-                          WHERE rn > 1 AND NOT (' || v_ignore_condition || ')' || 
-                          CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
-
-                CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
-                v_rows_inserted := v_capture_rows;
-                v_log_message := v_rows_inserted || ' rows inserted directly into failed records table: ' || v_failed_records_table;
-            ELSE
-                v_log_message := 'Skipping full failed record capture due to large volume.';
-            END IF;
-        EXCEPTION
-            WHEN OTHER THEN
-                v_error_message := 'Failed to process failed records: ' || SQLERRM;
-                v_status_code := v_execution_error;
-                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-                RETURN v_status_code;
-        END;
-    ELSEIF (v_unexpected > 0 AND v_error_flag = FALSE) THEN
-        v_log_message := 'Error record capture skipped due to configuration (ERROR_FLAG = FALSE).';
-    ELSE
-        v_failed_records_table := 'No Failed Records';
-        v_log_message := 'No failed records found.';
-    END IF;
-
-    v_observed_value := NULL;
-
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    ----------------------------------------------------------------------------------------------------
-    -- 7. Insert results into the DQ_RULE_RESULTS table
-    v_step := 'INSERT_DQ_RESULTS_TABLE';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Loading results');
-
-    IF (v_error_message IS NULL) THEN
-        BEGIN
-            -- Construct JSONs safely using OBJECT_CONSTRUCT (Best Practice)
-            LET v_details_obj VARIANT := OBJECT_CONSTRUCT(
-                'column_list', v_column_list_array,
-                'ignore_row_if', v_ignore_row_if
-            );
-            LET v_results_obj VARIANT := OBJECT_CONSTRUCT(
-                'element_count', v_total,
-                'unexpected_count', v_unexpected,
-                'unexpected_percent', v_percent * 100,
-                'missing_count', v_missing_count,
-                'missing_percent', v_missing_percent * 100,
-                'failed_records_table', v_failed_records_table
-            );
-
-            -- Safe string conversion for SQL injection
-            LET v_safe_details_str STRING := REPLACE(REPLACE(TO_JSON(v_details_obj), '\\', '\\\\'), '\'', '\'\'');
-            LET v_safe_results_str STRING := REPLACE(REPLACE(TO_JSON(v_results_obj), '\\', '\\\\'), '\'', '\'\'');
-            LET v_safe_rule_str STRING := REPLACE(REPLACE(COALESCE(RULE::STRING, 'null'), '\\', '\\\\'), '\'', '\'\'');
-            LET v_safe_run_name STRING := REPLACE(COALESCE(v_run_name, 'null'), '\'', '\'\'');
-            LET v_safe_dataset_name STRING := REPLACE(COALESCE(v_data_asset_name, 'null'), '\'', '\'\'');
-            LET v_safe_expectation_name STRING := REPLACE(COALESCE(v_expectation_name, 'null'), '\'', '\'\'');
-
-            LET v_observed_value_sql_inject STRING := 'NULL::VARIANT';
-
-            v_sql := 'INSERT INTO "' || v_dq_db_name || '"."' || v_dq_schema_name || '".DQ_RULE_RESULTS (
-                BATCH_ID, DATASET_RUN_ID, DATASET_ID, RULE_CONFIG_ID, EXPECTATION_ID, RUN_NAME, RUN_TIMESTAMP, DATASET_NAME,
-                EXPECTATION_CONFIG, IS_SUCCESS, RESULTS, EXPECTATION_NAME, DETAILS, ELEMENT_COUNT, MISSING_COUNT, MISSING_PERCENT,
-                OBSERVED_VALUE, UNEXPECTED_COUNT, UNEXPECTED_PERCENT, UNEXPECTED_PERCENT_TOTAL, FAILED_ROWS
-                )
-                SELECT
-                ' || COALESCE(v_batch_id::STRING, 'null') || ', ' ||
-                COALESCE(v_run_id::STRING, 'null') || ', ' ||
-                COALESCE(v_data_asset_id::STRING, 'null') || ', ' ||
-                COALESCE(v_check_config_id::STRING, 'null') || ', ' ||
-                COALESCE(v_expectation_id::STRING, 'null') || ', \'' || v_safe_run_name || '\', CURRENT_TIMESTAMP(), \'' || v_safe_dataset_name || '\', 
-                PARSE_JSON(\'' || v_safe_rule_str || '\'), ' || 
-                CASE WHEN v_status_code = v_success_code THEN 'TRUE' ELSE 'FALSE' END || ', 
-                PARSE_JSON(\'' || v_safe_results_str || '\'), 
-                \'' || v_safe_expectation_name || '\', 
-                PARSE_JSON(\'' || v_safe_details_str || '\'), ' ||
-                COALESCE(v_total::STRING, 'null') || ', ' ||
-                COALESCE(v_missing_count::STRING, 'null') || ', ' ||
-                COALESCE(v_missing_percent * 100::STRING, 'null') || ', ' ||
-                v_observed_value_sql_inject || ', ' ||
-                COALESCE(v_unexpected::STRING, 'null') || ', ' ||
-                COALESCE(v_percent * 100::STRING, 'null') || ', ' ||
-                COALESCE(v_unexpected_percent_total * 100::STRING, 'null') || ', NULL::VARIANT';
-
-            EXECUTE IMMEDIATE v_sql;
-        EXCEPTION
-            WHEN OTHER THEN
-                v_error_message := 'Failed to insert into DQ_RULE_RESULTS: ' || SQLERRM;
-                v_status_code := v_execution_error;
-                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'FAILED', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-                RETURN v_status_code;
-        END;
-    END IF;
-
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Results is loaded' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    RETURN v_status_code;
-
-EXCEPTION
-    WHEN OTHER THEN
-        BEGIN
-            v_error_message := 'Global exception in step ' || COALESCE(v_step, 'UNKNOWN') || ': ' || SQLERRM;
-
-            INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, END_TIMESTAMP, STATUS, ERROR_MESSAGE)
-            VALUES (COALESCE(v_run_id, -1), COALESCE(v_check_config_id, -1), COALESCE(v_procedure_name, 'SP_COMPOUND_COLUMNS_UNIQUE_CHECK'), COALESCE(v_step, 'UNKNOWN'), CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), 'FAILED', v_error_message);
-
-        EXCEPTION WHEN OTHER THEN NULL;
-        END;
-        RETURN COALESCE(v_execution_error, 400);
-END;
-$$;
-*
-‡œùŸ 96652203c44879f19860c32c16dee13e
+õËùŸ 03011f23bb8e7a64a56c6075773c8135
 ›∂
 -procedures/Handlers/R__sp_data_type_check.sql˛µ-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -18820,7 +19962,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 8bf9634d1ca5180dc5f079712a71fdc9
+õËùŸ c9ff61610796e1521301a4429af77225
 æ
 =procedures/Handlers/R__sp_distinct_values_equal_set_check.sql–~USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -19130,7 +20272,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ e929a300fc995e73e9346402323029d0
+õËùŸ cc07ff07c7ec5eaaab405cb26692dafd
 ‡Ä
 :procedures/Handlers/R__sp_distinct_values_in_set_check.sqlıUSE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -19444,7 +20586,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ 8e4a8e424135a4eafab466aa249e7ce4
+õËùŸ 6daa23fa9371f8a5ae861f3ade16826b
 êó
 -procedures/Handlers/R__sp_freshness_check.sql±ñ-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -19773,7 +20915,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 8f714fb3caf3b28764f7d5ce7c5850fe
+õËùŸ 027620f6ede002719c03b60cf480245e
 Ö¥
 5procedures/Handlers/R__sp_max_value_between_check.sqlû≥-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -20160,7 +21302,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 39dd5f36cd17153d33eebba06a02d193
+õËùŸ 417c81b25eea6cb444385dad09a50f61
 ≤ñ
 .procedures/Handlers/R__sp_mean_range_check.sql“ï-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -20476,7 +21618,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 8f253af381aef761cbe866077eb5cc3e
+õËùŸ db1f582315f223569f949a456793f7e0
 ƒñ
 0procedures/Handlers/R__sp_median_range_check.sql‚ïUSE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -20788,7 +21930,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 0710ca923f16d17d1baf621bd0a151d4
+õËùŸ ab1bb6d8a77a14b0dbdc12a799028999
 Ú≥
 5procedures/Handlers/R__sp_min_value_between_check.sqlã≥-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -21176,7 +22318,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ ac38cbfce802978b89e2ed0d81bba79b
+õËùŸ a413bfdeb38a3827c92a1c842912b1d4
 éü
 <procedures/Handlers/R__sp_most_common_value_in_set_check.sql†û-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -21547,7 +22689,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ 63823fee449164d59f57650c8855a866
+õËùŸ 22131f3e712055fb473b223a17eab44b
 ªÈ
 9procedures/Handlers/R__sp_multicolumn_sum_equal_check.sql–Ë-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -22070,7 +23212,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ 3ddc94192ce45a16e8537e45f33e416d
+õËùŸ 1ead12c6927e0a666ba2dfacf2486c06
 ˘√
 ,procedures/Handlers/R__sp_not_null_check.sqlõ√USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -22501,7 +23643,7 @@ EXCEPTION
         RETURN COALESCE(v_execution_error, 400);
 END;
 ';*
-‡œùŸ dcfe36197da3868406b90bba7f86659d
+õËùŸ 42f2579724c6759e0f9c7e293cef5c28
 –»
 -procedures/Handlers/R__sp_null_only_check.sqlÒ«-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -22928,7 +24070,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 67286f7eaadaad593c08389eb8fd097e
+õËùŸ 7462fbdb757e37f823113414a6b60fe8
 „[
 ?procedures/Handlers/R__sp_proportion_non_null_between_check.sqlÛZUSE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -23177,7 +24319,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ 9c51e1f57a5040aa89c648fa2c27eb7f
+õËùŸ 0cec98a290d6203b1797859747593341
 Ùõ
 Cprocedures/Handlers/R__sp_proportion_unique_value_between_check.sqlˇö-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -23536,7 +24678,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ f30415a57e5291d161f3ebc5832c74e3
+õËùŸ 0612e2ed9502069141b286311eb248e2
 ÊÇ
 /procedures/Handlers/R__sp_range_value_check.sqlÖÇ-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -24087,7 +25229,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ b27d2ca81288622abb4f1222ced62440
+õËùŸ a1de2e44b4fc94d568cde5a284b5aac8
 ¥ﬁ
 /procedures/Handlers/R__sp_regex_match_check.sql”›-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -24557,7 +25699,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 5e76a369ab2f933e782886f5cd9dce1f
+õËùŸ dda56a2ba751c05c223a69e4f06c225d
 πΩ
 4procedures/Handlers/R__sp_regex_match_list_check.sql”º-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -24944,7 +26086,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 7f64c40975431a9a1bd96dc04cd8398f
+õËùŸ 373c84fa6d7bcc32b274b5c68fcc7de2
 Ù›
 3procedures/Handlers/R__sp_regex_not_match_check.sqlè›-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -25412,7 +26554,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 02d44f726fb0e99745366e3ef79e8b1c
+õËùŸ 195530a059e89da3343519300cd78b95
 ‚¿
 8procedures/Handlers/R__sp_regex_not_match_list_check.sql¯ø-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -25804,7 +26946,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 64b079885ad20f8cd3d2f240fbadd44f
+õËùŸ acc00102928ca4a58a9a715944b26f5a
 ©≤
 7procedures/Handlers/R__sp_stdev_value_between_check.sql¿±-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -26190,7 +27332,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 221f6c26256bf55c1de3dd3bc8f390a6
+õËùŸ d151086f503cacd4db5a32761d23e39e
 Æ≠
 -procedures/Handlers/R__sp_sum_range_check.sqlœ¨-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -26580,7 +27722,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ ea995ca99fe09f1bf3b99f145172ea1f
+õËùŸ 17df6b267f328ebea2f84ec1bbcf50ce
 ±¢
 >procedures/Handlers/R__sp_table_column_count_between_check.sql¡°USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -26916,7 +28058,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 1ffcfe86194c4f9c4507f5c6bd9d21f8
+õËùŸ c32c09f0fe3eb70885c32b91a6427f06
 Ûõ
 <procedures/Handlers/R__sp_table_column_count_equal_check.sqlÖõ-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -27245,7 +28387,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 6142e6941335c321043f5d5b9515a656
+õËùŸ 9f42d22ce7eae615da31a1a406af39c7
 Î¢
 Dprocedures/Handlers/R__sp_table_columns_match_ordered_list_check.sqlı°USE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -27593,7 +28735,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ aa303bb6589ef3ad4bfd7ff53ccbdcfb
+õËùŸ ba68e4ffa5b7c9c6eef47b01b389f1d2
 ±∂
 ;procedures/Handlers/R__sp_table_columns_match_set_check.sqlƒµUSE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -27995,7 +29137,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 5a6eca8c46913df52adbc4954acbd1f2
+õËùŸ 9b2186806d0985b0354278d53f71df7c
 ﬁì
 3procedures/Handlers/R__sp_table_row_count_check.sql˘íUSE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -28308,7 +29450,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 8f03c24792cf6736c2fe2804b3660221
+õËùŸ 56097c430b5101869ad0aabeec4bb5bb
 ‘â
 9procedures/Handlers/R__sp_table_row_count_equal_check.sqlÈà-- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -28603,7 +29745,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 2c9a0851f5b5393739b121e2827efeb5
+õËùŸ d2e87f405c755352fa8e4463813996e1
 ˜≈
 Eprocedures/Handlers/R__sp_table_row_count_equal_other_table_check.sqlÄ≈-- SCD recon handler: uses INSERT_DATE_TIME for inactive-count existence check with MIN() fallback
 USE DATABASE {{framework_db}};
@@ -29084,7 +30226,7 @@ def main(session, RULE):
     return success_code if overall_pass else failed_code
 $$;
 *
-‡œùŸ e672fa6d7faa58d856f3f7581766cf76
+õËùŸ 64257a7654f3e3cf535311e6d6091d3d
 Õ9
 Eprocedures/Handlers/R__sp_table_row_count_equal_source_file_check.sql◊8-- Source-file to CORE row-count recon handler (reads sync counts from an audit-control table)
 USE DATABASE {{framework_db}};
@@ -29245,7 +30387,7 @@ def main(session, RULE):
     return success_code if overall_pass else failed_code
 $$;
 *
-‡œùŸ 67ae71d74ac64b1ff996051606f31d7b
+õËùŸ f82ed0000247c3afb76508cb0cbf9004
 ∆ƒ
 3procedures/Handlers/R__sp_unexpected_rows_check.sql·√-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -29614,7 +30756,7 @@ EXCEPTION WHEN OTHER THEN
 END;
 ';
 *
-‡œùŸ c6c0e0677789173918850b54ed726329
+õËùŸ 6c478a2ff351cd342eb8400c616c2af0
 ∂ô
 >procedures/Handlers/R__sp_unique_value_count_between_check.sql∆ò-- -- Set the context (Ensure the session is pointed to the correct location)
 USE DATABASE {{framework_db}};
@@ -29965,7 +31107,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ fe6fd3fbcd5c536177e5e1c73374d495
+õËùŸ 299da5768a6c3579e982563088c6cbaa
 ÜÒ
 ?procedures/Handlers/R__sp_unique_values_within_record_check.sqlï-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -30500,422 +31642,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ 710d3cf1c6bb2e04694e4b39fb47eae6
-«
-.procedures/Handlers/R__sp_uniqueness_check.sqlê«-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
--- Co-authored with CoCo
-USE DATABASE {{framework_db}};
-USE SCHEMA {{framework_schema}};
-CREATE OR REPLACE PROCEDURE SP_UNIQUENESS_CHECK("RULE" VARIANT)
-RETURNS NUMBER(38, 0)
-LANGUAGE SQL
-EXECUTE AS CALLER
-AS '
-DECLARE
-    v_capture_rows NUMBER DEFAULT 0; -- rows written by SP_CAPTURE_FAILED_ROWS (V1.9.0)
-    v_error_flag BOOLEAN DEFAULT TRUE;
-    v_sql TEXT;
-    v_result RESULTSET;
-    v_total INT DEFAULT 0;
-    v_unexpected INT DEFAULT 0;
-    v_percent FLOAT DEFAULT 0;
-    v_status_code NUMBER;
-    v_allowed_deviation FLOAT DEFAULT 0;
-    v_error_message STRING;
-    v_step STRING DEFAULT ''INITIALIZATION'';
-    v_run_id NUMBER DEFAULT -1;
-    v_column_nm STRING;
-    v_database_name STRING;
-    v_schema_name STRING;
-    v_table_name STRING;
-    v_data_asset_id NUMBER;
-    v_check_config_id NUMBER;
-    v_expectation_id NUMBER;
-    v_run_name STRING;
-    v_data_asset_name STRING;
-    v_expectation_name STRING;
-    v_dq_db_name STRING;
-    v_dq_schema_name STRING;
-    v_success_code NUMBER;
-    v_failed_code NUMBER;
-    v_execution_error NUMBER;
-    v_failed_records_table STRING;
-    v_failed_rows_cnt_limit NUMBER;
-    v_kwargs_variant VARIANT;
-    v_batch_id NUMBER DEFAULT -1;
-    v_procedure_name STRING;
-    v_stage_path STRING;
-    v_input_rule_str STRING;
-    v_log_message STRING;
-    v_rows_inserted NUMBER DEFAULT 0;
-    v_failed_rows_threshold INT DEFAULT 10000000;
-    v_dimension STRING;
-    v_observed_value VARIANT;
-
-    v_dataset_type STRING;
-    v_sql_query STRING;
-    v_from_clause STRING;
-    v_column_expr STRING;
-
-    v_unique_count INT DEFAULT 0;
-    v_missing_count INT DEFAULT 0;
-    v_unexpected_percent_total FLOAT DEFAULT 0;
-    v_unexpected_percent_nonmissing FLOAT DEFAULT 0;
-    v_missing_percent FLOAT DEFAULT 0;
-
-    v_key_column_names STRING;
-    v_pk_column_names STRING;
-    v_ck_column_names STRING;
-    v_key_construct_expr STRING;
-    v_key_parts_list STRING;
-    v_partial_unexpected_list VARIANT;
-
-    v_clean_dataset_name STRING;
-    v_full_target_table_name STRING;
-
-    v_column_profile VARIANT;
-    v_value_counts VARIANT;
-    v_col_unique_count NUMBER;
-    v_col_unique_percent FLOAT;
-
-BEGIN
-    v_input_rule_str := TO_VARCHAR(RULE);
-
-    v_step := ''CONFIG_LOADING'';
-    v_procedure_name := COALESCE(RULE:PROCEDURE_NAME::STRING, ''SP_UNIQUENESS_CHECK2'');
-    v_run_id := COALESCE(RULE:DATASET_RUN_ID::NUMBER, -1);
-    v_check_config_id := COALESCE(RULE:RULE_CONFIG_ID::NUMBER, -1);
-
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Loading configuration'');
-
-    BEGIN
-        v_sql := ''SELECT DQ_DB_NAME, DQ_SCHEMA_NAME, SUCCESS_CODE, FAILED_CODE, EXECUTION_ERROR FROM DQ_JOB_EXEC_CONFIG LIMIT 1'';
-        v_result := (EXECUTE IMMEDIATE v_sql);
-        LET v_config_cursor CURSOR FOR v_result;
-        FOR config_record IN v_config_cursor DO
-            v_dq_db_name := config_record.DQ_DB_NAME;
-            v_dq_schema_name := config_record.DQ_SCHEMA_NAME;
-            v_success_code := config_record.SUCCESS_CODE;
-            v_failed_code := config_record.FAILED_CODE;
-            v_execution_error := config_record.EXECUTION_ERROR;
-            BREAK;
-        END FOR;
-
-        IF (v_dq_db_name IS NULL OR v_dq_schema_name IS NULL) THEN
-            v_error_message := ''Required Configuration parameter is missing in DQ_JOB_EXEC_CONFIG'';
-            v_status_code := 400;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-        END IF;
-        v_status_code := v_execution_error; 
-    EXCEPTION
-        WHEN OTHER THEN
-            v_error_message := ''Error loading config: '' || SQLERRM;
-            v_status_code := 400;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-    END;
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = ''Config Loaded'' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    v_step := ''RULE_PARSING'';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', :v_input_rule_str);
-
-    BEGIN
-        v_column_nm := RULE:COLUMN_NAME::STRING;
-        v_database_name := RULE:DATABASE_NAME::STRING;
-        v_schema_name := RULE:SCHEMA_NAME::STRING;
-        v_table_name := RULE:TABLE_NAME::STRING;
-        v_dataset_type := RULE:DATASET_TYPE::STRING;
-        v_sql_query := RULE:CUSTOM_SQL::STRING;
-        v_data_asset_name := RULE:DATASET_NAME::STRING;
-        v_kwargs_variant := PARSE_JSON(RULE:KWARGS);
-        v_error_flag := COALESCE(RULE:ERROR_FLAG::BOOLEAN, TRUE);
-        v_allowed_deviation := COALESCE(v_kwargs_variant:mostly::FLOAT, 1.0);
-        v_failed_rows_cnt_limit := v_kwargs_variant:failed_row_count::NUMBER;
-        v_expectation_id := COALESCE(RULE:EXPECTATION_ID::NUMBER, -1);
-        v_dimension := RULE:DIMENSION;
-        v_data_asset_id := COALESCE(RULE:DATASET_ID::NUMBER, -1);
-        v_run_name := RULE:RUN_NAME::STRING;
-        v_expectation_name := RULE:EXPECTATION_NAME::STRING;
-        v_key_column_names := RULE:KEY_COLUMN_NAMES::STRING;
-
-        IF (v_column_nm IS NULL) THEN
-            v_error_message := ''COLUMN_NAME is required.'';
-            v_status_code := v_execution_error;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-        END IF;
-
-        IF (UPPER(v_dataset_type) = ''QUERY'') THEN
-             IF (v_sql_query IS NULL) THEN
-                 v_error_message := ''CUSTOM_SQL is required for QUERY type.'';
-                 v_status_code := v_execution_error;
-                 RETURN v_status_code;
-             END IF;
-             v_from_clause := FN_DQ_WINDOW_SOURCE(''('' || v_sql_query || '') AS custom_query_source'', RULE);
-             v_column_expr := ''"'' || v_column_nm || ''"'';
-        ELSE
-             IF (v_database_name IS NULL OR v_table_name IS NULL) THEN
-                 v_error_message := ''DATABASE_NAME and TABLE_NAME are required for TABLE type.'';
-                 v_status_code := v_execution_error;
-                 RETURN v_status_code;
-             END IF;
-             v_from_clause := FN_DQ_WINDOW_SOURCE(''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'', RULE);
-             v_column_expr := ''"'' || v_column_nm || ''"'';
-        END IF;
-    EXCEPTION
-        WHEN OTHER THEN
-            v_error_message := ''Parsing Error: '' || SQLERRM;
-            v_status_code := v_execution_error;
-            UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_status_code;
-    END;
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = ''Rule Parsed'' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    v_step := ''MAIN_QUERY'';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Validation'');
-
-    IF (v_error_message IS NULL) THEN
-        BEGIN
-            v_sql := ''SELECT (SELECT COUNT(*) FROM '' || v_from_clause || '') AS total_count, COUNT(DISTINCT col_val) AS unique_count, (SELECT COUNT(*) FROM '' || v_from_clause || '' WHERE '' || v_column_expr || '' IS NULL OR TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) = '''''''') AS missing_count, COALESCE(SUM(CASE WHEN val_count > 1 THEN 1 ELSE 0 END), 0) AS unexpected_count FROM (SELECT '' || v_column_expr || '' AS col_val, COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') as val_count FROM '' || v_from_clause || '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''') T'';
-
-            v_result := (EXECUTE IMMEDIATE v_sql);
-            LET v_cursor CURSOR FOR v_result;
-            FOR record IN v_cursor DO
-                v_total := COALESCE(record.total_count, 0);
-                v_unique_count := COALESCE(record.unique_count, 0);
-                v_missing_count := COALESCE(record.missing_count, 0);
-                v_unexpected := COALESCE(record.unexpected_count, 0);
-                BREAK;
-            END FOR;
-            
-            v_missing_percent := CASE WHEN v_total = 0 THEN 0 ELSE (v_missing_count::FLOAT / v_total) END;
-            v_unexpected_percent_total := CASE WHEN v_total = 0 THEN 0 ELSE (v_unexpected::FLOAT) / v_total END;
-            v_unexpected_percent_nonmissing := CASE WHEN (v_total - v_missing_count) = 0 THEN 0 ELSE (v_unexpected::FLOAT / (v_total - v_missing_count)) END;
-            v_percent := v_unexpected_percent_total;
-
-            v_status_code := CASE WHEN (1.0 - v_percent) >= v_allowed_deviation THEN v_success_code ELSE v_failed_code END;
-            v_log_message := ''Uniqueness adherence: '' || ((1.0 - v_percent) * 100)::STRING || ''%. Required: '' || (v_allowed_deviation * 100)::STRING || ''%.'';
-
-            v_observed_value := OBJECT_CONSTRUCT(
-                ''observed_uniqueness_percent'', (1.0 - v_percent) * 100,
-                ''unique_count'', v_unique_count,
-                ''element_count'', v_total,
-                ''missing_count'', v_missing_count,
-                ''unexpected_count'', v_unexpected
-            );
-        EXCEPTION
-            WHEN OTHER THEN
-                v_error_message := ''Validation Error: '' || SQLERRM;
-                v_status_code := v_execution_error;
-                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-                RETURN v_status_code;
-        END;
-    END IF;
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    v_step := ''CAPTURE_FAILED_KEYS'';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Key Capture'');
-
-    IF (v_unexpected > 0 AND UPPER(v_dataset_type) = ''TABLE'' AND v_error_flag = TRUE) THEN
-        BEGIN
-            v_sql := ''SELECT PRIMARY_KEY_COLUMNS FROM DQ_DATASET WHERE DATASET_ID = '' || v_data_asset_id;
-            v_result := (EXECUTE IMMEDIATE v_sql);
-            LET v_pk_cursor CURSOR FOR v_result;
-            FOR pk_record IN v_pk_cursor DO
-                v_pk_column_names := ARRAY_TO_STRING(PARSE_JSON(pk_record.PRIMARY_KEY_COLUMNS):primary_key, '','');
-                BREAK;
-            END FOR;
-            v_key_column_names := COALESCE(v_pk_column_names, v_key_column_names);
-
-            IF (v_key_column_names IS NOT NULL) THEN
-                SELECT LISTAGG('''''''' || TRIM(value) || '''''''' || '', '' || TRIM(value), '', '') WITHIN GROUP (ORDER BY seq)
-                INTO v_key_parts_list FROM TABLE(SPLIT_TO_TABLE(:v_key_column_names, '',''));
-                v_key_construct_expr := ''OBJECT_CONSTRUCT('' || v_key_parts_list || '')'';
-
-                v_sql := ''INSERT INTO DQ_FAILED_ROW_KEYS (DATASET_RUN_ID, RULE_CONFIG_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FAILED_KEY) SELECT '' ||
-                         v_run_id || '', '' || v_check_config_id || '', '''''' || COALESCE(v_database_name, ''N/A'') || '''''', '''''' || COALESCE(v_schema_name, ''N/A'') || '''''', '''''' || COALESCE(v_table_name, ''N/A'') || '''''', '' || v_key_construct_expr ||
-                         '' FROM '' || v_from_clause || 
-                         '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''' '' ||
-                         '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1'' ||
-                         CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
-                EXECUTE IMMEDIATE v_sql;
-                v_rows_inserted := SQLROWCOUNT;
-                v_log_message := v_rows_inserted || '' keys captured.'';
-            ELSE
-                 v_log_message := ''Skipped key capture - No Primary Key found.'';
-            END IF;
-        EXCEPTION
-             WHEN OTHER THEN 
-                v_log_message := ''Key Capture Failed: '' || SQLERRM;
-        END;
-    ELSEIF (v_unexpected > 0 AND UPPER(v_dataset_type) = ''TABLE'' AND v_error_flag = FALSE) THEN
-        v_log_message := ''Error record capture skipped due to configuration (ERROR_FLAG = FALSE).'';
-    ELSE
-         v_log_message := ''Skipped key capture - No unexpected rows or Query type.'';
-    END IF;
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    v_step := ''INSERT_FAILED_RECORDS'';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Failed Records'');
-
-    IF (v_unexpected > 0 AND v_error_flag = TRUE) THEN
-        BEGIN
-            v_clean_dataset_name := REGEXP_REPLACE(v_data_asset_name, ''[^a-zA-Z0-9]'', ''_'');
-            v_failed_records_table := v_clean_dataset_name || ''_DQ_FAILURE'';
-            v_full_target_table_name := ''"'' || v_dq_db_name || ''"."DQ_ERRORS"."'' || v_failed_records_table || ''"'';
-            
-            v_sql := ''CREATE TABLE IF NOT EXISTS '' || v_full_target_table_name || '' AS SELECT '' ||
-                     v_run_id || ''::NUMBER(38,0) AS DATASET_RUN_ID, '' ||
-                     v_data_asset_id || ''::NUMBER(38,0) AS DATASET_ID, '' ||
-                     v_check_config_id || ''::NUMBER(38,0) AS RULE_CONFIG_ID, '' ||
-                     ''CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, * FROM '' || v_from_clause || '' WHERE 1=0'';
-            EXECUTE IMMEDIATE v_sql;
-
-            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_from_clause || 
-                     '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''' '' ||
-                     '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1'' ||
-                     CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
-            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
-            v_rows_inserted := v_capture_rows;
-            v_log_message := v_rows_inserted || '' records stored in '' || v_failed_records_table;
-        EXCEPTION
-             WHEN OTHER THEN 
-                v_log_message := ''Failed Record Capture Error: '' || SQLERRM;
-                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-                RETURN 400;
-        END;
-    ELSEIF (v_unexpected > 0 AND v_error_flag = FALSE) THEN
-        v_log_message := ''Error record capture skipped due to configuration (ERROR_FLAG = FALSE).'';
-    ELSE
-        v_log_message := ''No failed records to capture.'';
-    END IF;
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    v_step := ''COMPUTE_ERROR_METRICS'';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Computing column profile metrics for error records'');
-    
-    IF (v_unexpected > 0) THEN
-        BEGIN
-            v_sql := ''SELECT 
-                        COUNT(DISTINCT '' || v_column_expr || '') AS unique_cnt,
-                        CASE WHEN COUNT(*) > 0 THEN (COUNT(DISTINCT '' || v_column_expr || '')::FLOAT / COUNT(*)) * 100 ELSE 0 END AS unique_pct
-                      FROM (SELECT * FROM '' || v_from_clause || '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> ''''''''''  || '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1) dup'';
-            
-            v_result := (EXECUTE IMMEDIATE v_sql);
-            LET v_profile_cursor CURSOR FOR v_result;
-            FOR profile_rec IN v_profile_cursor DO
-                v_col_unique_count := profile_rec.unique_cnt;
-                v_col_unique_percent := profile_rec.unique_pct;
-                BREAK;
-            END FOR;
-            
-            v_column_profile := OBJECT_CONSTRUCT(
-                ''column_name'', v_column_nm,
-                ''error_total_count'', v_unexpected,
-                ''error_unique_percent'', v_col_unique_percent,
-                ''error_unique_count'', v_col_unique_count,
-                ''missing_percentage'', v_missing_percent * 100,
-                ''missing_count'', v_missing_count
-            );
-            
-            v_sql := ''SELECT OBJECT_AGG(val, cnt) AS value_counts FROM (
-                        SELECT val, COUNT(*) AS cnt FROM (
-                            SELECT TRIM('' || v_column_expr || ''::STRING) AS val 
-                            FROM '' || v_from_clause || '' 
-                            WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM('' || v_column_expr || ''::STRING) <> '''''''' 
-                            QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1
-                        ) dup
-                        GROUP BY val
-                        ORDER BY cnt DESC
-                        LIMIT 1000
-                      )'';
-            
-            v_result := (EXECUTE IMMEDIATE v_sql);
-            LET v_vc_cursor CURSOR FOR v_result;
-            FOR vc_rec IN v_vc_cursor DO
-                v_value_counts := OBJECT_CONSTRUCT(''value_counts_without_nan'', vc_rec.value_counts);
-                BREAK;
-            END FOR;
-            
-            v_log_message := ''Column profile and value counts computed for error records'';
-        EXCEPTION
-            WHEN OTHER THEN
-                v_error_message := ''Error computing error metrics: '' || SQLERRM;
-                v_column_profile := NULL;
-                v_value_counts := NULL;
-                v_log_message := ''Warning: Could not compute error metrics - '' || SQLERRM;
-        END;
-    ELSE
-        v_column_profile := NULL;
-        v_value_counts := NULL;
-        v_log_message := ''No error records - skipping metrics computation'';
-    END IF;
-    
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-
-    v_step := ''INSERT_DQ_RESULTS_TABLE'';
-    INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
-    VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'', ''Results'');
-
-    IF (v_error_message IS NULL) THEN
-        BEGIN
-            LET v_details_obj VARIANT := OBJECT_CONSTRUCT(''column'', v_column_nm, ''mostly'', v_allowed_deviation);
-            LET v_results_obj VARIANT := OBJECT_CONSTRUCT(''element_count'', v_total, ''unexpected_count'', v_unexpected, ''unexpected_percent'', v_percent * 100, ''failed_records_table'', v_failed_records_table, ''missing_count'', v_missing_count);
-
-            LET v_safe_details_str STRING := REPLACE(REPLACE(TO_JSON(v_details_obj), ''\\\\'', ''\\\\\\\\''), '''''''', '''''''''''');
-            LET v_safe_results_str STRING := REPLACE(REPLACE(TO_JSON(v_results_obj), ''\\\\'', ''\\\\\\\\''), '''''''', '''''''''''');
-            LET v_safe_rule_str STRING := REPLACE(REPLACE(COALESCE(RULE::STRING, ''null''), ''\\\\'', ''\\\\\\\\''), '''''''', '''''''''''');
-
-            v_sql := ''INSERT INTO "'' || v_dq_db_name || ''"."'' || v_dq_schema_name || ''".DQ_RULE_RESULTS (
-                BATCH_ID, DATASET_RUN_ID, DATASET_ID, RULE_CONFIG_ID, EXPECTATION_ID, RUN_NAME, RUN_TIMESTAMP, DATASET_NAME,
-                EXPECTATION_CONFIG, IS_SUCCESS, RESULTS, EXPECTATION_NAME, DETAILS, ELEMENT_COUNT,
-                MISSING_COUNT, MISSING_PERCENT, OBSERVED_VALUE, PARTIAL_UNEXPECTED_COUNTS, PARTIAL_UNEXPECTED_INDEX_LIST, PARTIAL_UNEXPECTED_LIST,
-                UNEXPECTED_COUNT, UNEXPECTED_PERCENT, UNEXPECTED_PERCENT_NONMISSING, UNEXPECTED_PERCENT_TOTAL, UNEXPECTED_ROWS, DATA_ROWS, FAILED_ROWS, DIMENSION
-                ) SELECT '' || 
-                COALESCE(v_batch_id::STRING, ''null'') || '', '' || COALESCE(v_run_id::STRING, ''null'') || '', '' || COALESCE(v_data_asset_id::STRING, ''null'') || '', '' ||
-                COALESCE(v_check_config_id::STRING, ''null'') || '', '' || COALESCE(v_expectation_id::STRING, ''null'') || '', '''''' || REPLACE(COALESCE(v_run_name, ''null''), '''''''', '''''''''''') || '''''', CURRENT_TIMESTAMP(), '''''' || REPLACE(COALESCE(v_data_asset_name, ''null''), '''''''', '''''''''''') || '''''', 
-                PARSE_JSON('''''' || v_safe_rule_str || ''''''), '' || 
-                CASE WHEN v_status_code = v_success_code THEN ''TRUE'' ELSE ''FALSE'' END || '', 
-                PARSE_JSON('''''' || v_safe_results_str || ''''''), '''''' || REPLACE(COALESCE(v_expectation_name, ''null''), '''''''', '''''''''''') || '''''', 
-                PARSE_JSON('''''' || v_safe_details_str || ''''''), '' ||
-                COALESCE(v_total::STRING, ''null'') || '', '' ||
-                COALESCE(v_missing_count::STRING, ''null'') || '', '' ||
-                COALESCE(v_missing_percent*100::STRING, ''null'') || '', '' ||
-                ''PARSE_JSON('''''' || REPLACE(COALESCE(v_observed_value::STRING, ''null''), '''''''', '''''''''''') || ''''''), '' ||
-                ''PARSE_JSON('''''' || REPLACE(COALESCE(v_value_counts::STRING, ''null''), '''''''', '''''''''''') || ''''''), NULL::VARIANT, NULL::VARIANT, '' ||
-                COALESCE(v_unexpected::STRING, ''null'') || '', '' ||
-                COALESCE(v_percent*100::STRING, ''null'') || '', '' ||
-                COALESCE(v_unexpected_percent_nonmissing*100::STRING, ''null'') || '', '' ||
-                COALESCE(v_unexpected_percent_total*100::STRING, ''null'') || '', PARSE_JSON('''''' || REPLACE(COALESCE(v_column_profile::STRING, ''null''), '''''''', '''''''''''') || ''''''), NULL::VARIANT, NULL::VARIANT, '''''' || COALESCE(v_dimension, ''null'') || '''''''';
-            
-            EXECUTE IMMEDIATE v_sql;
-        EXCEPTION
-            WHEN OTHER THEN
-                v_error_message := ''Result Insert Failed: '' || SQLERRM;
-                UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''FAILED'', ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-                RETURN 400;
-        END;
-    END IF;
-
-    UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = ''COMPLETED'', LOG_MESSAGE = ''Results stored'' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-    RETURN v_status_code;
-
-EXCEPTION
-    WHEN OTHER THEN
-        INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, END_TIMESTAMP, STATUS, ERROR_MESSAGE)
-        VALUES (COALESCE(:v_run_id, -1), COALESCE(:v_check_config_id, -1), COALESCE(:v_procedure_name, ''SP_UNIQUENESS_CHECK''), ''UNKNOWN'', CURRENT_TIMESTAMP(), CURRENT_TIMESTAMP(), ''FAILED'', SQLERRM);
-        RETURN 400;
-END;
-';
-*
-‡œùŸ c47a569a2e93714509f6dd7dc571701b
+õËùŸ 0d7013d74cb79352638498b954b131d7
 üâ
 0procedures/Handlers/R__sp_value_in_set_check.sqlΩàUSE DATABASE {{framework_db}};
 USE SCHEMA {{framework_schema}};
@@ -31467,7 +32194,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 7a25d8ec21b1e3dbe30c5ba95445b84a
+õËùŸ 279db5eea330b6768a9b9f12fcbf55e9
 †Â
 8procedures/Handlers/R__sp_value_length_between_check.sql∂‰-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -31909,7 +32636,7 @@ EXCEPTION
         RETURN COALESCE(v_execution_error, 400);
 END';
 *
-‡œùŸ e77eadda54dfec31b15829319f0c15ca
+õËùŸ 06f479365547c8c1bf36d6f100d5c852
 åΩ
 6procedures/Handlers/R__sp_value_length_equal_check.sql§º-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -32294,7 +33021,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ 2f79485acea73769f0c0f11dee8beae1
+õËùŸ 820ba555afc7dfcc66406c35543605f5
 Ï
 4procedures/Handlers/R__sp_value_not_in_set_check.sqläÏ-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -32786,7 +33513,7 @@ EXCEPTION
 END;
 ';
 *
-‡œùŸ e6e24d27350e3710d97322d628c8a8a4
+õËùŸ a3d9622c0b10dc9ca8a91ccfc49baddd
 Ê·
 4procedures/Handlers/R__sp_zscore_less_than_check.sqlÄ·-- DQ handler with ERROR_FLAG toggle to skip failed-record and primary-key capture
 -- Co-authored with CoCo
@@ -33297,7 +34024,7 @@ EXCEPTION
 END;
 $$;
 *
-‡œùŸ 4199e85041b8787335179cb2b743b443
+õËùŸ ebaeebf8950d5ec88a5e27ff058e06f0
 °5
 *procedures/R__execute_dq_rules_project.sql∆4-- Project-level DQ orchestrator: runs every dataset in a project, correlated by a shared BATCH_ID
 -- Co-authored with CoCo
@@ -33453,7 +34180,7 @@ def main(session, P_PROJECT_ID, P_PARALLEL_JOBS, P_MODE="AUTO"):
     return summary
 $$;
 *
-‡œùŸ 6c26eba152be06bf50ca1c51432fd4f5
+õËùŸ 0ee3cd701b1c129744db43a28cc14ff4
 ìA
 (procedures/R__sp_capture_failed_rows.sql∫@-- Schema-safe failed-row capture (V1.9.0), shared by every handler that writes DQ_ERRORS.<DATASET>_DQ_FAILURE.
 -- Handlers still build their old positional statement
@@ -33628,7 +34355,7 @@ def _log(session, run_id, rule_id, status, message, error):
         pass
 $$;
 *
-‡œùŸ f08b816b1e174f6ce44e526724bd6608
+õËùŸ 2d8fb0aa9bf3cab6580ed00d3cf51585
 »É
 "procedures/R__sp_data_profiler.sqlÙÇ-- Dataset profiler: batched column statistics, top values, PII masking and column comments
 -- Based on the shared SP_DATA_PROFILER; fixes percentage scales, removes the overwrite fallback,
@@ -33916,7 +34643,7 @@ def main(session, P_DATASET_ID, P_SAMPLE_ROWS=1000000, P_SOURCE=None):
                 pass
 $$;
 *
-‡œùŸ 10afdff3aae9f4a28e669eb1603fcbc3
+õËùŸ 0495d8f7f82cb041c172b4a0070c3052
 ˇ÷
 'procedures/R__sp_recommend_dq_rules.sql¶÷-- Rule recommender: profile-driven heuristics + catalog-constrained AI_COMPLETE review,
 -- validated and dry-run on the data, written to DQ_RULE_RECOMMENDATIONS for human review.
@@ -34350,7 +35077,7 @@ def main(session, P_DATASET_ID, P_USE_AI=True, P_MODEL="claude-sonnet-4-5", P_RE
             "warn": sum(1 for f in final if f["validation_status"] == "WARN"), "note": ai_note}
 $$;
 *
-‡œùŸ 4e659ea0d3ca66d294e6fc750e77003f
+õËùŸ 4bf66220d2d62355f100bb7faaae376f
 ∫Ò
 !procedures/R__sp_rule_library.sqlÁ-- Rule library: save rules as reusable templates, reuse a rule set or another dataset's rules on a target
 -- dataset (placeholders resolved, columns mapped, validated, dry-run), and sync linked rules on template edits.
@@ -34869,419 +35596,7 @@ def main(session, P_ACTION, P_ARGS):
     return {"status": "ERROR", "error": f"unknown action {P_ACTION}"}
 $$;
 *
-‡œùŸ 17e4a70453c64984347d9fd2669065ab
-“©
-!procedures/R__sp_schema_drift.sqlˇ®-- Schema drift procedures (V1.9.0)
---   SP_CHECK_SCHEMA_DRIFT(dataset_id, persist, source, run_id)  live columns vs baseline + impact on active rules
---   SP_ACCEPT_SCHEMA_BASELINE(dataset_id, column_map, source)   live schema becomes the baseline; optional rule fix-up
---   SP_SEND_DQ_ALERT(alert_type, subject, body)                 email via DQ_ALERT_CONFIG; never raises
---   SP_SCHEMA_DRIFT_SCAN()                                      checks every dataset with active rules, emails new drift
--- Co-authored with CoCo
-USE DATABASE {{framework_db}};
-USE SCHEMA {{framework_schema}};
-
-CREATE OR REPLACE PROCEDURE SP_CHECK_SCHEMA_DRIFT("P_DATASET_ID" NUMBER(38, 0), "P_PERSIST" BOOLEAN DEFAULT FALSE,
-                                                  "P_SOURCE" VARCHAR DEFAULT 'PREFLIGHT', "P_RUN_ID" NUMBER(38, 0) DEFAULT NULL)
-RETURNS VARIANT
-LANGUAGE PYTHON
-RUNTIME_VERSION = '3.11'
-PACKAGES = ('snowflake-snowpark-python')
-HANDLER = 'main'
-EXECUTE AS CALLER
-AS $$
-import datetime
-import json
-
-# Rule-argument keys that hold column names (values may be a string, a comma list or a JSON list)
-COLUMN_KEY_HINTS = ("column", "partition_key", "business_key", "key_column", "date_col", "timestamp_col")
-
-
-def q(name):
-    return '"' + str(name).replace('"', '""') + '"'
-
-
-def _names(value):
-    if value is None:
-        return []
-    if isinstance(value, list):
-        out = []
-        for v in value:
-            out += _names(v)
-        return out
-    if isinstance(value, str):
-        return [p.strip().strip('"') for p in value.split(",") if p.strip()]
-    return []
-
-
-def rule_columns(rule):
-    cols = set(c.upper() for c in _names(rule["COLUMN_NAME"]))
-    kw = rule["KWARGS"]
-    try:
-        kw = json.loads(kw) if isinstance(kw, str) else (kw or {})
-    except Exception:
-        kw = {}
-    if isinstance(kw, dict):
-        for k, v in kw.items():
-            if any(h in str(k).lower() for h in COLUMN_KEY_HINTS):
-                cols.update(c.upper() for c in _names(v))
-    return cols
-
-
-def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=None):
-    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
-    try:
-        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
-        fw = f"{q(_cfg['DQ_DB_NAME'])}.{q(_cfg['DQ_SCHEMA_NAME'])}"
-    except Exception:
-        fw = _DEFAULT_FQN
-    ds_id = int(P_DATASET_ID)
-    now = datetime.datetime.now().isoformat(timespec="seconds")
-
-    ds_rows = session.sql(
-        f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, CUSTOM_SQL, PRIMARY_KEY_COLUMNS, "
-        f"INCR_DATE_COLUMN_1, COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS DRIFT_POLICY "
-        f"FROM {fw}.DQ_DATASET WHERE DATASET_ID = ?", params=[ds_id]).collect()
-    if not ds_rows:
-        return {"dataset_id": ds_id, "status": "CHECK_FAILED", "error": "dataset not found"}
-    ds = ds_rows[0].as_dict()
-    policy = str(ds["DRIFT_POLICY"]).upper()
-    src = (f"({ds['CUSTOM_SQL']}) AS dq_src" if str(ds["DATASET_TYPE"]).upper() == "QUERY"
-           else f"{q(ds['DATABASE_NAME'])}.{q(ds['SCHEMA_NAME'])}.{q(ds['TABLE_NAME'])}")
-
-    rules = [r.as_dict() for r in session.sql(
-        f"SELECT RULE_CONFIG_ID, COLUMN_NAME, KWARGS FROM {fw}.DQ_RULE_CONFIG "
-        f"WHERE DATASET_ID = ? AND IS_ACTIVE = TRUE", params=[ds_id]).collect()]
-    all_rule_ids = sorted(int(r["RULE_CONFIG_ID"]) for r in rules)
-    rule_cols = {int(r["RULE_CONFIG_ID"]): rule_columns(r) for r in rules}
-    try:
-        pk_cols = set(c.upper() for c in _names(json.loads(ds["PRIMARY_KEY_COLUMNS"] or "{}").get("primary_key")))
-    except Exception:
-        pk_cols = set()
-    incr_col = (ds["INCR_DATE_COLUMN_1"] or "").upper()
-
-    # Live columns: describe a zero-row query, which works for tables, views and QUERY datasets alike
-    try:
-        job = session.sql(f"SELECT * FROM {src} LIMIT 0").collect_nowait()
-        job.result()
-        live = [(r["name"], r["type"]) for r in session.sql(f"DESCRIBE RESULT '{job.query_id}'").collect()]
-    except Exception as e:
-        result = {"dataset_id": ds_id, "status": "BREAKING", "policy": policy, "checked_at": now,
-                  "changes": [{"change_type": "SOURCE_MISSING", "column_name": None, "severity": "BREAKING",
-                               "affected_rule_ids": all_rule_ids, "affects": ["SOURCE"],
-                               "detail": str(e).splitlines()[0][:300]}],
-                  "broken_rule_ids": all_rule_ids, "live_columns": []}
-        if P_PERSIST:
-            _persist(session, fw, ds_id, result["changes"], P_SOURCE, P_RUN_ID)
-        return result
-    live_cols = [{"name": n, "type": t, "position": i + 1} for i, (n, t) in enumerate(live)]
-
-    base = [r.as_dict() for r in session.sql(
-        f"SELECT COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION FROM {fw}.DQ_DATASET_SCHEMA_BASELINE "
-        f"WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION", params=[ds_id]).collect()]
-    if not base:
-        _write_baseline(session, fw, ds_id, live_cols, "AUTO")
-        return {"dataset_id": ds_id, "status": "BASELINE_CREATED", "policy": policy, "checked_at": now,
-                "changes": [], "broken_rule_ids": [], "live_columns": live_cols}
-
-    base_map = {b["COLUMN_NAME"]: b for b in base}
-    live_map = {c["name"]: c for c in live_cols}
-    dropped = [b for b in base if b["COLUMN_NAME"] not in live_map]
-    added = [c for c in live_cols if c["name"] not in base_map]
-    changes = []
-
-    # Likely rename: a dropped and an added column at the same position with the same type
-    for d in list(dropped):
-        match = next((a for a in added if a["position"] == d["ORDINAL_POSITION"]
-                      and str(a["type"]).upper() == str(d["DATA_TYPE"]).upper()), None)
-        if match:
-            dropped.remove(d)
-            added.remove(match)
-            changes.append({"change_type": "RENAMED", "column_name": d["COLUMN_NAME"], "new_column_name": match["name"],
-                            "old_type": d["DATA_TYPE"], "new_type": match["type"],
-                            "old_position": d["ORDINAL_POSITION"], "new_position": match["position"]})
-    for d in dropped:
-        changes.append({"change_type": "DROPPED", "column_name": d["COLUMN_NAME"], "old_type": d["DATA_TYPE"],
-                        "old_position": d["ORDINAL_POSITION"]})
-    for a in added:
-        changes.append({"change_type": "ADDED", "column_name": a["name"], "new_type": a["type"],
-                        "new_position": a["position"]})
-    for b in base:
-        c = live_map.get(b["COLUMN_NAME"])
-        if c and str(c["type"]).upper() != str(b["DATA_TYPE"]).upper():
-            changes.append({"change_type": "TYPE_CHANGED", "column_name": b["COLUMN_NAME"], "old_type": b["DATA_TYPE"],
-                            "new_type": c["type"], "old_position": b["ORDINAL_POSITION"], "new_position": c["position"]})
-    common_base = [b["COLUMN_NAME"] for b in base if b["COLUMN_NAME"] in live_map]
-    common_live = [c["name"] for c in live_cols if c["name"] in base_map]
-    if common_base != common_live:
-        changes.append({"change_type": "REORDERED", "column_name": None,
-                        "detail": "Column order changed: " + ", ".join(common_live[:50])})
-
-    # Impact and severity
-    broken = set()
-    for ch in changes:
-        col = (ch.get("column_name") or "").upper()
-        ch["affected_rule_ids"], ch["affects"] = [], []
-        if ch["change_type"] in ("DROPPED", "RENAMED", "TYPE_CHANGED") and col:
-            ch["affected_rule_ids"] = sorted(rid for rid, cols in rule_cols.items() if col in cols)
-            if col in pk_cols:
-                ch["affects"].append("PRIMARY_KEY")
-            if col == incr_col:
-                ch["affects"].append("INCREMENTAL_COLUMN")
-        if ch["affected_rule_ids"] or ch["affects"]:
-            ch["severity"] = "BREAKING"
-            # A broken key or incremental column affects every rule; a broken rule column only its rules
-            broken.update(all_rule_ids if ch["affects"] else ch["affected_rule_ids"])
-        else:
-            ch["severity"] = "INFO"
-
-    status = ("BREAKING" if any(c["severity"] == "BREAKING" for c in changes)
-              else "INFO" if changes else "NO_DRIFT")
-    if P_PERSIST:
-        _persist(session, fw, ds_id, changes, P_SOURCE, P_RUN_ID)
-    return {"dataset_id": ds_id, "status": status, "policy": policy, "checked_at": now, "changes": changes,
-            "broken_rule_ids": sorted(broken), "live_columns": live_cols}
-
-
-def _write_baseline(session, fw, ds_id, live_cols, source):
-    session.sql(f"DELETE FROM {fw}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ?", params=[ds_id]).collect()
-    if live_cols:
-        session.sql(
-            f"INSERT INTO {fw}.DQ_DATASET_SCHEMA_BASELINE (DATASET_ID, COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION, BASELINE_SOURCE) "
-            f"SELECT ?, f.value:name::VARCHAR, f.value:type::VARCHAR, f.value:position::NUMBER, ? "
-            f"FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f",
-            params=[ds_id, source, json.dumps(live_cols)]).collect()
-
-
-def _persist(session, fw, ds_id, changes, source, run_id):
-    """Upsert OPEN drift rows; OPEN rows whose change is no longer present become RESOLVED."""
-    log = f"{fw}.DQ_SCHEMA_DRIFT_LOG"
-    keys = []
-    for ch in changes:
-        key = [ch["change_type"], ch.get("column_name") or "", ch.get("new_column_name") or "", ch.get("new_type") or ""]
-        keys.append("|".join(key))
-        params = [ds_id] + key
-        existing = session.sql(
-            f"SELECT DRIFT_ID FROM {log} WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND CHANGE_TYPE = ? "
-            f"AND COALESCE(COLUMN_NAME, '') = ? AND COALESCE(NEW_COLUMN_NAME, '') = ? AND COALESCE(NEW_TYPE, '') = ?",
-            params=params).collect()
-        if existing:
-            session.sql(
-                f"UPDATE {log} SET LAST_SEEN_AT = CURRENT_TIMESTAMP(), SEEN_COUNT = SEEN_COUNT + 1, "
-                f"LAST_RUN_ID = COALESCE(TRY_TO_NUMBER(?), LAST_RUN_ID), SEVERITY = ?, "
-                f"AFFECTED_RULE_IDS = PARSE_JSON(?), AFFECTS = PARSE_JSON(?) WHERE DRIFT_ID = ?",
-                params=["" if run_id is None else str(run_id), ch["severity"], json.dumps(ch["affected_rule_ids"]),
-                        json.dumps(ch["affects"]), int(existing[0]["DRIFT_ID"])]).collect()
-        else:
-            session.sql(
-                f"INSERT INTO {log} (DATASET_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME, OLD_TYPE, NEW_TYPE, "
-                f"OLD_POSITION, NEW_POSITION, SEVERITY, AFFECTED_RULE_IDS, AFFECTS, FIRST_RUN_ID, LAST_RUN_ID, CHECK_SOURCE) "
-                f"SELECT ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), TRY_TO_NUMBER(?), TRY_TO_NUMBER(?), ?, "
-                f"PARSE_JSON(?), PARSE_JSON(?), TRY_TO_NUMBER(?), TRY_TO_NUMBER(?), ?",
-                params=[ds_id, ch["change_type"], key[1], key[2], ch.get("old_type"), key[3],
-                        str(ch.get("old_position") or ""), str(ch.get("new_position") or ""), ch["severity"],
-                        json.dumps(ch["affected_rule_ids"]), json.dumps(ch["affects"]),
-                        "" if run_id is None else str(run_id), "" if run_id is None else str(run_id), source]).collect()
-    session.sql(
-        f"UPDATE {log} SET STATUS = 'RESOLVED', RESOLVED_BY = CURRENT_USER(), RESOLVED_AT = CURRENT_TIMESTAMP() "
-        f"WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND NOT ARRAY_CONTAINS("
-        f"(CHANGE_TYPE || '|' || COALESCE(COLUMN_NAME, '') || '|' || COALESCE(NEW_COLUMN_NAME, '') || '|' || "
-        f"COALESCE(NEW_TYPE, ''))::VARIANT, PARSE_JSON(?)::ARRAY)",
-        params=[ds_id, json.dumps(keys)]).collect()
-$$;
-
-CREATE OR REPLACE PROCEDURE SP_ACCEPT_SCHEMA_BASELINE("P_DATASET_ID" NUMBER(38, 0), "P_COLUMN_MAP" VARCHAR DEFAULT NULL,
-                                                      "P_SOURCE" VARCHAR DEFAULT 'ACCEPTED')
-RETURNS VARIANT
-LANGUAGE PYTHON
-RUNTIME_VERSION = '3.11'
-PACKAGES = ('snowflake-snowpark-python')
-HANDLER = 'main'
-EXECUTE AS CALLER
-AS $$
-import json
-
-
-def q(name):
-    return '"' + str(name).replace('"', '""') + '"'
-
-
-def _remap(value, cmap):
-    """Replace mapped column names in a rule value (string, comma list or list), case-insensitive."""
-    if isinstance(value, list):
-        return [_remap(v, cmap) for v in value]
-    if isinstance(value, str):
-        parts = value.split(",")
-        if not any(p.strip().strip('"').upper() in cmap for p in parts):
-            return value
-        return ",".join(cmap.get(p.strip().strip('"').upper(), p.strip()) for p in parts)
-    return value
-
-
-def main(session, P_DATASET_ID, P_COLUMN_MAP=None, P_SOURCE="ACCEPTED"):
-    """Make the live schema the baseline, close OPEN drift rows and optionally point rules at renamed columns.
-    P_COLUMN_MAP: JSON object {"OLD_COLUMN": "NEW_COLUMN", ...}."""
-    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
-    try:
-        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
-        fw = f"{q(_cfg['DQ_DB_NAME'])}.{q(_cfg['DQ_SCHEMA_NAME'])}"
-    except Exception:
-        fw = _DEFAULT_FQN
-    ds_id = int(P_DATASET_ID)
-    check = session.call(f"{fw}.SP_CHECK_SCHEMA_DRIFT", ds_id, False, "ACCEPT", None)
-    check = json.loads(check) if isinstance(check, str) else check
-    live = check.get("live_columns") or []
-    if not live:
-        return {"dataset_id": ds_id, "status": "FAILED", "error": "source columns could not be read"}
-
-    session.sql(f"DELETE FROM {fw}.DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = ?", params=[ds_id]).collect()
-    session.sql(
-        f"INSERT INTO {fw}.DQ_DATASET_SCHEMA_BASELINE (DATASET_ID, COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION, BASELINE_SOURCE) "
-        f"SELECT ?, f.value:name::VARCHAR, f.value:type::VARCHAR, f.value:position::NUMBER, ? "
-        f"FROM TABLE(FLATTEN(INPUT => PARSE_JSON(?))) f", params=[ds_id, P_SOURCE, json.dumps(live)]).collect()
-    closed = session.sql(
-        f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET STATUS = 'ACCEPTED', RESOLVED_BY = CURRENT_USER(), "
-        f"RESOLVED_AT = CURRENT_TIMESTAMP() WHERE DATASET_ID = ? AND STATUS = 'OPEN'", params=[ds_id]).collect()
-
-    updated_rules = []
-    cmap = {}
-    if P_COLUMN_MAP:
-        try:
-            cmap = {str(k).strip().upper(): str(v).strip() for k, v in json.loads(P_COLUMN_MAP).items() if v}
-        except Exception as e:
-            return {"dataset_id": ds_id, "status": "BASELINE_ACCEPTED", "rules_updated": [],
-                    "warning": f"column map ignored: {e}"}
-    if cmap:
-        for r in session.sql(f"SELECT RULE_CONFIG_ID, COLUMN_NAME, KWARGS FROM {fw}.DQ_RULE_CONFIG WHERE DATASET_ID = ?",
-                             params=[ds_id]).collect():
-            col = _remap(r["COLUMN_NAME"], cmap) if r["COLUMN_NAME"] else r["COLUMN_NAME"]
-            try:
-                kw = json.loads(r["KWARGS"]) if r["KWARGS"] else None
-            except Exception:
-                kw = None
-            new_kw = ({k: (_remap(v, cmap) if "column" in k.lower() or "key" in k.lower() else v) for k, v in kw.items()}
-                      if isinstance(kw, dict) else kw)
-            if col != r["COLUMN_NAME"] or new_kw != kw:
-                session.sql(f"UPDATE {fw}.DQ_RULE_CONFIG SET COLUMN_NAME = ?, KWARGS = ? WHERE RULE_CONFIG_ID = ?",
-                            params=[col, json.dumps(new_kw) if new_kw is not None else r["KWARGS"],
-                                    int(r["RULE_CONFIG_ID"])]).collect()
-                updated_rules.append(int(r["RULE_CONFIG_ID"]))
-        ds = session.sql(f"SELECT PRIMARY_KEY_COLUMNS, INCR_DATE_COLUMN_1 FROM {fw}.DQ_DATASET WHERE DATASET_ID = ?",
-                         params=[ds_id]).collect()[0]
-        try:
-            pk = json.loads(ds["PRIMARY_KEY_COLUMNS"]) if ds["PRIMARY_KEY_COLUMNS"] else None
-        except Exception:
-            pk = None
-        new_pk = {**pk, "primary_key": _remap(pk.get("primary_key"), cmap)} if isinstance(pk, dict) else pk
-        incr = cmap.get((ds["INCR_DATE_COLUMN_1"] or "").upper(), ds["INCR_DATE_COLUMN_1"])
-        session.sql(f"UPDATE {fw}.DQ_DATASET SET PRIMARY_KEY_COLUMNS = ?, INCR_DATE_COLUMN_1 = ? WHERE DATASET_ID = ?",
-                    params=[json.dumps(new_pk) if new_pk is not None else ds["PRIMARY_KEY_COLUMNS"], incr, ds_id]).collect()
-    return {"dataset_id": ds_id, "status": "BASELINE_ACCEPTED", "columns": len(live),
-            "drift_rows_closed": int(closed[0][0]) if closed else 0, "rules_updated": updated_rules}
-$$;
-
-CREATE OR REPLACE PROCEDURE SP_SEND_DQ_ALERT("P_ALERT_TYPE" VARCHAR, "P_SUBJECT" VARCHAR, "P_BODY" VARCHAR)
-RETURNS VARCHAR
-LANGUAGE PYTHON
-RUNTIME_VERSION = '3.11'
-PACKAGES = ('snowflake-snowpark-python')
-HANDLER = 'main'
-EXECUTE AS CALLER
-AS $$
-def main(session, P_ALERT_TYPE, P_SUBJECT, P_BODY):
-    """Email an alert if DQ_ALERT_CONFIG has it enabled. Returns SENT / DISABLED / FAILED: ...; never raises."""
-    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
-    try:
-        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
-        fw = f"\"{_cfg['DQ_DB_NAME']}\".\"{_cfg['DQ_SCHEMA_NAME']}\""
-    except Exception:
-        fw = _DEFAULT_FQN
-    try:
-        rows = session.sql(f"SELECT IS_ENABLED, NOTIFICATION_INTEGRATION, RECIPIENTS FROM {fw}.DQ_ALERT_CONFIG "
-                           f"WHERE ALERT_TYPE = ?", params=[P_ALERT_TYPE]).collect()
-        if not rows or not rows[0]["IS_ENABLED"] or not rows[0]["NOTIFICATION_INTEGRATION"] or not rows[0]["RECIPIENTS"]:
-            return "DISABLED"
-        session.sql("CALL SYSTEM$SEND_EMAIL(?, ?, ?, ?)",
-                    params=[rows[0]["NOTIFICATION_INTEGRATION"], rows[0]["RECIPIENTS"],
-                            (P_SUBJECT or "DQ alert")[:250], P_BODY or "-"]).collect()
-        return "SENT"
-    except Exception as e:
-        return "FAILED: " + str(e)[:300]
-$$;
-
-CREATE OR REPLACE PROCEDURE SP_SCHEMA_DRIFT_SCAN()
-RETURNS VARIANT
-LANGUAGE PYTHON
-RUNTIME_VERSION = '3.11'
-PACKAGES = ('snowflake-snowpark-python')
-HANDLER = 'main'
-EXECUTE AS CALLER
-AS $$
-import json
-
-
-def _line(r):
-    text = f"- [{r['SEVERITY']}] {r['DATASET_NAME']} (dataset {r['DATASET_ID']}): {r['CHANGE_TYPE']} {r['COLUMN_NAME'] or ''}"
-    if r["NEW_COLUMN_NAME"]:
-        text += f" -> {r['NEW_COLUMN_NAME']}"
-    if r["CHANGE_TYPE"] == "TYPE_CHANGED":
-        text += f" ({r['OLD_TYPE']} -> {r['NEW_TYPE']})"
-    rules = json.loads(r["AFFECTED_RULE_IDS"]) if r["AFFECTED_RULE_IDS"] else []
-    if rules:
-        text += " | rules " + ", ".join(str(x) for x in rules)
-    return text
-
-
-def main(session):
-    """Check every dataset with active rules; email changes first seen in this scan (plus open BREAKING count)."""
-    _DEFAULT_FQN = "DQ_FRAMEWORK.METADATA"
-    try:
-        _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
-        fw = f"\"{_cfg['DQ_DB_NAME']}\".\"{_cfg['DQ_SCHEMA_NAME']}\""
-    except Exception:
-        fw = _DEFAULT_FQN
-    scan_start = session.sql("SELECT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ AS T").collect()[0]["T"]
-    datasets = session.sql(
-        f"SELECT d.DATASET_ID, d.DATASET_NAME FROM {fw}.DQ_DATASET d WHERE EXISTS (SELECT 1 FROM {fw}.DQ_RULE_CONFIG r "
-        f"WHERE r.DATASET_ID = d.DATASET_ID AND r.IS_ACTIVE = TRUE) ORDER BY d.DATASET_ID").collect()
-    summary = {"datasets_checked": 0, "breaking": [], "info": [], "baseline_created": [], "errors": []}
-    for d in datasets:
-        try:
-            res = session.call(f"{fw}.SP_CHECK_SCHEMA_DRIFT", int(d["DATASET_ID"]), True, "SCAN", None)
-            res = json.loads(res) if isinstance(res, str) else res
-            summary["datasets_checked"] += 1
-            bucket = {"BREAKING": "breaking", "INFO": "info", "BASELINE_CREATED": "baseline_created"}.get(res.get("status"))
-            if bucket:
-                summary[bucket].append(int(d["DATASET_ID"]))
-        except Exception as e:
-            summary["errors"].append({"dataset_id": int(d["DATASET_ID"]), "error": str(e)[:300]})
-
-    new_rows = session.sql(
-        f"SELECT d.DATASET_NAME, l.DATASET_ID, l.CHANGE_TYPE, l.COLUMN_NAME, l.NEW_COLUMN_NAME, l.OLD_TYPE, l.NEW_TYPE, "
-        f"l.SEVERITY, l.AFFECTED_RULE_IDS FROM {fw}.DQ_SCHEMA_DRIFT_LOG l "
-        f"LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
-        f"WHERE l.STATUS = 'OPEN' AND l.FIRST_SEEN_AT >= ? ORDER BY l.SEVERITY, l.DATASET_ID", params=[scan_start]).collect()
-    open_breaking = session.sql(f"SELECT COUNT(*) AS C FROM {fw}.DQ_SCHEMA_DRIFT_LOG WHERE STATUS = 'OPEN' "
-                                f"AND SEVERITY = 'BREAKING'").collect()[0]["C"]
-    summary["new_changes"] = len(new_rows)
-    if new_rows:
-        lines = [_line(r) for r in new_rows]
-        body = ("New schema changes found by the daily DQ schema drift scan:\n\n" + "\n".join(lines) +
-                f"\n\nOpen BREAKING changes in total: {open_breaking}.\n"
-                "Review and accept them on the DQ app's Datasets > Schema page.")
-        summary["email"] = session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
-                                        f"DQ schema drift: {len(new_rows)} new change(s)", body)
-    return summary
-$$;
-
--- Daily drift scan, created suspended. Resume with: ALTER TASK TASK_DQ_SCHEMA_DRIFT_SCAN RESUME;
-CREATE TASK IF NOT EXISTS TASK_DQ_SCHEMA_DRIFT_SCAN
-    WAREHOUSE = DWHBI_DEVELOPER_WH
-    SCHEDULE = 'USING CRON 0 6 * * * UTC'
-    COMMENT = 'DQ framework: daily schema drift scan of all datasets with active rules (V1.9.0)'
-AS
-    CALL SP_SCHEMA_DRIFT_SCAN();
-*
-‡œùŸ 43e0c2a4a4372153e09287e33fb9ae4b
+õËùŸ 2a58447ec09e5d25d5cdae67588ae85f
 ≠\
 "Misc/Incremental dq check plan.txt⁄[is current framework handle the incremental changes, each time full load check is not entripise app ryt?
 
@@ -35441,7 +35756,7 @@ Decision for you: should failed rules still move the watermark forward? I've pla
 Proceed, modify, or cancel?
 
 Procedd, i have one doubt How dq result stored, currenlt we have rows evaluated, unexpecetd row.. like thatn how it works for incremntal*
-‡œùŸ 35521e230e5d5172be356102620b9222
+õËùŸ 8fda60a7516bddd606f05e674fa36ebc
 ﬂ"
 &assest/fonts/IBM_Plex_Sans/license.txtà"Copyright ¬© 2017 IBM Corp. with Reserved Font Name "Plex"
 
@@ -35535,7 +35850,7 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.*
-‡œùŸ 9a4731c90a03a7c3116d9dd576f5909f
+õËùŸ 1d2c1eec067d833f89cc097227abe1d5
 ¿5
 utility/download_folder.ipynbÚ4{
   "metadata": {
@@ -35638,7 +35953,19 @@ OTHER DEALINGS IN THE FONT SOFTWARE.*
     }
   ]
 }*
-‡œùŸ 2127c694b608b314d0f8165b68b78cab
+õËùŸ 201c4c884c0e96f5bff668e976faf6e5
+°
++dq_native_app/app/streamlit/environment.yml≈# Used only by warehouse runtime (container runtime uses pyproject.toml)
+name: sf_env
+channels:
+  - snowflake
+dependencies:
+  - streamlit=1.52.0
+  - snowflake-snowpark-python
+  - pandas
+  - altair
+*
+≥ÉûŸ 00e18f4ad1072aac48804f41cf0141d3
 î
 Misc/schemachange-config.yml«# schemachange configuration for DQ Framework migrations
 # See: https://github.com/Snowflake-Labs/schemachange
@@ -35669,7 +35996,7 @@ vars:
   framework_schema: METADATA
   error_schema: DQ_ERRORS
 *
-‡œùŸ a981601549605d101df65a3648e3316f
+õËùŸ fc696231c27e69af8d9c3b8281b0e9ef
 â
 app/environment.yml≈# Used only by warehouse runtime (container runtime uses pyproject.toml)
 name: sf_env
@@ -35681,97 +36008,7 @@ dependencies:
   - pandas
   - altair
 *
-‡œùŸ ed86843e9b352487687c2a8bdbcd0f2c
-´
-dq_native_app/app/manifest.yml‹manifest_version: 1
-
-version:
-  name: V1_0
-  label: "DQ Framework 1.0"
-  comment: "Rule-based data quality checks, profiling, AI rule recommendations and rule library"
-
-artifacts:
-  setup_script: setup_script.sql
-  readme: README.md
-  default_streamlit: core.dq_app
-
-privileges:
-  - EXECUTE TASK:
-      description: "Run scheduled DQ jobs and the daily retention cleanup."
-
-snowflake_database:
-  roles:
-    - CORTEX_USER:
-        description: "Call AI_COMPLETE for AI rule recommendations."
-    - USAGE_VIEWER:
-        description: "Read ACCOUNT_USAGE query attribution and AI usage for the cost views."
-*
-‡œùŸ 93d406b3ba40445ee14b303c8882323e
-°
-+dq_native_app/app/streamlit/environment.yml≈# Used only by warehouse runtime (container runtime uses pyproject.toml)
-name: sf_env
-channels:
-  - snowflake
-dependencies:
-  - streamlit=1.52.0
-  - snowflake-snowpark-python
-  - pandas
-  - altair
-*
-‡œùŸ 918a13c5c62d0957521ab1dd83a2866a
-Õ
-dq_native_app/snowflake.ymlÅ# Snowflake CLI project for the DQ Framework Native App.
-# Build first (python build.py), then: snow app run --role DWHBI_DEVELOPER --warehouse DWHBI_DEVELOPER_WH
-definition_version: 2
-entities:
-  pkg:
-    type: application package
-    identifier: DQ_NATIVE_APP_PKG
-    distribution: internal
-    manifest: app/manifest.yml
-    artifacts:
-      - src: app/*
-        dest: ./
-    stage: stage_content.app_stage
-  app:
-    type: application
-    identifier: DQ_NATIVE_APP
-    from:
-      target: pkg
-    debug: true
-*
-‡œùŸ 81ea7b4ffb5a760d1f31c2293a590560
-è
-schemachange-config.yml«# schemachange configuration for DQ Framework migrations
-# See: https://github.com/Snowflake-Labs/schemachange
-
-config-version: 1
-
-# Root folder containing versioned (V*), repeatable (R*), and always (A*) scripts
-root-folder: ddl_dml
-
-# Snowflake connection
-snowflake-account: null  # set via env SNOWFLAKE_ACCOUNT
-snowflake-user: null     # set via env SNOWFLAKE_USER
-snowflake-role: DQ_ADMIN
-snowflake-warehouse: COMPUTE_WH
-
-# Change tracking table (records which migrations have been applied)
-change-history-table:
-  database-name: DQ_FRAMEWORK
-  schema-name: METADATA
-  table-name: SCHEMACHANGE_HISTORY
-
-# Create the change history table if it doesn't exist
-create-change-history-table: true
-
-# Variables available in scripts via {{var}} syntax
-vars:
-  framework_db: DQ_FRAMEWORK
-  framework_schema: METADATA
-  error_schema: DQ_ERRORS
-*
-‡œùŸ 800c6091181cbedd7a036f60d6f77d0b
+õËùŸ 2785b4098b0d107be8f28eb3362baada
 ﬁ
 
 app/snowflake.ymlú
@@ -35826,4 +36063,82 @@ mixins:
         with_grant_option: true
     main_file: streamlit_app.py
 *
-ê•õŸ 7d2174220b9dda6f404e50b28e9eecf2
+õËùŸ 2986e4f78c04aee1ed104cbd854bf230
+´
+dq_native_app/app/manifest.yml‹manifest_version: 1
+
+version:
+  name: V1_0
+  label: "DQ Framework 1.0"
+  comment: "Rule-based data quality checks, profiling, AI rule recommendations and rule library"
+
+artifacts:
+  setup_script: setup_script.sql
+  readme: README.md
+  default_streamlit: core.dq_app
+
+privileges:
+  - EXECUTE TASK:
+      description: "Run scheduled DQ jobs and the daily retention cleanup."
+
+snowflake_database:
+  roles:
+    - CORTEX_USER:
+        description: "Call AI_COMPLETE for AI rule recommendations."
+    - USAGE_VIEWER:
+        description: "Read ACCOUNT_USAGE query attribution and AI usage for the cost views."
+*
+õËùŸ 2822b4f7454aa9f2915d5d4337107992
+Õ
+dq_native_app/snowflake.ymlÅ# Snowflake CLI project for the DQ Framework Native App.
+# Build first (python build.py), then: snow app run --role DWHBI_DEVELOPER --warehouse DWHBI_DEVELOPER_WH
+definition_version: 2
+entities:
+  pkg:
+    type: application package
+    identifier: DQ_NATIVE_APP_PKG
+    distribution: internal
+    manifest: app/manifest.yml
+    artifacts:
+      - src: app/*
+        dest: ./
+    stage: stage_content.app_stage
+  app:
+    type: application
+    identifier: DQ_NATIVE_APP
+    from:
+      target: pkg
+    debug: true
+*
+õËùŸ b442766ccb2912414130d5e78bee5c31
+è
+schemachange-config.yml«# schemachange configuration for DQ Framework migrations
+# See: https://github.com/Snowflake-Labs/schemachange
+
+config-version: 1
+
+# Root folder containing versioned (V*), repeatable (R*), and always (A*) scripts
+root-folder: ddl_dml
+
+# Snowflake connection
+snowflake-account: null  # set via env SNOWFLAKE_ACCOUNT
+snowflake-user: null     # set via env SNOWFLAKE_USER
+snowflake-role: DQ_ADMIN
+snowflake-warehouse: COMPUTE_WH
+
+# Change tracking table (records which migrations have been applied)
+change-history-table:
+  database-name: DQ_FRAMEWORK
+  schema-name: METADATA
+  table-name: SCHEMACHANGE_HISTORY
+
+# Create the change history table if it doesn't exist
+create-change-history-table: true
+
+# Variables available in scripts via {{var}} syntax
+vars:
+  framework_db: DQ_FRAMEWORK
+  framework_schema: METADATA
+  error_schema: DQ_ERRORS
+*
+õËùŸ 5035fc8873e406caa1f59c48fba23d99

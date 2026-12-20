@@ -649,6 +649,7 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
     run_status = None
     error_msg = None
     batch_id = None
+    project_drift = 0   # datasets of a project run that returned 409 (rules skipped / blocked by drift)
 
     try:
         if P_SCHEDULE_TYPE == "PROJECT":
@@ -657,6 +658,9 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
                 result = json.loads(result)
             run_status = result.get("status", "UNKNOWN")
             result_code = result.get("overall_code")
+            project_drift = int(result.get("schema_drift") or 0)
+            if project_drift and run_status != "ERROR":
+                run_status = "SCHEMA_DRIFT"
             batch_id = result.get("batch_id")
         else:
             result_code = int(session.call(f"{fw}.EXECUTE_DQ_RULES_MASTER", int(P_TARGET_ID)))
@@ -668,7 +672,9 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
 
     completed = datetime.datetime.now()
 
-    # Schema drift alert (V1.9.0): email when a dataset run in this schedule found BREAKING drift.
+    # Schema drift alert (V1.9.0, de-duplicated in V1.9.1): email BREAKING / CHECK_FAILED changes found by the
+    # dataset runs of this schedule that were never emailed (DQ_SCHEMA_DRIFT_LOG.ALERTED_AT, shared with the daily
+    # scan). A drift that stays open is reported once, not on every run. ALERTED_AT is set only when the email is sent.
     # SP_SEND_DQ_ALERT is a no-op unless DQ_ALERT_CONFIG has SCHEMA_DRIFT enabled.
     try:
         if P_SCHEDULE_TYPE == "PROJECT" and batch_id is not None:
@@ -677,25 +683,42 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
             where, wparams = ("l.DATASET_RUN_ID = (SELECT MAX(DATASET_RUN_ID) FROM " + fw +
                               ".DQ_DATASET_RUN_LOG WHERE DATASET_ID = ?)"), [int(P_TARGET_ID)]
         drift_rows = session.sql(
-            f"SELECT l.DATASET_ID, d.DATASET_NAME, l.DATASET_RUN_ID, l.RUN_STATUS, l.DRIFT_SUMMARY "
+            f"SELECT l.DATASET_ID, d.DATASET_NAME, l.DATASET_RUN_ID, l.RUN_STATUS, l.DRIFT_STATUS, l.DRIFT_SUMMARY "
             f"FROM {fw}.DQ_DATASET_RUN_LOG l LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
-            f"WHERE {where} AND l.DRIFT_STATUS = 'BREAKING'", params=wparams).collect()
+            f"WHERE {where} AND l.DRIFT_STATUS IN ('BREAKING', 'CHECK_FAILED')", params=wparams).collect()
         if drift_rows:
+            ds_ids = [int(r["DATASET_ID"]) for r in drift_rows]
+            unalerted = session.sql(
+                f"SELECT DRIFT_ID, DATASET_ID, CHANGE_TYPE, COLUMN_NAME, NEW_COLUMN_NAME FROM {fw}.DQ_SCHEMA_DRIFT_LOG "
+                f"WHERE STATUS = 'OPEN' AND SEVERITY = 'BREAKING' AND ALERTED_AT IS NULL "
+                f"AND ARRAY_CONTAINS(DATASET_ID::VARIANT, PARSE_JSON(?)::ARRAY) ORDER BY DATASET_ID, DRIFT_ID",
+                params=[json.dumps(ds_ids)]).collect()
             lines = []
             for r in drift_rows:
+                new = [c for c in unalerted if int(c["DATASET_ID"]) == int(r["DATASET_ID"])]
+                if not new:
+                    continue
                 info = json.loads(r["DRIFT_SUMMARY"]) if r["DRIFT_SUMMARY"] else {}
                 changes = "; ".join(
-                    f"{c.get('change_type')} {c.get('column_name') or ''}"
-                    + (f" -> {c.get('new_column_name')}" if c.get("new_column_name") else "")
-                    for c in info.get("changes", []) if c.get("severity") == "BREAKING")
+                    f"{c['CHANGE_TYPE']} {c['COLUMN_NAME'] or ''}".strip()
+                    + (f" -> {c['NEW_COLUMN_NAME']}" if c["NEW_COLUMN_NAME"] else "") for c in new)
+                if r["DRIFT_STATUS"] == "CHECK_FAILED" and info.get("check_error"):
+                    changes += f" ({str(info.get('check_error'))[:200]})"
                 lines.append(f"- {r['DATASET_NAME']} (dataset {r['DATASET_ID']}, run {r['DATASET_RUN_ID']}, "
                              f"{r['RUN_STATUS']}, policy {info.get('policy')}): {changes}; "
                              f"rules skipped: {info.get('skipped_rule_ids') or 'none'}")
-            session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
-                         f"DQ schema drift in scheduled run (schedule {int(P_SCHEDULE_ID)})",
-                         "Breaking schema changes were found when the scheduled DQ run started:\n\n"
-                         + "\n".join(lines)
-                         + "\n\nReview and accept them on the DQ app's Datasets > Schema page.")
+            if lines:
+                sent = session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
+                                    f"DQ schema drift in scheduled run (schedule {int(P_SCHEDULE_ID)})",
+                                    "Breaking schema changes were found when the scheduled DQ run started:\n\n"
+                                    + "\n".join(lines)
+                                    + "\n\nLater runs skip the same rules until the change is accepted; "
+                                      "they are not emailed again.\n"
+                                      "Review and accept them on the DQ app's Datasets > Schema page.")
+                if sent == "SENT":
+                    session.sql(f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET ALERTED_AT = CURRENT_TIMESTAMP() "
+                                f"WHERE ARRAY_CONTAINS(DRIFT_ID::VARIANT, PARSE_JSON(?)::ARRAY)",
+                                params=[json.dumps([int(c["DRIFT_ID"]) for c in unalerted])]).collect()
     except Exception:
         pass
 
@@ -712,6 +735,17 @@ def main(session, P_SCHEDULE_ID, P_SCHEDULE_TYPE, P_TARGET_ID, P_PARALLEL_JOBS):
         ).collect()
     except Exception:
         pass
+
+    # V1.9.1: fail the task (after logging) when the run errored or hit schema drift, so Snowflake task history and
+    # task monitoring show it. Rule failures (FAILURE) keep the task green; they are DQ results, not job problems.
+    # Schedule tasks are created with SUSPEND_TASK_AFTER_NUM_FAILURES = 0, so this never suspends a schedule.
+    # WARN-policy drift runs every rule, so it is emailed but does not fail the task.
+    if run_status in ("ERROR", "SCHEMA_DRIFT") or project_drift:
+        raise Exception(
+            f"DQ schedule {int(P_SCHEDULE_ID)} ({P_SCHEDULE_TYPE} {int(P_TARGET_ID)}): "
+            + ("schema drift - rules skipped or run blocked; see Datasets > Schema"
+               if run_status != "ERROR" else f"execution error: {error_msg}")
+            + f" (result code {result_code}, batch {batch_id})")
 
     return {
         "schedule_id": int(P_SCHEDULE_ID),
@@ -793,6 +827,8 @@ def main(session):
                     f"CREATE OR REPLACE TASK {fq_task}\n"
                     f"  WAREHOUSE = {warehouse}\n"
                     f"  SCHEDULE = 'USING CRON {cron_expr} {timezone}'\n"
+                    # V1.9.1: the wrapper fails the task on drift / errors; never auto-suspend the schedule for it
+                    f"  SUSPEND_TASK_AFTER_NUM_FAILURES = 0\n"
                     f"  QUERY_TAG = '{{\"app\":\"DQ_FRAMEWORK\",\"component\":\"SCHEDULE\",\"schedule\":\"{''.join(ch for ch in schedule_name if ch.isalnum() or ch in '_- ')}\"}}'\n"
                     f"  COMMENT = 'DQ Schedule: {schedule_name} ({schedule_type} ID={target_id})'\n"
                     f"AS\n"
@@ -1192,6 +1228,12 @@ ALTER TABLE METADATA.DQ_RULE_RESULTS ADD COLUMN IF NOT EXISTS SKIP_REASON VARCHA
 ALTER TABLE METADATA.DQ_DATASET_RUN_LOG ADD COLUMN IF NOT EXISTS DRIFT_STATUS VARCHAR(20);
 
 ALTER TABLE METADATA.DQ_DATASET_RUN_LOG ADD COLUMN IF NOT EXISTS DRIFT_SUMMARY VARIANT;
+
+-- ===== ddl_dml/V1.9.1__schema_drift_alerting.sql
+
+ALTER TABLE METADATA.DQ_SCHEMA_DRIFT_LOG ADD COLUMN IF NOT EXISTS ALERTED_AT TIMESTAMP_NTZ(9);
+
+ALTER TABLE METADATA.DQ_DATASET ADD COLUMN IF NOT EXISTS AUTO_ACCEPT_INFO_DRIFT BOOLEAN;
 
 -- ===== procedures/R__execute_dq_rules_master.sql
 
@@ -1595,14 +1637,39 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         _chg = ", ".join((str(c.get("change_type")) + " " + str(c.get("column_name") or "")).strip() for c in (drift.get("changes") or [])[:20])
         master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK",
                                   f"Drift {drift_status} (policy {drift_policy})" + (f": {_chg}" if _chg else "")
+                                  + (f"; {drift.get(''error'')}" if drift.get("error") else "")
+                                  + ("; INFO changes auto-accepted as the new baseline" if drift.get("auto_accepted") else "")
                                   + (f"; skipping rules {sorted(drift_skip_ids)}" if drift_skip_ids else ""),
                                   step_start_time, datetime.datetime.now(),
-                                  "WARNING" if drift_status == "BREAKING" else "COMPLETED", None))
+                                  "WARNING" if drift_status in ("BREAKING", "CHECK_FAILED") else "COMPLETED", None))
     except Exception as e:
+        # V1.9.1: the check procedure itself failed. Logged as an OPEN CHECK_FAILED change so it is alerted once.
         drift_status = "CHECK_FAILED"
-        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Drift check failed, rules run as usual: {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
+        drift = {"error": str(e)[:300]}
+        try:
+            drift_policy = str(session.sql(f"SELECT COALESCE(DRIFT_POLICY, ''SKIP_BROKEN'') AS P FROM {FRAMEWORK_PATH}.DQ_DATASET WHERE DATASET_ID = ?",
+                                           params=[int(P_DATASET_ID)]).collect()[0]["P"]).upper()
+        except Exception:
+            pass
+        try:
+            session.sql(f"""
+                MERGE INTO {FRAMEWORK_PATH}.DQ_SCHEMA_DRIFT_LOG t
+                USING (SELECT ?::NUMBER AS DATASET_ID, ?::NUMBER AS RUN_ID) s
+                ON t.DATASET_ID = s.DATASET_ID AND t.STATUS = ''OPEN'' AND t.CHANGE_TYPE = ''CHECK_FAILED''
+                WHEN MATCHED THEN UPDATE SET LAST_SEEN_AT = CURRENT_TIMESTAMP(), SEEN_COUNT = t.SEEN_COUNT + 1, LAST_RUN_ID = s.RUN_ID
+                WHEN NOT MATCHED THEN INSERT (DATASET_ID, CHANGE_TYPE, SEVERITY, FIRST_RUN_ID, LAST_RUN_ID, CHECK_SOURCE)
+                    VALUES (s.DATASET_ID, ''CHECK_FAILED'', ''BREAKING'', s.RUN_ID, s.RUN_ID, ''RUN'')
+            """, params=[int(P_DATASET_ID), int(run_id)]).collect()
+        except Exception:
+            pass
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Drift check failed (policy {drift_policy}): {str(e)[:300]}", step_start_time, datetime.datetime.now(), "WARNING", str(e)[:500]))
+    # V1.9.1: a failed check is not proof that the schema is fine. Only WARN runs the rules anyway.
+    if drift_status == "CHECK_FAILED" and drift_policy != "WARN":
+        drift_blocked = True
+        drift_skip_ids = set(int(x) for x in rules_df["RULE_CONFIG_ID"])
+        master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "SCHEMA_DRIFT_CHECK", f"Schema check failed: run blocked (policy {drift_policy}; set WARN to run rules when the check fails)", step_start_time, datetime.datetime.now(), "WARNING", None))
     drift_summary = {"status": drift_status, "policy": drift_policy, "blocked": drift_blocked,
-                     "skipped_rule_ids": sorted(drift_skip_ids),
+                     "skipped_rule_ids": sorted(drift_skip_ids), "check_error": drift.get("error"),
                      "changes": [{k: c.get(k) for k in ("change_type", "column_name", "new_column_name", "old_type",
                                                          "new_type", "severity", "affected_rule_ids", "affects")}
                                  for c in (drift.get("changes") or [])]}
@@ -1698,9 +1765,12 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
     # uniqueness defaults to the full table because a new row can duplicate an older one.
     ALWAYS_FULL = {"expect_table_row_count_to_equal_other_table", "expect_table_row_count_to_equal_source_file",
                    "unexpected_rows_expectation"}
-    DEFAULT_FULL = {"expect_column_values_to_be_unique", "expect_compound_columns_to_be_unique"}
+    # V1.9.2: uniqueness defaults to NEW_VS_ALL - keys of the window rows are counted across the whole table, so a new
+    # row duplicating an old one is caught without re-reporting old-only duplicates (full runs still report those).
+    UNIQUENESS = {"expect_column_values_to_be_unique", "expect_compound_columns_to_be_unique"}
 
     def _rule_scope(rule):
+        """FULL | INCREMENTAL | NEW_VS_ALL (uniqueness only; counts and tagging are those of an incremental rule)."""
         if run_mode != "INCREMENTAL":
             return "FULL"
         vname = _txt(rule["VALIDATION_NAME"]).lower()
@@ -1708,10 +1778,12 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         scope = _txt(rule["INCR_SCOPE"]).upper() or "DEFAULT"
         if vname in ALWAYS_FULL or level == "SCHEMA":
             return "FULL"
+        if scope == "NEW_VS_ALL":
+            return "NEW_VS_ALL" if vname in UNIQUENESS else "INCREMENTAL"
         if scope in ("INCREMENTAL", "FULL"):
             return scope
-        if vname in DEFAULT_FULL:
-            return "FULL"
+        if vname in UNIQUENESS:
+            return "NEW_VS_ALL"
         return "INCREMENTAL" if level == "ROW" else "FULL"
 
     rule_configs = []
@@ -1731,12 +1803,13 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                     continue
             rule_scope = _rule_scope(rule)
             rule_entry = {
-                "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": rule_scope
+                "DATASET_RUN_ID": run_id, "DATASET_ID": data_asset["DATASET_ID"], "RULE_CONFIG_ID": int(rule["RULE_CONFIG_ID"]), "EXPECTATION_ID": rule["EXPECTATION_ID"], "DATABASE_NAME": db_name, "SCHEMA_NAME": schema_name, "TABLE_NAME": table_name, "COLUMN_NAME": rule["COLUMN_NAME"], "EXPECTATION_NAME": rule["EXPECTATION_NAME"], "RUN_NAME": f"DQ_RUN_{run_id}", "DATASET_NAME": data_asset["DATASET_NAME"], "KWARGS": kwargs_obj, "SP_NAME": rule["SP_NAME"], "DATASET_TYPE": dataset_type, "CUSTOM_SQL": custom_sql, "DIMENSION":rule["DIMENSION"], "ERROR_FLAG": bool(rule["ERROR_FLAG"]), "RUN_MODE": "INCREMENTAL" if rule_scope == "NEW_VS_ALL" else rule_scope,
+                "UNIQ_SCOPE": rule_scope
             }
             if int(rule["RULE_CONFIG_ID"]) in drift_skip_ids:
                 drift_skipped.append(rule_entry)
                 continue
-            if rule_scope == "INCREMENTAL":
+            if rule_scope in ("INCREMENTAL", "NEW_VS_ALL"):
                 if rows_in_window == 0:
                     # Nothing new to check: recorded as a NO_NEW_ROWS result instead of calling the handler
                     skipped_rules.append(rule_entry)
@@ -1792,7 +1865,9 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
         step_end_time = datetime.datetime.now()
         
         if drift_blocked:
-            log_message = f"Run blocked by schema drift (policy BLOCK): {len(drift_skipped)} rule(s) not run."
+            log_message = (f"Run blocked: schema check failed (policy {drift_policy}): {len(drift_skipped)} rule(s) not run."
+                           if drift_status == "CHECK_FAILED" else
+                           f"Run blocked by schema drift (policy BLOCK): {len(drift_skipped)} rule(s) not run.")
             log_status = "SCHEMA_DRIFT"
             error_message = None
         elif not rule_configs and error_count == 0:
@@ -1857,7 +1932,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                 f"SELECT ?, ?, ?, TRY_TO_NUMBER(?), ?, CURRENT_TIMESTAMP(), ?, ?, NULL, ?, PARSE_JSON(?), ?, ''SCHEMA_DRIFT''",
                 params=[int(run_id), int(rc["DATASET_ID"]), _rid, str(rc["EXPECTATION_ID"]), rc["RUN_NAME"],
                         rc["DATASET_NAME"], rc["EXPECTATION_NAME"], rc["DIMENSION"],
-                        json.dumps({"schema_drift": _why, "policy": drift_policy}), rc.get("RUN_MODE")]).collect()
+                        json.dumps({"schema_drift": _why, "policy": drift_policy, "check_error": drift_summary.get("check_error")}), rc.get("RUN_MODE")]).collect()
         if incr_ids or full_ids or skipped_rules or drift_skipped:
             master_audit_logs.append((run_id, "EXECUTE_DQ_RULES_MASTER", "RESULT_SCOPE_TAGGING", f"Tagged {len(incr_ids)} incremental, {len(full_ids)} full, {len(skipped_rules)} no-new-rows and {len(drift_skipped)} schema-drift result(s)", step_start_time, datetime.datetime.now(), "COMPLETED", None))
     except Exception as e:
@@ -2026,9 +2101,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
 
     # =========================================================================
     # WATERMARK (V1.8.0): advance only when the run completed without execution errors.
-    # Rule failures still advance it - their rows are already in DQ_ERRORS;
-
-a FULL run re-checks everything.
+    # Rule failures still advance it - their rows are already in DQ_ERRORS; a FULL run re-checks everything.
     # =========================================================================
     if update_watermark:
         wm_logs = []
@@ -3661,6 +3734,8 @@ def rule_columns(rule):
 
 
 def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=None):
+    """Unexpected errors return CHECK_FAILED (and are logged as an OPEN CHECK_FAILED change when persisting),
+    so the caller can apply its policy instead of treating a broken check as no drift (V1.9.1)."""
     _DEFAULT_FQN = "METADATA"
     try:
         _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
@@ -3668,14 +3743,38 @@ def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=
     except Exception:
         fw = _DEFAULT_FQN
     ds_id = int(P_DATASET_ID)
+    try:
+        return _check(session, fw, ds_id, P_PERSIST, P_SOURCE, P_RUN_ID)
+    except Exception as e:
+        err = str(e).splitlines()[0][:300] if str(e) else type(e).__name__
+        policy = "SKIP_BROKEN"
+        try:
+            policy = str(session.sql(f"SELECT COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS P FROM {fw}.DQ_DATASET "
+                                     f"WHERE DATASET_ID = ?", params=[ds_id]).collect()[0]["P"]).upper()
+        except Exception:
+            pass
+        change = {"change_type": "CHECK_FAILED", "column_name": None, "severity": "BREAKING",
+                  "affected_rule_ids": [], "affects": ["CHECK"], "detail": err}
+        if P_PERSIST:
+            try:
+                _persist(session, fw, ds_id, [change], P_SOURCE, P_RUN_ID, resolve_missing=False)
+            except Exception:
+                pass
+        return {"dataset_id": ds_id, "status": "CHECK_FAILED", "policy": policy, "error": err,
+                "checked_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "changes": [change], "broken_rule_ids": [], "live_columns": []}
+
+
+def _check(session, fw, ds_id, P_PERSIST, P_SOURCE, P_RUN_ID):
     now = datetime.datetime.now().isoformat(timespec="seconds")
 
     ds_rows = session.sql(
         f"SELECT DATASET_TYPE, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, CUSTOM_SQL, PRIMARY_KEY_COLUMNS, "
-        f"INCR_DATE_COLUMN_1, COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS DRIFT_POLICY "
+        f"INCR_DATE_COLUMN_1, COALESCE(DRIFT_POLICY, 'SKIP_BROKEN') AS DRIFT_POLICY, "
+        f"COALESCE(AUTO_ACCEPT_INFO_DRIFT, TRUE) AS AUTO_ACCEPT_INFO "
         f"FROM {fw}.DQ_DATASET WHERE DATASET_ID = ?", params=[ds_id]).collect()
     if not ds_rows:
-        return {"dataset_id": ds_id, "status": "CHECK_FAILED", "error": "dataset not found"}
+        raise ValueError("dataset not found")
     ds = ds_rows[0].as_dict()
     policy = str(ds["DRIFT_POLICY"]).upper()
     src = (f"({ds['CUSTOM_SQL']}) AS dq_src" if str(ds["DATASET_TYPE"]).upper() == "QUERY"
@@ -3713,6 +3812,8 @@ def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=
         f"WHERE DATASET_ID = ? ORDER BY ORDINAL_POSITION", params=[ds_id]).collect()]
     if not base:
         _write_baseline(session, fw, ds_id, live_cols, "AUTO")
+        if P_PERSIST:
+            _persist(session, fw, ds_id, [], P_SOURCE, P_RUN_ID)   # closes an OPEN CHECK_FAILED, if any
         return {"dataset_id": ds_id, "status": "BASELINE_CREATED", "policy": policy, "checked_at": now,
                 "changes": [], "broken_rule_ids": [], "live_columns": live_cols}
 
@@ -3769,10 +3870,19 @@ def main(session, P_DATASET_ID, P_PERSIST=False, P_SOURCE="PREFLIGHT", P_RUN_ID=
 
     status = ("BREAKING" if any(c["severity"] == "BREAKING" for c in changes)
               else "INFO" if changes else "NO_DRIFT")
+    auto_accepted = False
     if P_PERSIST:
         _persist(session, fw, ds_id, changes, P_SOURCE, P_RUN_ID)
+        # INFO-only drift (V1.9.1): no rule depends on the change, so the live schema becomes the baseline and the
+        # changes are closed. Not done for previews, or when any change is BREAKING (it would hide that change).
+        if status == "INFO" and ds["AUTO_ACCEPT_INFO"]:
+            _write_baseline(session, fw, ds_id, live_cols, "AUTO_INFO")
+            session.sql(f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET STATUS = 'ACCEPTED', RESOLVED_BY = 'AUTO_INFO', "
+                        f"RESOLVED_AT = CURRENT_TIMESTAMP() WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND SEVERITY = 'INFO'",
+                        params=[ds_id]).collect()
+            auto_accepted = True
     return {"dataset_id": ds_id, "status": status, "policy": policy, "checked_at": now, "changes": changes,
-            "broken_rule_ids": sorted(broken), "live_columns": live_cols}
+            "broken_rule_ids": sorted(broken), "live_columns": live_cols, "auto_accepted": auto_accepted}
 
 
 def _write_baseline(session, fw, ds_id, live_cols, source):
@@ -3785,8 +3895,9 @@ def _write_baseline(session, fw, ds_id, live_cols, source):
             params=[ds_id, source, json.dumps(live_cols)]).collect()
 
 
-def _persist(session, fw, ds_id, changes, source, run_id):
-    """Upsert OPEN drift rows; OPEN rows whose change is no longer present become RESOLVED."""
+def _persist(session, fw, ds_id, changes, source, run_id, resolve_missing=True):
+    """Upsert OPEN drift rows; OPEN rows whose change is no longer present become RESOLVED.
+    resolve_missing=False (failed check) only upserts: a failed check proves nothing about other open changes."""
     log = f"{fw}.DQ_SCHEMA_DRIFT_LOG"
     keys = []
     for ch in changes:
@@ -3814,6 +3925,8 @@ def _persist(session, fw, ds_id, changes, source, run_id):
                         str(ch.get("old_position") or ""), str(ch.get("new_position") or ""), ch["severity"],
                         json.dumps(ch["affected_rule_ids"]), json.dumps(ch["affects"]),
                         "" if run_id is None else str(run_id), "" if run_id is None else str(run_id), source]).collect()
+    if not resolve_missing:
+        return
     session.sql(
         f"UPDATE {log} SET STATUS = 'RESOLVED', RESOLVED_BY = CURRENT_USER(), RESOLVED_AT = CURRENT_TIMESTAMP() "
         f"WHERE DATASET_ID = ? AND STATUS = 'OPEN' AND NOT ARRAY_CONTAINS("
@@ -3965,44 +4078,52 @@ def _line(r):
 
 
 def main(session):
-    """Check every dataset with active rules; email changes first seen in this scan (plus open BREAKING count)."""
+    """Check every dataset with active rules; email changes not emailed before (plus open BREAKING count)."""
     _DEFAULT_FQN = "METADATA"
     try:
         _cfg = session.sql(f"SELECT DQ_DB_NAME, DQ_SCHEMA_NAME FROM {_DEFAULT_FQN}.DQ_JOB_EXEC_CONFIG LIMIT 1").collect()[0]
         fw = f"\"{_cfg['DQ_DB_NAME']}\".\"{_cfg['DQ_SCHEMA_NAME']}\""
     except Exception:
         fw = _DEFAULT_FQN
-    scan_start = session.sql("SELECT CURRENT_TIMESTAMP()::TIMESTAMP_NTZ AS T").collect()[0]["T"]
     datasets = session.sql(
         f"SELECT d.DATASET_ID, d.DATASET_NAME FROM {fw}.DQ_DATASET d WHERE EXISTS (SELECT 1 FROM {fw}.DQ_RULE_CONFIG r "
         f"WHERE r.DATASET_ID = d.DATASET_ID AND r.IS_ACTIVE = TRUE) ORDER BY d.DATASET_ID").collect()
-    summary = {"datasets_checked": 0, "breaking": [], "info": [], "baseline_created": [], "errors": []}
+    summary = {"datasets_checked": 0, "breaking": [], "info": [], "baseline_created": [], "check_failed": [],
+               "errors": []}
     for d in datasets:
         try:
             res = session.call(f"{fw}.SP_CHECK_SCHEMA_DRIFT", int(d["DATASET_ID"]), True, "SCAN", None)
             res = json.loads(res) if isinstance(res, str) else res
             summary["datasets_checked"] += 1
-            bucket = {"BREAKING": "breaking", "INFO": "info", "BASELINE_CREATED": "baseline_created"}.get(res.get("status"))
+            bucket = {"BREAKING": "breaking", "INFO": "info", "BASELINE_CREATED": "baseline_created",
+                      "CHECK_FAILED": "check_failed"}.get(res.get("status"))
             if bucket:
                 summary[bucket].append(int(d["DATASET_ID"]))
         except Exception as e:
             summary["errors"].append({"dataset_id": int(d["DATASET_ID"]), "error": str(e)[:300]})
 
+    # Changes not emailed yet (V1.9.1: ALERTED_AT, shared with scheduled runs), incl. INFO changes auto-accepted
     new_rows = session.sql(
-        f"SELECT d.DATASET_NAME, l.DATASET_ID, l.CHANGE_TYPE, l.COLUMN_NAME, l.NEW_COLUMN_NAME, l.OLD_TYPE, l.NEW_TYPE, "
-        f"l.SEVERITY, l.AFFECTED_RULE_IDS FROM {fw}.DQ_SCHEMA_DRIFT_LOG l "
+        f"SELECT d.DATASET_NAME, l.DRIFT_ID, l.DATASET_ID, l.CHANGE_TYPE, l.COLUMN_NAME, l.NEW_COLUMN_NAME, l.OLD_TYPE, "
+        f"l.NEW_TYPE, l.SEVERITY, l.AFFECTED_RULE_IDS, l.STATUS FROM {fw}.DQ_SCHEMA_DRIFT_LOG l "
         f"LEFT JOIN {fw}.DQ_DATASET d ON d.DATASET_ID = l.DATASET_ID "
-        f"WHERE l.STATUS = 'OPEN' AND l.FIRST_SEEN_AT >= ? ORDER BY l.SEVERITY, l.DATASET_ID", params=[scan_start]).collect()
+        f"WHERE l.ALERTED_AT IS NULL AND (l.STATUS = 'OPEN' OR (l.STATUS = 'ACCEPTED' AND l.RESOLVED_BY = 'AUTO_INFO')) "
+        f"ORDER BY l.SEVERITY, l.DATASET_ID").collect()
     open_breaking = session.sql(f"SELECT COUNT(*) AS C FROM {fw}.DQ_SCHEMA_DRIFT_LOG WHERE STATUS = 'OPEN' "
                                 f"AND SEVERITY = 'BREAKING'").collect()[0]["C"]
     summary["new_changes"] = len(new_rows)
     if new_rows:
-        lines = [_line(r) for r in new_rows]
+        lines = [_line(r) + (" (auto-accepted)" if r["STATUS"] == "ACCEPTED" else "") for r in new_rows]
         body = ("New schema changes found by the daily DQ schema drift scan:\n\n" + "\n".join(lines) +
                 f"\n\nOpen BREAKING changes in total: {open_breaking}.\n"
                 "Review and accept them on the DQ app's Datasets > Schema page.")
         summary["email"] = session.call(f"{fw}.SP_SEND_DQ_ALERT", "SCHEMA_DRIFT",
                                         f"DQ schema drift: {len(new_rows)} new change(s)", body)
+        # Only a sent email counts: DISABLED / FAILED changes are reported once alerts work
+        if summary["email"] == "SENT":
+            session.sql(f"UPDATE {fw}.DQ_SCHEMA_DRIFT_LOG SET ALERTED_AT = CURRENT_TIMESTAMP() "
+                        f"WHERE ARRAY_CONTAINS(DRIFT_ID::VARIANT, PARSE_JSON(?)::ARRAY)",
+                        params=[json.dumps([int(r["DRIFT_ID"]) for r in new_rows])]).collect()
     return summary
 $$;
 
@@ -5961,6 +6082,13 @@ DECLARE
     v_incr_date_col_2 STRING;
     v_last_validated_ts TIMESTAMP_NTZ;
     v_incremental_filter STRING DEFAULT '';
+    -- V1.9.2: one key aggregate (v_keys_sql) drives counts, failed rows and keys
+    v_uniq_scope STRING DEFAULT 'FULL';   -- FULL | INCREMENTAL | NEW_VS_ALL (set by the orchestrator)
+    v_full_src STRING;                    -- source without the incremental window
+    v_rows_src STRING;                    -- where failed rows are read: window, or whole table for NEW_VS_ALL
+    v_keys_sql STRING;                    -- <cols>, DQ_CNT per key over non-ignored rows
+    v_match_ks STRING;                    -- key match k <-> s (NULL-safe unless NULL keys are ignored)
+    v_dup_rows_sql STRING;                -- non-ignored rows of v_rows_src whose key is duplicated
 
 BEGIN
     v_input_rule_str := TO_VARCHAR(RULE);
@@ -6101,10 +6229,36 @@ BEGIN
 
     -- Dynamically build the FROM clause
     IF (UPPER(v_dataset_type) = 'QUERY') THEN
-        v_from_clause := FN_DQ_WINDOW_SOURCE('(' || v_sql_query || ') AS custom_query_source', RULE);
+        v_full_src := '(' || v_sql_query || ') AS custom_query_source';
     ELSE
-        v_from_clause := FN_DQ_WINDOW_SOURCE('"' || v_database_name || '"."' || v_schema_name || '"."' || v_table_name || '"', RULE);
+        v_full_src := '"' || v_database_name || '"."' || v_schema_name || '"."' || v_table_name || '"';
     END IF;
+    v_from_clause := FN_DQ_WINDOW_SOURCE(v_full_src, RULE);
+
+    -- NEW_VS_ALL only applies when the orchestrator also passed a window (otherwise v_from_clause = v_full_src)
+    v_uniq_scope := IFF(UPPER(COALESCE(RULE:UNIQ_SCOPE::STRING, '')) = 'NEW_VS_ALL' AND v_from_clause <> v_full_src,
+                        'NEW_VS_ALL', IFF(v_from_clause <> v_full_src, 'INCREMENTAL', 'FULL'));
+    -- Plain equality prunes better; NULL-safe matching is needed when NULL keys still take part (ignore_row_if NEVER / ALL)
+    v_match_ks := (
+        SELECT LISTAGG(IFF(:v_ignore_row_if = 'ANY_VALUE_IS_MISSING',
+                           'k."' || TRIM(value) || '" = s."' || TRIM(value) || '"',
+                           'EQUAL_NULL(k."' || TRIM(value) || '", s."' || TRIM(value) || '")'), ' AND ') WITHIN GROUP (ORDER BY SEQ)
+        FROM TABLE(FLATTEN(input => :v_column_list_array))
+    );
+    -- One row per key with its row count. NEW_VS_ALL: only keys present in the window, counted across the whole table
+    IF (v_uniq_scope = 'NEW_VS_ALL') THEN
+        v_keys_sql := 'SELECT ' || v_column_list_str || ', COUNT(*) AS DQ_CNT FROM ' ||
+                      '(SELECT * FROM ' || v_full_src || ' WHERE NOT (' || v_ignore_condition || ')) s ' ||
+                      'WHERE EXISTS (SELECT 1 FROM (SELECT * FROM ' || v_from_clause || ' WHERE NOT (' || v_ignore_condition || ')) k ' ||
+                      'WHERE ' || v_match_ks || ') GROUP BY ' || v_column_list_str;
+        v_rows_src := v_full_src;
+    ELSE
+        v_keys_sql := 'SELECT ' || v_column_list_str || ', COUNT(*) AS DQ_CNT FROM ' || v_from_clause ||
+                      ' WHERE NOT (' || v_ignore_condition || ') GROUP BY ' || v_column_list_str;
+        v_rows_src := v_from_clause;
+    END IF;
+    v_dup_rows_sql := '(SELECT * FROM ' || v_rows_src || ' WHERE NOT (' || v_ignore_condition || ')) s ' ||
+                      'WHERE EXISTS (SELECT 1 FROM (' || v_keys_sql || ') k WHERE k.DQ_CNT > 1 AND ' || v_match_ks || ')';
 
     UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = 'Input rule parsing completed.' WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
 
@@ -6114,19 +6268,11 @@ BEGIN
     INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
     VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Checking for incremental load logic');
 
-    IF (v_is_incremental = TRUE AND v_last_validated_ts IS NOT NULL) THEN
-        LET v_incr_col STRING := COALESCE(v_incr_date_col_1, v_incr_date_col_2);
+    -- V1.9.2: the pre-V1.8 IS_INCREMENTAL / LAST_VALIDATED_TIMESTAMP filter is gone; FN_DQ_WINDOW_SOURCE applies the window
+    v_log_message := 'Uniqueness scope ' || v_uniq_scope || IFF(v_uniq_scope = 'FULL', ': whole table.',
+                     ': window ' || RULE:INCR_COL::STRING || ' > ' || COALESCE(RULE:WINDOW_START::STRING, '-') || ' and <= ' || RULE:WINDOW_END::STRING ||
+                     IFF(v_uniq_scope = 'NEW_VS_ALL', ', keys counted across the whole table.', '.'));
 
-        IF (v_incr_col IS NOT NULL) THEN
-            v_incremental_filter := ' AND "' || v_incr_col || '" > ''' || v_last_validated_ts::STRING || '''';
-            v_log_message := 'Incremental filter applied on ' || v_incr_col || ' > ' || v_last_validated_ts::STRING;
-        ELSE
-            v_log_message := 'Incremental enabled, but no INCR_DATE_COLUMN found. Executing full load for DQ.';
-        END IF;
-    ELSE
-        v_log_message := IFF(COALESCE(TRY_TO_BOOLEAN(RULE:INCR_ACTIVE::STRING), FALSE), 'Incremental window applied to source: ' || RULE:INCR_COL::STRING || ' > ' || COALESCE(RULE:WINDOW_START::STRING, '-') || ' and <= ' || RULE:WINDOW_END::STRING, 'Full scope: no incremental window for this rule.');
-    END IF;
-    
     UPDATE DQ_RULE_AUDIT_LOG SET END_TIMESTAMP = CURRENT_TIMESTAMP(), STATUS = 'COMPLETED', LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
 
     ----------------------------------------------------------------------------------------------------
@@ -6135,20 +6281,21 @@ BEGIN
     INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS, LOG_MESSAGE)
     VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), 'STARTED', 'Starting uniqueness check query');
 
-    -- We use a CTE with a Window Function (COUNT OVER PARTITION) to efficiently find duplicates.
-    v_sql := 'WITH RowCheck AS (
-                  SELECT 
-                      *,
-                      -- ROW_NUMBER() will be > 1 for every duplicate row based on the compound key.
-                      ROW_NUMBER() OVER (PARTITION BY ' || v_unexpected_condition_base || ' ORDER BY 1) AS rn
-                  FROM ' || v_from_clause || ' 
-                  WHERE 1=1 ' || v_incremental_filter || '
-              )
-              SELECT
-                  ' || v_non_ignored_count_expr || ' AS total_count, -- Total non-ignored rows
-                  COUNT_IF(' || v_ignore_condition || ') AS missing_count, -- Ignored rows count
-                  COUNT_IF(RC.rn > 1 AND NOT (' || v_ignore_condition || ')) AS unexpected_count -- Duplicates, excluding ignored rows
-              FROM RowCheck RC';
+    -- V1.9.2: one GROUP BY pass instead of ROW_NUMBER over every row. unexpected = extra copies (count - 1 per key),
+    -- as before. NEW_VS_ALL reports the window rows, failing those whose key occurs more than once in the table.
+    IF (v_uniq_scope = 'NEW_VS_ALL') THEN
+        v_sql := 'WITH k AS (' || v_keys_sql || ') ' ||
+                 'SELECT COUNT_IF(NOT s.DQ_IGN) AS total_count, COUNT_IF(s.DQ_IGN) AS missing_count, ' ||
+                 'COUNT_IF(NOT s.DQ_IGN AND k.DQ_CNT > 1) AS unexpected_count ' ||
+                 'FROM (SELECT *, (' || v_ignore_condition || ') AS DQ_IGN FROM ' || v_from_clause || ') s ' ||
+                 'LEFT JOIN k ON ' || v_match_ks;
+    ELSE
+        v_sql := 'SELECT COALESCE(SUM(IFF(NOT DQ_IGN, DQ_CNT, 0)), 0) AS total_count, ' ||
+                 'COALESCE(SUM(IFF(DQ_IGN, DQ_CNT, 0)), 0) AS missing_count, ' ||
+                 'COALESCE(SUM(IFF(NOT DQ_IGN AND DQ_CNT > 1, DQ_CNT - 1, 0)), 0) AS unexpected_count ' ||
+                 'FROM (SELECT (' || v_ignore_condition || ') AS DQ_IGN, ' || v_column_list_str || ', COUNT(*) AS DQ_CNT ' ||
+                 'FROM ' || v_from_clause || ' GROUP BY ALL)';
+    END IF;
 
     IF (v_error_message IS NULL) THEN
         BEGIN
@@ -6223,17 +6370,9 @@ BEGIN
                 v_key_construct_expr := 'OBJECT_CONSTRUCT(' || v_key_parts_list || ')';
                 
                 v_sql := 'INSERT INTO DQ_FAILED_ROW_KEYS (DATASET_RUN_ID, RULE_CONFIG_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FAILED_KEY)
-                          WITH Duplicates AS (
-                              SELECT 
-                                  *,
-                                  ROW_NUMBER() OVER (PARTITION BY ' || v_unexpected_condition_base || ' ORDER BY 1) AS rn
-                              FROM ' || v_from_clause || '
-                              WHERE 1=1 ' || v_incremental_filter || '
-                          )
-                          SELECT ' || v_run_id || ', ' || v_check_config_id || ', ''' || v_database_name || ''', ''' || v_schema_name || ''', ''' || v_table_name || ''', 
+                          SELECT ' || v_run_id || ', ' || v_check_config_id || ', ''' || v_database_name || ''', ''' || v_schema_name || ''', ''' || v_table_name || ''',
                                  ' || v_key_construct_expr || '
-                          FROM Duplicates
-                          WHERE rn > 1 AND NOT (' || v_ignore_condition || ')' ||
+                          FROM ' || v_dup_rows_sql ||
                           CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
                 
                 EXECUTE IMMEDIATE v_sql;
@@ -6280,23 +6419,11 @@ BEGIN
 
             IF (v_unexpected < v_failed_rows_threshold OR (v_failed_rows_cnt_limit IS NOT NULL AND v_failed_rows_cnt_limit > 0)) THEN
                 -- Direct Insert Logic using CTE to identify duplicates
+                -- Every row of a duplicated key, so all copies are visible (NEW_VS_ALL: window rows and their older copies)
                 v_sql := 'INSERT INTO ' || v_full_target_table_name || ' ' ||
-                          'WITH Duplicates AS (
-                              SELECT 
-                                  *,
-                                  ROW_NUMBER() OVER (PARTITION BY ' || v_unexpected_condition_base || ' ORDER BY 1) AS rn
-                              FROM ' || v_from_clause || '
-                              WHERE 1=1 ' || v_incremental_filter || '
-                          )
-                          SELECT 
-                              ' || v_run_id || ', 
-                              ' || v_data_asset_id || ', 
-                              ' || v_check_config_id || ', 
-                              CURRENT_TIMESTAMP(),
-                              * EXCLUDE(rn)
-                          FROM Duplicates
-                          WHERE rn > 1 AND NOT (' || v_ignore_condition || ')' || 
-                          CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
+                         'SELECT ' || v_run_id || ', ' || v_data_asset_id || ', ' || v_check_config_id || ', CURRENT_TIMESTAMP(), s.* ' ||
+                         'FROM ' || v_dup_rows_sql ||
+                         CASE WHEN v_failed_rows_cnt_limit > 0 THEN ' LIMIT ' || v_failed_rows_cnt_limit ELSE '' END;
 
                 CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
                 v_rows_inserted := v_capture_rows;
@@ -6333,7 +6460,8 @@ BEGIN
             -- Construct JSONs safely using OBJECT_CONSTRUCT (Best Practice)
             LET v_details_obj VARIANT := OBJECT_CONSTRUCT(
                 'column_list', v_column_list_array,
-                'ignore_row_if', v_ignore_row_if
+                'ignore_row_if', v_ignore_row_if,
+                'uniqueness_scope', v_uniq_scope
             );
             LET v_results_obj VARIANT := OBJECT_CONSTRUCT(
                 'element_count', v_total,
@@ -18870,6 +18998,13 @@ DECLARE
     v_sql_query STRING;
     v_from_clause STRING;
     v_column_expr STRING;
+    -- V1.9.2: one key aggregate (v_keys_sql) drives counts, failed rows, keys and value counts
+    v_uniq_scope STRING DEFAULT ''FULL'';   -- FULL | INCREMENTAL | NEW_VS_ALL (set by the orchestrator)
+    v_full_src STRING;                    -- source without the incremental window
+    v_rows_src STRING;                    -- where failed rows are read: window, or whole table for NEW_VS_ALL
+    v_not_blank STRING;
+    v_keys_sql STRING;
+    v_dup_filter STRING;
 
     v_unique_count INT DEFAULT 0;
     v_missing_count INT DEFAULT 0;
@@ -18968,7 +19103,8 @@ BEGIN
                  v_status_code := v_execution_error;
                  RETURN v_status_code;
              END IF;
-             v_from_clause := FN_DQ_WINDOW_SOURCE(''('' || v_sql_query || '') AS custom_query_source'', RULE);
+             v_full_src := ''('' || v_sql_query || '') AS custom_query_source'';
+             v_from_clause := FN_DQ_WINDOW_SOURCE(v_full_src, RULE);
              v_column_expr := ''"'' || v_column_nm || ''"'';
         ELSE
              IF (v_database_name IS NULL OR v_table_name IS NULL) THEN
@@ -18976,9 +19112,24 @@ BEGIN
                  v_status_code := v_execution_error;
                  RETURN v_status_code;
              END IF;
-             v_from_clause := FN_DQ_WINDOW_SOURCE(''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'', RULE);
+             v_full_src := ''"'' || v_database_name || ''"."'' || v_schema_name || ''"."'' || v_table_name || ''"'';
+             v_from_clause := FN_DQ_WINDOW_SOURCE(v_full_src, RULE);
              v_column_expr := ''"'' || v_column_nm || ''"'';
         END IF;
+
+        -- NEW_VS_ALL only applies when the orchestrator also passed a window (otherwise v_from_clause = v_full_src)
+        v_uniq_scope := IFF(UPPER(COALESCE(RULE:UNIQ_SCOPE::STRING, '''')) = ''NEW_VS_ALL'' AND v_from_clause <> v_full_src,
+                            ''NEW_VS_ALL'', IFF(v_from_clause <> v_full_src, ''INCREMENTAL'', ''FULL''));
+        v_not_blank := v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''''';
+        -- One row per key with its row count. NEW_VS_ALL: only keys present in the window, counted across the whole table
+        v_keys_sql := ''SELECT '' || v_column_expr || '' AS col_val, COUNT(*) AS cnt FROM '' ||
+                      IFF(v_uniq_scope = ''NEW_VS_ALL'',
+                          v_full_src || '' WHERE '' || v_not_blank || '' AND '' || v_column_expr || '' IN (SELECT '' || v_column_expr ||
+                          '' FROM '' || v_from_clause || '' WHERE '' || v_not_blank || '')'',
+                          v_from_clause || '' WHERE '' || v_not_blank) || '' GROUP BY 1'';
+        v_dup_filter := '' WHERE '' || v_not_blank || '' AND '' || v_column_expr ||
+                        '' IN (SELECT col_val FROM ('' || v_keys_sql || '') WHERE cnt > 1)'';
+        v_rows_src := IFF(v_uniq_scope = ''NEW_VS_ALL'', v_full_src, v_from_clause);
     EXCEPTION
         WHEN OTHER THEN
             v_error_message := ''Parsing Error: '' || SQLERRM;
@@ -18994,7 +19145,22 @@ BEGIN
 
     IF (v_error_message IS NULL) THEN
         BEGIN
-            v_sql := ''SELECT (SELECT COUNT(*) FROM '' || v_from_clause || '') AS total_count, COUNT(DISTINCT col_val) AS unique_count, (SELECT COUNT(*) FROM '' || v_from_clause || '' WHERE '' || v_column_expr || '' IS NULL OR TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) = '''''''') AS missing_count, COALESCE(SUM(CASE WHEN val_count > 1 THEN 1 ELSE 0 END), 0) AS unexpected_count FROM (SELECT '' || v_column_expr || '' AS col_val, COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') as val_count FROM '' || v_from_clause || '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''') T'';
+            -- V1.9.2: one pass. FULL / INCREMENTAL group the (windowed) source once; the NULL/blank group holds the
+            -- missing rows. NEW_VS_ALL reports the window rows, failing those whose key occurs more than once in the table.
+            IF (v_uniq_scope = ''NEW_VS_ALL'') THEN
+                v_sql := ''WITH k AS ('' || v_keys_sql || '') '' ||
+                         ''SELECT COUNT(*) AS total_count, '' ||
+                         ''COUNT(DISTINCT IFF('' || v_not_blank || '', '' || v_column_expr || '', NULL)) AS unique_count, '' ||
+                         ''COUNT_IF(NOT ('' || v_not_blank || '')) AS missing_count, '' ||
+                         ''COUNT_IF(k.cnt > 1) AS unexpected_count '' ||
+                         ''FROM '' || v_from_clause || '' LEFT JOIN k ON k.col_val = '' || v_column_expr;
+            ELSE
+                v_sql := ''SELECT COALESCE(SUM(cnt), 0) AS total_count, COUNT(col_val) AS unique_count, '' ||
+                         ''COALESCE(SUM(IFF(col_val IS NULL, cnt, 0)), 0) AS missing_count, '' ||
+                         ''COALESCE(SUM(IFF(col_val IS NOT NULL AND cnt > 1, cnt, 0)), 0) AS unexpected_count '' ||
+                         ''FROM (SELECT IFF('' || v_not_blank || '', '' || v_column_expr || '', NULL) AS col_val, COUNT(*) AS cnt '' ||
+                         ''FROM '' || v_from_clause || '' GROUP BY 1)'';
+            END IF;
 
             v_result := (EXECUTE IMMEDIATE v_sql);
             LET v_cursor CURSOR FOR v_result;
@@ -19053,9 +19219,7 @@ BEGIN
 
                 v_sql := ''INSERT INTO DQ_FAILED_ROW_KEYS (DATASET_RUN_ID, RULE_CONFIG_ID, DATABASE_NAME, SCHEMA_NAME, TABLE_NAME, FAILED_KEY) SELECT '' ||
                          v_run_id || '', '' || v_check_config_id || '', '''''' || COALESCE(v_database_name, ''N/A'') || '''''', '''''' || COALESCE(v_schema_name, ''N/A'') || '''''', '''''' || COALESCE(v_table_name, ''N/A'') || '''''', '' || v_key_construct_expr ||
-                         '' FROM '' || v_from_clause || 
-                         '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''' '' ||
-                         '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1'' ||
+                         '' FROM '' || v_rows_src || v_dup_filter ||
                          CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
                 EXECUTE IMMEDIATE v_sql;
                 v_rows_inserted := SQLROWCOUNT;
@@ -19091,9 +19255,9 @@ BEGIN
                      ''CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, * FROM '' || v_from_clause || '' WHERE 1=0'';
             EXECUTE IMMEDIATE v_sql;
 
-            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_from_clause || 
-                     '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> '''''''' '' ||
-                     '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1'' ||
+            -- NEW_VS_ALL: the window rows and their older copies, so both sides of each duplicate are visible
+            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM '' || v_rows_src ||
+                     v_dup_filter ||
                      CASE WHEN v_failed_rows_cnt_limit > 0 THEN '' LIMIT '' || v_failed_rows_cnt_limit ELSE '''' END;
             CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
             v_rows_inserted := v_capture_rows;
@@ -19117,10 +19281,9 @@ BEGIN
     
     IF (v_unexpected > 0) THEN
         BEGIN
-            v_sql := ''SELECT 
-                        COUNT(DISTINCT '' || v_column_expr || '') AS unique_cnt,
-                        CASE WHEN COUNT(*) > 0 THEN (COUNT(DISTINCT '' || v_column_expr || '')::FLOAT / COUNT(*)) * 100 ELSE 0 END AS unique_pct
-                      FROM (SELECT * FROM '' || v_from_clause || '' WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM(COALESCE('' || v_column_expr || ''::STRING, '''''''')) <> ''''''''''  || '' QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1) dup'';
+            v_sql := ''SELECT COUNT(*) AS unique_cnt, '' ||
+                     ''CASE WHEN SUM(cnt) > 0 THEN (COUNT(*)::FLOAT / SUM(cnt)) * 100 ELSE 0 END AS unique_pct '' ||
+                     ''FROM ('' || v_keys_sql || '') WHERE cnt > 1'';
             
             v_result := (EXECUTE IMMEDIATE v_sql);
             LET v_profile_cursor CURSOR FOR v_result;
@@ -19139,17 +19302,8 @@ BEGIN
                 ''missing_count'', v_missing_count
             );
             
-            v_sql := ''SELECT OBJECT_AGG(val, cnt) AS value_counts FROM (
-                        SELECT val, COUNT(*) AS cnt FROM (
-                            SELECT TRIM('' || v_column_expr || ''::STRING) AS val 
-                            FROM '' || v_from_clause || '' 
-                            WHERE '' || v_column_expr || '' IS NOT NULL AND TRIM('' || v_column_expr || ''::STRING) <> '''''''' 
-                            QUALIFY COUNT('' || v_column_expr || '') OVER (PARTITION BY '' || v_column_expr || '') > 1
-                        ) dup
-                        GROUP BY val
-                        ORDER BY cnt DESC
-                        LIMIT 1000
-                      )'';
+            v_sql := ''SELECT OBJECT_AGG(TRIM(col_val::STRING), cnt) AS value_counts FROM ('' ||
+                     ''SELECT col_val, cnt FROM ('' || v_keys_sql || '') WHERE cnt > 1 ORDER BY cnt DESC LIMIT 1000)'';
             
             v_result := (EXECUTE IMMEDIATE v_sql);
             LET v_vc_cursor CURSOR FOR v_result;
@@ -19180,7 +19334,7 @@ BEGIN
 
     IF (v_error_message IS NULL) THEN
         BEGIN
-            LET v_details_obj VARIANT := OBJECT_CONSTRUCT(''column'', v_column_nm, ''mostly'', v_allowed_deviation);
+            LET v_details_obj VARIANT := OBJECT_CONSTRUCT(''column'', v_column_nm, ''mostly'', v_allowed_deviation, ''uniqueness_scope'', v_uniq_scope);
             LET v_results_obj VARIANT := OBJECT_CONSTRUCT(''element_count'', v_total, ''unexpected_count'', v_unexpected, ''unexpected_percent'', v_percent * 100, ''failed_records_table'', v_failed_records_table, ''missing_count'', v_missing_count);
 
             LET v_safe_details_str STRING := REPLACE(REPLACE(TO_JSON(v_details_obj), ''\\\\'', ''\\\\\\\\''), '''''''', '''''''''''');
