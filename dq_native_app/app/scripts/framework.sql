@@ -17747,6 +17747,7 @@ DECLARE
     v_clean_dataset_name STRING;
     v_full_target_table_name STRING;
     v_failed_records_table STRING DEFAULT NULL;
+    v_failed_rows_sql STRING DEFAULT NULL;   -- V1.9.3: query that returns the failing rows
     v_status_code_flag INT DEFAULT 0;
     v_column_profile VARIANT;
     v_value_counts VARIANT;
@@ -17916,26 +17917,16 @@ BEGIN
         UPDATE DQ_RULE_AUDIT_LOG SET STATUS = ''FAILED'', END_TIMESTAMP = CURRENT_TIMESTAMP(), ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
         RETURN v_execution_error;
     END;
-    v_step := ''CAPTURE_FAILURES'';
-    IF (v_unexpected > 0 AND v_error_flag = TRUE) THEN
+    -- V1.9.3: failing rows are not copied into DQ_ERRORS. The resolved query (dataset names replaced by their
+    -- tables) is stored in RESULTS:failed_rows_sql; users run it with their own role to see the rows.
+    -- This avoids copying arbitrary query columns into the shared failure table and the CREATE TABLE race.
+    v_step := ''CAPTURE_FAILED_ROWS_SQL'';
+    IF (v_unexpected > 0) THEN
         INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS)
         VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'');
-        BEGIN
-            v_clean_dataset_name := REGEXP_REPLACE(v_data_asset_name, ''[^a-zA-Z0-9]'', ''_'');
-            v_failed_records_table := v_clean_dataset_name || ''_DQ_FAILURE'';
-            v_full_target_table_name := ''"'' || v_dq_db_name || ''"."DQ_ERRORS"."'' || v_failed_records_table || ''"'';
-            EXECUTE IMMEDIATE ''CREATE TABLE IF NOT EXISTS '' || v_full_target_table_name || '' AS SELECT '' || v_run_id || ''::NUMBER(38,0) AS DATASET_RUN_ID, '' || v_data_asset_id || ''::NUMBER(38,0) AS DATASET_ID, '' || v_check_config_id || ''::NUMBER(38,0) AS RULE_CONFIG_ID, CURRENT_TIMESTAMP()::TIMESTAMP_LTZ AS DQ_LOAD_TIMESTAMP, * FROM ('' || v_final_unexpected_query || '') WHERE 1=0'';
-            v_sql := ''INSERT INTO '' || v_full_target_table_name || '' SELECT '' || v_run_id || '', '' || v_data_asset_id || '', '' || v_check_config_id || '', CURRENT_TIMESTAMP(), * FROM ('' || v_final_unexpected_query || '')'';
-            CALL SP_CAPTURE_FAILED_ROWS(:v_sql) INTO :v_capture_rows;
-            v_log_message := ''Captured '' || v_unexpected || '' failed records into '' || v_failed_records_table;
-            UPDATE DQ_RULE_AUDIT_LOG SET STATUS = ''COMPLETED'', END_TIMESTAMP = CURRENT_TIMESTAMP(), LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-        EXCEPTION WHEN OTHER THEN
-            v_error_message := SQLERRM;
-            UPDATE DQ_RULE_AUDIT_LOG SET STATUS = ''FAILED'', END_TIMESTAMP = CURRENT_TIMESTAMP(), ERROR_MESSAGE = :v_error_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
-            RETURN v_execution_error;
-        END;
-    ELSEIF (v_unexpected > 0 AND v_error_flag = FALSE) THEN
-        v_log_message := ''Error record capture skipped due to configuration (ERROR_FLAG = FALSE).'';
+        v_failed_rows_sql := v_final_unexpected_query;
+        v_log_message := ''Failed rows not copied; query to reproduce them stored in RESULTS:failed_rows_sql ('' || v_unexpected || '' rows)'';
+        UPDATE DQ_RULE_AUDIT_LOG SET STATUS = ''COMPLETED'', END_TIMESTAMP = CURRENT_TIMESTAMP(), LOG_MESSAGE = :v_log_message WHERE DATASET_RUN_ID = :v_run_id AND RULE_CONFIG_ID = :v_check_config_id AND STEP_NAME = :v_step;
     END IF;
     v_step := ''COMPUTE_ERROR_METRICS'';
     INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS)
@@ -18029,7 +18020,7 @@ BEGIN
     INSERT INTO DQ_RULE_AUDIT_LOG (DATASET_RUN_ID, RULE_CONFIG_ID, PROCEDURE_NAME, STEP_NAME, START_TIMESTAMP, STATUS)
     VALUES (:v_run_id, :v_check_config_id, :v_procedure_name, :v_step, CURRENT_TIMESTAMP(), ''STARTED'');
     BEGIN
-        LET results_json VARIANT := OBJECT_CONSTRUCT(''total'', v_total, ''unexpected'', v_unexpected, ''percent'', v_percent * 100, ''failed_records_table'', v_failed_records_table);
+        LET results_json VARIANT := OBJECT_CONSTRUCT(''total'', v_total, ''unexpected'', v_unexpected, ''percent'', v_percent * 100, ''failed_rows_sql'', v_failed_rows_sql);
         LET v_is_success_str STRING := CASE WHEN v_status_code_flag = 0 THEN ''TRUE'' ELSE ''FALSE'' END;
         LET v_run_name STRING := ''DQ_RUN_'' || v_run_id;
         LET v_kwargs_variant VARIANT := COALESCE(TRY_PARSE_JSON(RULE:KWARGS::STRING), OBJECT_CONSTRUCT());

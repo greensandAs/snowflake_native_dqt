@@ -3,6 +3,21 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — unexpected_rows: store the query for the failing rows instead of copying them (code only; not yet deployed)
+
+**Problem:** `SP_UNEXPECTED_ROWS_CHECK` copied whatever columns the custom query returned into the dataset's shared `DQ_ERRORS.<DATASET>_DQ_FAILURE` table. Join or aggregate queries added unrelated columns to the table the other rules use, and the handler's own `CREATE TABLE IF NOT EXISTS` raced with parallel rules.
+
+| File | Change |
+|---|---|
+| `procedures/Handlers/R__sp_unexpected_rows_check.sql` | Failure-table create and insert removed. When the rule fails, the resolved query (dataset names replaced by their tables) is stored in `DQ_RULE_RESULTS.RESULTS:failed_rows_sql`; audit step `CAPTURE_FAILED_ROWS_SQL`. `RESULTS:failed_records_table` is no longer set for this rule. Counts, pass/fail and the column metrics are unchanged |
+| `app/pages/results.py` | Failures Only: "Query to see the failing rows" expander with the stored SQL |
+| `README.md` | Check-type table note |
+| `dq_native_app/` | Rebuilt |
+
+The query runs with the viewer's own role, so seeing the rows needs SELECT on the source table. Results show the query as of the run; the data may have changed since.
+
+**Not verified:** not deployed or executed. The handler body has no unpaired quotes; `results.py` compiles; `build.py` passes.
+
 ## 2026-12-20 — Uniqueness checks: one-pass aggregate and NEW_VS_ALL scope for incremental runs (code only; not yet deployed)
 
 **Problem:** both uniqueness handlers ran a window function (`COUNT() OVER` / `ROW_NUMBER() OVER (PARTITION BY key)`) over every row, repeated for counts, failed keys, failed rows and value counts. In incremental runs they defaulted to the whole table (cost of a full scan every run, old duplicates re-captured daily), and the `INCREMENTAL` scope missed a new row that duplicates an old one.

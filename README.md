@@ -126,7 +126,7 @@ The framework ships with **45 pre-built check types** (not-null, uniqueness, ran
 | **Length** | value_length_between, value_length_equal |
 | **Distribution** | distinct_values_in_set, distinct_values_equal_set, distinct_values_to_contain_set, most_common_value_in_set, unique_value_count_between |
 | **Reconciliation** | scd_recon (SCD1/SCD2 source-target reconciliation) |
-| **Custom** | unexpected_rows (arbitrary SQL WHERE clause) |
+| **Custom** | unexpected_rows (arbitrary SQL WHERE clause). Failing rows are not copied: the result stores the query that returns them (`RESULTS:failed_rows_sql`, shown on Results › Failures Only) |
 
 ---
 

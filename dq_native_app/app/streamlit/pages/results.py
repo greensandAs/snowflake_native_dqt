@@ -33,6 +33,7 @@ def page():
                    r.UNEXPECTED_PERCENT, r.RUN_TIMESTAMP,
                    COALESCE(r.RUN_MODE, 'FULL') AS RUN_MODE, r.WINDOW_START, r.WINDOW_END,
                    COALESCE(r.NO_NEW_ROWS, FALSE) AS NO_NEW_ROWS, r.SKIP_REASON,
+                   r.RESULTS:failed_rows_sql::STRING AS FAILED_ROWS_SQL,
                    rc.COLUMN_NAME, rc.SEVERITY, rc.DIMENSION
             FROM {FQN}.DQ_RULE_RESULTS r
             LEFT JOIN {FQN}.DQ_RULE_CONFIG rc ON r.RULE_CONFIG_ID = rc.RULE_CONFIG_ID
@@ -163,6 +164,11 @@ def page():
                     <span>{ue_pct}</span>
                   </div>
                 </div>""", unsafe_allow_html=True)
+                # Custom SQL rules (V1.9.3) store the query that returns their failing rows instead of copying them
+                if r.get("FAILED_ROWS_SQL"):
+                    with st.expander("Query to see the failing rows"):
+                        st.caption("Run it in a worksheet with a role that can read the source table.")
+                        st.code(r["FAILED_ROWS_SQL"], language="sql")
 
     with tab_chart:
         if "DIMENSION" in checked_df.columns:
