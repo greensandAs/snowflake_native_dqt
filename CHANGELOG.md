@@ -3,6 +3,24 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — Results: drill down from a rule to its error records (code only; not yet deployed)
+
+Results showed only counts; the failed rows stored in `DQ_ERRORS.<DATASET>_DQ_FAILURE` were not visible in the app. App change only, no DDL or procedure change.
+
+| File | Change |
+|---|---|
+| `app/shared/db.py` | `failure_table()` (same name as the engine / handlers), `captured_counts()` (rows stored per rule for a run), `load_error_records()` (bound parameters, 1,000-row cap, expands `DQ_RECORD`-only rows, hides the audit columns), `error_records_sql()` |
+| `app/pages/results.py` | Results query adds dataset name, observed value, `ERROR_FLAG`, `failed_row_count`, `CHECK_LEVEL`. **Captured** column; All Results rows are selectable and open the error-records panel; Failures Only cards get **View N error records** (dialog). Panel: rows checked / unexpected / captured, rule column first and highlighted, search, paging, CSV download, SQL; explains why there are no rows (aggregate / table / schema check, capture off, drift skip, no new rows, retention). `unexpected_rows`: stored query plus **Run it (first 100 rows)** |
+| `app/shared/helpers.py` | `dialog()` takes an optional `width` |
+| `README.md` | Rule Results row and *Error records drill-down* section |
+| `dq_native_app/` | Rebuilt (`build.py` passes; `db.py` resolves the failure table in the app database) |
+
+**Notes:** the app runs with owner's rights, so every app user sees raw failed rows (possible PII). The `unexpected_rows` **Run it** button executes the stored rule query as the app owner (limited to 100 rows).
+
+**Verified in `ju33535`:** the loader against a mocked session (table name, bound parameters, `DQ_RECORD` fallback, audit columns hidden); the new results-query expressions on inline data (valid, invalid and NULL KWARGS / VARIANT). The files parse.
+
+**Not verified:** the app was not opened (no `DQ_FRAMEWORK` in this account). Deploy with `deploy.py --phase streamlit` then `--phase grants`, run `demo/10`, and open Results › RI_ORDERS: rule 80311 should show orders 6 and 7.
+
 ## 2026-12-20 — Referential integrity check, new INTEGRITY dimension (code only; not yet deployed)
 
 New expectation **28 `expect_column_values_to_exist_in_parent_table`** (dimension `INTEGRITY`, check type `REFERENTIAL_INTEGRITY_CHECK`, `CHECK_LEVEL` `ROW`). A row fails when its value is not NULL and is missing from the parent table's key column. Runs in `SP_DQ_CHECK_ENGINE` (41 of 46 checks now). See README → *Referential integrity*.

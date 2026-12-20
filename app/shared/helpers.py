@@ -101,9 +101,11 @@ def flush_toast() -> None:
         st.toast(msg, icon="\u2705")
 
 
-def dialog(title: str):
+def dialog(title: str, width: str | None = None):
     deco = getattr(st, "dialog", None) or getattr(st, "experimental_dialog", None)
-    return deco(title) if deco else (lambda fn: fn)
+    if not deco:
+        return lambda fn: fn
+    return deco(title, width=width) if width else deco(title)
 
 
 def search_df(df: pd.DataFrame, term: str) -> pd.DataFrame:

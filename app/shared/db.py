@@ -85,3 +85,66 @@ def get_schemas(db):
 def get_tables(db, schema):
     df = session.sql(f'SHOW TABLES IN "{db}"."{schema}"').to_pandas()
     return sorted(df[df.columns[1]].tolist())
+
+
+# ── Error records (DQ_ERRORS.<DATASET>_DQ_FAILURE) ────────────────────────────
+# Same name the engine, handlers and SP_CAPTURE_FAILED_ROWS write to; one table per dataset,
+# rows tagged with DATASET_RUN_ID and RULE_CONFIG_ID.
+ERROR_RECORD_LIMIT = 1000
+_FAILURE_META = ("DATASET_RUN_ID", "DATASET_ID", "RULE_CONFIG_ID", "DQ_LOAD_TIMESTAMP")
+
+
+def _qi(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def failure_table(dataset_name):
+    import re
+    name = re.sub(r"[^a-zA-Z0-9]", "_", str(dataset_name or "DATASET")) + "_DQ_FAILURE"
+    return f'{_qi(DQ_DB)}."DQ_ERRORS".{_qi(name)}'
+
+
+@st.cache_data(ttl=30)
+def captured_counts(dataset_name, run_id):
+    """{rule_config_id: rows stored} for one run; {} when the failure table does not exist."""
+    try:
+        rows = session.sql(
+            f"SELECT RULE_CONFIG_ID, COUNT(*) AS N FROM {failure_table(dataset_name)} "
+            f"WHERE DATASET_RUN_ID = ? GROUP BY RULE_CONFIG_ID", params=[int(run_id)]).collect()
+        return {int(r["RULE_CONFIG_ID"]): int(r["N"]) for r in rows}
+    except Exception:
+        return {}
+
+
+@st.cache_data(ttl=30)
+def load_error_records(dataset_name, run_id, rule_id, limit=ERROR_RECORD_LIMIT):
+    """Stored failed rows of one rule in one run -> (DataFrame, error message or None).
+    Rows written only as DQ_RECORD (fallback capture after a schema change) are expanded from the JSON."""
+    import pandas as pd
+    sql = (f"SELECT * FROM {failure_table(dataset_name)} WHERE DATASET_RUN_ID = ? AND RULE_CONFIG_ID = ? "
+           f"ORDER BY DQ_LOAD_TIMESTAMP LIMIT {int(limit)}")
+    try:
+        df = session.sql(sql, params=[int(run_id), int(rule_id)]).to_pandas()
+    except Exception as e:
+        return pd.DataFrame(), str(e).splitlines()[0][:300]
+    if df.empty:
+        return df, None
+    src_cols = [c for c in df.columns if c not in _FAILURE_META and c != "DQ_RECORD"]
+    if "DQ_RECORD" in df.columns:
+        fallback = (df[src_cols].isna().all(axis=1) if src_cols else True) & df["DQ_RECORD"].notna()
+        if fallback.any():
+            parsed = pd.json_normalize([json_lib.loads(v) if isinstance(v, str) else (v or {})
+                                        for v in df.loc[fallback, "DQ_RECORD"]])
+            parsed.index = df.index[fallback]
+            df = df.copy()
+            for c in parsed.columns:
+                if c not in df.columns:
+                    df[c] = None
+                df.loc[fallback, c] = parsed[c]
+        df = df.drop(columns=["DQ_RECORD"])
+    return df.drop(columns=[c for c in _FAILURE_META if c in df.columns]), None
+
+
+def error_records_sql(dataset_name, run_id, rule_id):
+    return (f"SELECT * FROM {failure_table(dataset_name)}\n"
+            f"WHERE DATASET_RUN_ID = {int(run_id)} AND RULE_CONFIG_ID = {int(rule_id)};")

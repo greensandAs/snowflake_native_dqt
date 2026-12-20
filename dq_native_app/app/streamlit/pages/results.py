@@ -4,8 +4,8 @@
 import streamlit as st
 import json as json_lib
 import pandas as pd
-from shared.db import session, FQN
-from shared.helpers import empty_state, sev_badge, div, search_df, paginate, style_table, sticky_header
+from shared.db import session, FQN, captured_counts, load_error_records, error_records_sql, ERROR_RECORD_LIMIT
+from shared.helpers import empty_state, sev_badge, div, search_df, paginate, style_table, sticky_header, dialog
 from shared.charts import chart_passfail
 
 
@@ -34,9 +34,14 @@ def page():
                    COALESCE(r.RUN_MODE, 'FULL') AS RUN_MODE, r.WINDOW_START, r.WINDOW_END,
                    COALESCE(r.NO_NEW_ROWS, FALSE) AS NO_NEW_ROWS, r.SKIP_REASON,
                    r.RESULTS:failed_rows_sql::STRING AS FAILED_ROWS_SQL,
+                   r.DATASET_NAME, r.OBSERVED_VALUE::STRING AS OBSERVED_VALUE,
+                   COALESCE(rc.ERROR_FLAG, TRUE) AS ERROR_FLAG,
+                   TRY_PARSE_JSON(rc.KWARGS):failed_row_count::STRING AS FAILED_ROW_LIMIT,
+                   COALESCE(em.CHECK_LEVEL, 'ROW') AS CHECK_LEVEL,
                    rc.COLUMN_NAME, rc.SEVERITY, rc.DIMENSION
             FROM {FQN}.DQ_RULE_RESULTS r
             LEFT JOIN {FQN}.DQ_RULE_CONFIG rc ON r.RULE_CONFIG_ID = rc.RULE_CONFIG_ID
+            LEFT JOIN {FQN}.DQ_EXPECTATION_MASTER em ON em.EXPECTATION_ID = rc.EXPECTATION_ID
             WHERE r.DATASET_ID = {int(dsid)} {filt}
             ORDER BY r.IS_SUCCESS ASC, r.RULE_CONFIG_ID
         """).to_pandas()
@@ -91,6 +96,9 @@ def page():
     if results_df.empty:
         empty_state("\U0001f4cb", "No rule results for this run")
         return
+    # Rows stored in DQ_ERRORS.<DATASET>_DQ_FAILURE per rule for this run (drill-down below)
+    _captured = captured_counts(sel_name, sel_run_id)
+    results_df["CAPTURED"] = results_df["RULE_CONFIG_ID"].apply(lambda x: _captured.get(int(x), 0))
 
     # Rules with no new rows in the window are shown but kept out of the pass rate
     no_new = int(results_df["NO_NEW_ROWS"].sum())
@@ -124,10 +132,12 @@ def page():
         show_df = search_df(disp, srch)
         st.caption(f"{len(show_df)} results")
         page_df = paginate(show_df, "results_all")
-        st.dataframe(style_table(page_df[["RULE_CONFIG_ID", "EXPECTATION_NAME", "COLUMN_NAME",
+        st.caption("Select a rule to see its error records.")
+        event = st.dataframe(style_table(page_df[["RULE_CONFIG_ID", "EXPECTATION_NAME", "COLUMN_NAME",
                                           "DIMENSION", "SEVERITY", "STATUS", "RUN_MODE",
-                                          "ELEMENT_COUNT", "UNEXPECTED_COUNT", "UNEXPECTED_%"]]),
+                                          "ELEMENT_COUNT", "UNEXPECTED_COUNT", "UNEXPECTED_%", "CAPTURED"]]),
                      use_container_width=True, hide_index=True,
+                     on_select="rerun", selection_mode="single-row", key="res_all_table",
                      column_config={
                          "RULE_CONFIG_ID":  st.column_config.NumberColumn("Rule ID", width=65),
                          "EXPECTATION_NAME": st.column_config.TextColumn("Expectation", width=200),
@@ -139,7 +149,17 @@ def page():
                          "ELEMENT_COUNT":   st.column_config.NumberColumn("Rows", width=80),
                          "UNEXPECTED_COUNT": st.column_config.NumberColumn("Unexpected", width=95),
                          "UNEXPECTED_%":    st.column_config.TextColumn("Unexp %", width=75),
+                         "CAPTURED":        st.column_config.NumberColumn("Captured", width=80,
+                                                                          help="Failed rows stored for this run"),
                      })
+        _sel_rows = event.selection.rows if event is not None and hasattr(event, "selection") else []
+        if _sel_rows:
+            div()
+            _error_records_panel(page_df.iloc[_sel_rows[0]], sel_run_id, key="tbl")
+
+    @dialog("Error records", width="large")
+    def _records_dialog(rule_id):
+        _error_records_panel(results_df[results_df["RULE_CONFIG_ID"] == rule_id].iloc[0], sel_run_id, key="dlg")
 
     with tab_failed:
         fail_df = results_df[results_df["IS_SUCCESS"] == False].copy()
@@ -165,10 +185,11 @@ def page():
                   </div>
                 </div>""", unsafe_allow_html=True)
                 # Custom SQL rules (V1.9.3) store the query that returns their failing rows instead of copying them
-                if r.get("FAILED_ROWS_SQL"):
-                    with st.expander("Query to see the failing rows"):
-                        st.caption("Run it in a worksheet with a role that can read the source table.")
-                        st.code(r["FAILED_ROWS_SQL"], language="sql")
+                _n = int(r["CAPTURED"] or 0)
+                _lbl = (f"View {_n} error record{'s' if _n != 1 else ''}" if _n
+                        else "View failing rows" if r.get("FAILED_ROWS_SQL") else "Details")
+                if st.button(f"\U0001f50e  {_lbl}", key=f"rec_{int(r['RULE_CONFIG_ID'])}"):
+                    _records_dialog(int(r["RULE_CONFIG_ID"]))
 
     with tab_chart:
         if "DIMENSION" in checked_df.columns:
@@ -207,3 +228,108 @@ def page():
                 st.caption("No incremental results yet.")
             else:
                 st.dataframe(cum, use_container_width=True, hide_index=True)
+
+
+# ── Error records drill-down ─────────────────────────────────────────────────
+def _int(v, default=0):
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def _error_records_panel(r, run_id, key):
+    """Stored failed rows of one rule in one run (DQ_ERRORS.<DATASET>_DQ_FAILURE), or why there are none."""
+    rid = int(r["RULE_CONFIG_ID"])
+    dataset = r["DATASET_NAME"]
+    unexpected = _int(r["UNEXPECTED_COUNT"])
+    captured = _int(r.get("CAPTURED"))
+    level = str(r.get("CHECK_LEVEL") or "ROW").upper()
+    rule_cols = [c.strip().upper() for c in str(r["COLUMN_NAME"] or "").split(",") if c.strip()]
+
+    dash = "\u2014"
+    col_txt, dim_txt = r["COLUMN_NAME"] or dash, r["DIMENSION"] or dash
+    st.markdown(
+        f"**{r['EXPECTATION_NAME']}** &nbsp;\u00b7&nbsp; Rule {rid} &nbsp;\u00b7&nbsp; Run #{int(run_id)} "
+        f"&nbsp;\u00b7&nbsp; Column: **{col_txt}** &nbsp;\u00b7&nbsp; "
+        f"{dim_txt} &nbsp;{sev_badge(str(r['SEVERITY']))}", unsafe_allow_html=True)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Rows checked", f"{_int(r['ELEMENT_COUNT']):,}")
+    c2.metric("Unexpected", f"{unexpected:,}")
+    c3.metric("Captured", f"{captured:,}")
+
+    if r.get("SKIP_REASON") == "SCHEMA_DRIFT" or bool(r.get("NO_NEW_ROWS")):
+        st.info("This rule did not run in this run (schema drift or no new rows), so there are no error records.")
+        return
+
+    # Custom SQL: the failing rows are not copied; the stored query returns them
+    if r.get("FAILED_ROWS_SQL"):
+        st.caption("Custom SQL rules store the query that returns the failing rows instead of copying them. "
+                   "It reflects the data now, not at run time.")
+        st.code(r["FAILED_ROWS_SQL"], language="sql")
+        if st.button("\u25b6  Run it (first 100 rows)", key=f"{key}_runsql_{rid}"):
+            try:
+                st.dataframe(session.sql(f"SELECT * FROM ({str(r['FAILED_ROWS_SQL']).strip().rstrip(';')}) LIMIT 100")
+                             .to_pandas(), use_container_width=True, hide_index=True)
+            except Exception as e:
+                st.error(f"Query failed: {str(e).splitlines()[0][:300]}")
+        return
+
+    if level in ("AGGREGATE", "TABLE", "SCHEMA"):
+        st.info(f"{level.title()}-level check: it measures the {'table structure' if level == 'SCHEMA' else 'whole column or table'}, "
+                f"so there are no individual error records.")
+        if r.get("OBSERVED_VALUE"):
+            with st.expander("Observed value", expanded=True):
+                try:
+                    st.json(json_lib.loads(r["OBSERVED_VALUE"]))
+                except (TypeError, ValueError):
+                    st.code(str(r["OBSERVED_VALUE"]))
+        return
+
+    if unexpected == 0:
+        st.success("No failing rows in this run.")
+        return
+    if r.get("ERROR_FLAG") in (False, "false", "FALSE", 0):
+        st.info("Error record capture is switched off for this rule (ERROR_FLAG = FALSE). "
+                "Turn it on in Rules to store failing rows on the next run.")
+        return
+
+    df, err = load_error_records(dataset, run_id, rid)
+    if err:
+        st.warning(f"No error records table for this dataset yet ({err}).")
+        return
+    if df.empty:
+        st.info("No error records stored for this run. They may have been removed by the retention clean-up, "
+                "or capture failed: see the audit log (step INSERT_FAILED_RECORDS) for this run.")
+        return
+
+    limit = _int(r.get("FAILED_ROW_LIMIT"), None)
+    notes = []
+    if captured < unexpected:
+        notes.append(f"{captured:,} of {unexpected:,} failing rows were stored"
+                     + (f" (failed_row_count = {limit})" if limit else ""))
+    if len(df) >= ERROR_RECORD_LIMIT:
+        notes.append(f"showing the first {ERROR_RECORD_LIMIT:,}")
+    if notes:
+        txt = "; ".join(notes)
+        st.caption(txt[0].upper() + txt[1:] + ".")
+
+    # Rule columns first and highlighted
+    hl = [c for c in df.columns if c.upper() in rule_cols]
+    df = df[hl + [c for c in df.columns if c not in hl]]
+    srch = st.text_input("\U0001f50d  Search records\u2026", key=f"{key}_recsearch_{rid}", label_visibility="collapsed",
+                         placeholder="Search records\u2026")
+    show = search_df(df, srch)
+    page = paginate(show, f"{key}_rec_{rid}", page_size=25)
+    sty = page.style.set_properties(subset=hl, **{"background-color": "rgba(248,81,73,.18)", "font-weight": "700"}) \
+        if hl else page
+    st.dataframe(sty, use_container_width=True, hide_index=True)
+
+    d1, d2 = st.columns([1, 3])
+    with d1:
+        st.download_button("\u2b07  Download CSV", show.to_csv(index=False).encode("utf-8"),
+                           file_name=f"{dataset}_rule{rid}_run{int(run_id)}_errors.csv", mime="text/csv",
+                           key=f"{key}_dl_{rid}", use_container_width=True)
+    with d2:
+        with st.expander("SQL"):
+            st.code(error_records_sql(dataset, run_id, rid), language="sql")
