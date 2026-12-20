@@ -3,6 +3,19 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-20 — Fix: orchestrator failed to compile (deployed in `hpa63785`)
+
+**Problem:** `procedures/R__execute_dq_rules_master.sql` failed with `syntax error line 817 at position 25 unexpected 't'`. The procedure body is a single-quoted string, so the apostrophe in a Python comment (`PARSE_JSON isn't allowed …`) ended the string early.
+
+| File | Change |
+|---|---|
+| `procedures/R__execute_dq_rules_master.sql` | Comment reworded to `is not allowed` |
+| `dq_native_app/app/scripts/framework.sql` | Same comment fixed in the Native App copy |
+
+**Check:** All `AS '…'` bodies under `procedures/`, `ddl_dml/` and `dq_native_app/` were scanned for unescaped `'`, and no other cases were found. `deploy.py --phase procedures` then ran with 51/51 OK. A test run of dataset 9011 returned 200, with run mode `FULL` and drift status `BASELINE_CREATED`.
+
+**Rule for future edits:** Inside single-quoted procedure bodies, don't use apostrophes, even in comments. Write `do not` / `is not`, or double them (`''`).
+
 ## 2026-12-20 — Schema drift detection and schema-safe failure tables (code only; not yet deployed or tested)
 
 Replaces the "Upcoming" plan entry. Decisions:

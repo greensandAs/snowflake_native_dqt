@@ -280,8 +280,8 @@ $$;
 -- RBAC: Grant task management privileges
 -- ============================================================================
 
-GRANT CREATE TASK ON SCHEMA {{framework_db}}.{{framework_schema}} TO ROLE DQ_DEVELOPER;
-GRANT CREATE TASK ON SCHEMA {{framework_db}}.{{framework_schema}} TO ROLE DQ_APP_OWNER;
+-- (obsolete since single owner role) GRANT CREATE TASK ON SCHEMA {{framework_db}}.{{framework_schema}} TO ROLE DQ_DEVELOPER;
+-- (obsolete since single owner role) GRANT CREATE TASK ON SCHEMA {{framework_db}}.{{framework_schema}} TO ROLE DQ_APP_OWNER;
 
 -- GRANT CREATE TASK ON SCHEMA DQ_FRAMEWORK.METADATA TO ROLE DQ_DEVELOPER;
 -- GRANT CREATE TASK ON SCHEMA  DQ_FRAMEWORK.METADATA TO ROLE DQ_APP_OWNER;

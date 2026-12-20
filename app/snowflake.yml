@@ -41,6 +41,8 @@ mixins:
     compute_pool: DQM_COMPUTE_POOL_XS
     runtime_name: SYSTEM$ST_CONTAINER_RUNTIME_PY3_11
     execute_as: OWNER
+    artifact_repositories:
+      - SNOWFLAKE.SNOWPARK.PYPI_SHARED_REPOSITORY
     grants:
       - privilege: USAGE
         role: DWHBI_DEVELOPER

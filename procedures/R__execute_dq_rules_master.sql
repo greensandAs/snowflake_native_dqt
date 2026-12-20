@@ -823,7 +823,7 @@ def main(session: snowpark.Session, P_DATASET_ID, P_PARALLEL_JOBS, P_RULE_CONFIG
                     {format_for_sql(run_mode, is_string=True)}, {format_for_sql(window_start)}, {format_for_sql(window_end)}, {format_for_sql(rows_in_window)}, {len(skipped_rules)}, {format_for_sql(window_end if dataset_incremental else None)})
         """
         session.sql(final_insert_sql).collect()
-        # PARSE_JSON isn't allowed in a VALUES list, so the drift summary is set separately
+        # PARSE_JSON is not allowed in a VALUES list, so the drift summary is set separately
         session.sql(f"UPDATE {run_log_table_path} SET DRIFT_STATUS = ?, DRIFT_SUMMARY = PARSE_JSON(?) WHERE DATASET_RUN_ID = ?",
                     params=[drift_status, json.dumps(drift_summary), int(run_id)]).collect()
     except Exception as e:
