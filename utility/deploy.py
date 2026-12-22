@@ -56,7 +56,7 @@ APP_STAGE = f"{FRAMEWORK_DB}.{APP_SCHEMA}.{APP_NAME}_SRC"
 APP_RUNTIME = "SYSTEM$ST_CONTAINER_RUNTIME_PY3_11"
 
 # "all" runs every phase in this order
-PHASE_ORDER = ("infra", "tables", "seed", "procedures", "ai", "streamlit", "grants")
+PHASE_ORDER = ( "tables", "seed", "procedures", "ai", "streamlit")
 PHASES = PHASE_ORDER + ("all",)
 # Phases needing account-level privileges run as ADMIN_ROLE; everything else as
 # OWNER_ROLE so the objects it creates are owned by DWHBI_DEVELOPER.

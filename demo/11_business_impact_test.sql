@@ -89,7 +89,8 @@ CALL SP_AGENT_GET_ERROR_RECORDS($RUN_ID, 80311, 10);
 -- Expect: CUSTOMER_ID is "***MASKED***" in both records; masked_columns ["CUSTOMER_ID"]
 UPDATE DQ_COLUMN_BUSINESS_MAP SET IS_PII = FALSE WHERE DATASET_ID = 8031 AND COLUMN_NAME = 'CUSTOMER_ID';
 CALL SP_AGENT_GET_ERROR_RECORDS($RUN_ID, 80313, 10);
--- Expect: note "The rule passed in this run, so there are no error records."
+-- Expect: 80313 passed only via mostly 0.7, so its 2 captured rows (orders 6, 7) are returned with note null.
+--         The "rule passed" note appears only for a passing rule with no captured rows.
 CALL SP_AGENT_EXPLAIN_RULE_IMPACT(80312);
 -- Expect: business_context Order-to-Cash (demo) / Finance Ops, impact_model FIXED_PER_RECORD 25, impact_result for the
 --         latest run, recent_outcomes, gaps []; downstream_objects or a lineage_note (Enterprise Edition only)

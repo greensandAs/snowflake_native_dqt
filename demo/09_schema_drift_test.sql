@@ -141,7 +141,8 @@ ALTER TABLE DQ_FRAMEWORK.DQ_SAMPLE.DRIFT_TEST DROP COLUMN SCORE;
 CALL SP_SCHEMA_DRIFT_SCAN();
 -- Expect: breaking includes 8021, new_changes >= 1, email DISABLED (or SENT once alerts are configured)
 CALL SP_SCHEMA_DRIFT_SCAN();
--- Expect: new_changes 0 for 8021 (already open: no repeat email)
+-- Expect: no new DQ_SCHEMA_DRIFT_LOG rows (the open DROPPED row only gets SEEN_COUNT + 1).
+--         new_changes counts changes not emailed yet: it stays 3 while email is DISABLED and is 0 once an email was SENT.
 
 -- Optional, after an ACCOUNTADMIN created the integration (README -> Schema drift):
 -- UPDATE DQ_ALERT_CONFIG SET IS_ENABLED = TRUE, NOTIFICATION_INTEGRATION = 'DQ_EMAIL_INT',

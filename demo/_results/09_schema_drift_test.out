@@ -1,0 +1,112 @@
+[1] ok: USE ROLE DWHBI_DEVELOPER;
+[2] ok: USE WAREHOUSE DWHBI_DEVELOPER_WH;
+[3] ok: USE SCHEMA DQ_FRAMEWORK.METADATA;
+
+[4] ERROR: DROP VIEW IF EXISTS DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE;
+    002203 (02000): SQL compilation error: Object found is of type 'TABLE', not specified type 'VIEW'.
+[5] ok: DROP TABLE IF EXISTS DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE;
+[6] ok: CREATE OR REPLACE TABLE DQ_FRAMEWORK.DQ_SAMPLE.DRIFT_TEST AS SELECT * FROM DQ_FRAMEWORK.DQ
+[7] ok: DELETE FROM DQ_SCHEMA_DRIFT_LOG WHERE DATASET_ID = 8021;
+[8] ok: DELETE FROM DQ_DATASET_SCHEMA_BASELINE WHERE DATASET_ID = 8021;
+[9] ok: DELETE FROM DQ_RULE_RESULTS WHERE DATASET_ID = 8021;
+[10] ok: DELETE FROM DQ_DATASET_RUN_LOG WHERE DATASET_ID = 8021;
+[11] ok: DELETE FROM DQ_RULE_CONFIG WHERE DATASET_ID = 8021;
+[12] ok: DELETE FROM DQ_DATASET WHERE DATASET_ID = 8021;
+[13] ok: INSERT INTO DQ_DATASET (DATASET_ID, PROJECT_ID, PROJECT_NAME, DATASET_TYPE, DATASET_NAME, 
+[14] ok: INSERT INTO DQ_RULE_CONFIG (RULE_CONFIG_ID, EXPECTATION_ID, DATASET_ID, EXPECTATION_NAME, 
+
+[15] CALL SP_CHECK_SCHEMA_DRIFT(8021, FALSE, 'PREFLIGHT', NULL);
+    SP_CHECK_SCHEMA_DRIFT={ "broken_rule_ids": [], "changes": [], "checked_at": "2026-12-22T02:00:26", "dataset_id": 8021, "live_columns": [ { "name": "ROW_ID", "position": 1, "type": "NUMBER(38,0)" }, { "name": "USER_ID", "position": 2, "type": "NUMBER(38,0)" }, { "name": "STATUS", "position": 3, "type": "VARCHAR(16777216)" }, { "name": "SCORE", "position": 4, "type": "NUMBER(38,0)" }, { "name": "CREATED_AT", "position": 5, "type": "TIMESTAMP_NTZ(3)" }, { "name": "EMAIL", "position": 6, "type": "VARCHAR(16777216)" }, { "name": "ISSUES", "position": 7, "type": "VARCHAR(16777216)" }, { "name": "START_VAL", "position": 8, "type": "NUMBER(38,0)" }, { "name": "END_VAL", "position": 9, "type": "NUMBER(38,0)" } ], "policy": "SKIP_BROKEN", "status": "BASELINE_CREATED" }
+
+[16] SELECT COLUMN_NAME, DATA_TYPE, ORDINAL_POSITION, BASELINE_SOURCE FROM DQ_DATASET_SCHEMA_BASELINE WHERE DATASET
+    COLUMN_NAME=ROW_ID | DATA_TYPE=NUMBER(38,0) | ORDINAL_POSITION=1 | BASELINE_SOURCE=AUTO
+    COLUMN_NAME=USER_ID | DATA_TYPE=NUMBER(38,0) | ORDINAL_POSITION=2 | BASELINE_SOURCE=AUTO
+    COLUMN_NAME=STATUS | DATA_TYPE=VARCHAR(16777216) | ORDINAL_POSITION=3 | BASELINE_SOURCE=AUTO
+    COLUMN_NAME=SCORE | DATA_TYPE=NUMBER(38,0) | ORDINAL_POSITION=4 | BASELINE_SOURCE=AUTO
+    COLUMN_NAME=CREATED_AT | DATA_TYPE=TIMESTAMP_NTZ(3) | ORDINAL_POSITION=5 | BASELINE_SOURCE=AUTO
+    COLUMN_NAME=EMAIL | DATA_TYPE=VARCHAR(16777216) | ORDINAL_POSITION=6 | BASELINE_SOURCE=AUTO
+    COLUMN_NAME=ISSUES | DATA_TYPE=VARCHAR(16777216) | ORDINAL_POSITION=7 | BASELINE_SOURCE=AUTO
+    COLUMN_NAME=START_VAL | DATA_TYPE=NUMBER(38,0) | ORDINAL_POSITION=8 | BASELINE_SOURCE=AUTO
+    COLUMN_NAME=END_VAL | DATA_TYPE=NUMBER(38,0) | ORDINAL_POSITION=9 | BASELINE_SOURCE=AUTO
+
+[17] CALL EXECUTE_DQ_RULES_MASTER(8021, 2);
+    EXECUTE_DQ_RULES_MASTER=300
+
+[18] SELECT RULE_CONFIG_ID, ROW_ID, EMAIL, DQ_RECORD FROM DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE LIMIT 5;
+    RULE_CONFIG_ID=80211 | ROW_ID=4 | EMAIL=None | DQ_RECORD={ "CREATED_AT": "2026-02-19 08:53:51.368", "EMAIL": null, "END_VAL": 130, "ISSUES": null, "ROW_ID": 4, "SCORE": 60, "START_VAL": 40, "STATUS": "Pending", "USER_ID": 104 }
+    RULE_CONFIG_ID=80211 | ROW_ID=9002 | EMAIL=None | DQ_RECORD={ "CREATED_AT": "2026-03-01 10:00:00.000", "EMAIL": null, "END_VAL": 2, "ISSUES": null, "ROW_ID": 9002, "SCORE": 60, "START_VAL": 1, "STATUS": "Active", "USER_ID": 9002 }
+    RULE_CONFIG_ID=80211 | ROW_ID=9006 | EMAIL=None | DQ_RECORD={ "CREATED_AT": "2026-03-01 09:00:00.000", "EMAIL": null, "END_VAL": 2, "ISSUES": null, "ROW_ID": 9006, "SCORE": 40, "START_VAL": 1, "STATUS": "Active", "USER_ID": 9006 }
+    RULE_CONFIG_ID=80212 | ROW_ID=44 | EMAIL=outlier@test.com | DQ_RECORD={ "CREATED_AT": "2026-02-19 08:53:51.368", "EMAIL": "outlier@test.com", "END_VAL": 50, "ISSUES": null, "ROW_ID": 44, "SCORE": 999, "START_VAL": 10, "STATUS": " ", "USER_ID": 144 }
+    RULE_CONFIG_ID=80212 | ROW_ID=49 | EMAIL=neg@test.com | DQ_RECORD={ "CREATED_AT": "2026-02-19 08:53:51.368", "EMAIL": "neg@test.com", "END_VAL": 50, "ISSUES": null, "ROW_ID": 49, "SCORE": -1, "START_VAL": 10, "STATUS": "Active", "USER_ID": 149 }
+[19] ok: ALTER TABLE DQ_FRAMEWORK.DQ_SAMPLE.DRIFT_TEST ADD COLUMN NEW_FLAG BOOLEAN DEFAULT TRUE;
+
+[20] CALL SP_CHECK_SCHEMA_DRIFT(8021, FALSE, 'PREFLIGHT', NULL);
+    SP_CHECK_SCHEMA_DRIFT={ "auto_accepted": false, "broken_rule_ids": [], "changes": [ { "affected_rule_ids": [], "affects": [], "change_type": "ADDED", "column_name": "NEW_FLAG", "new_position": 10, "new_type": "BOOLEAN", "severity": "INFO" } ], "checked_at": "2026-12-22T02:01:23", "dataset_id": 8021, "live_columns": [ { "name": "ROW_ID", "position": 1, "type": "NUMBER(38,0)" }, { "name": "USER_ID", "position": 2, "type": "NUMBER(38,0)" }, { "name": "STATUS", "position": 3, "type": "VARCHAR(16777216)" }, { "name": "SCORE", "position": 4, "type": "NUMBER(38,0)" }, { "name": "CREATED_AT", "position": 5, "type": "TIMESTAMP_NTZ(3)" }, { "name": "EMAIL", "position": 6, "type": "VARCHAR(16777216)" }, { "name": "ISSUES", "position": 7, "type": "VARCHAR(16777216)" }, { "name": "START_VAL", "position": 8, "type": "NUMBER(38,0)" }, { "name": "END_VAL", "position": 9, "type": "NUMBER(38,0)" }, { "name": "NEW_FLAG", "position": 10, "type": "BOOLEAN" } ], "policy": "SKIP_BROKEN", "status": "INFO" }
+
+[21] CALL EXECUTE_DQ_RULES_MASTER(8021, 2);
+    EXECUTE_DQ_RULES_MASTER=300
+
+[22] SELECT COUNT(*) AS ROWS_WITH_NEW_FLAG FROM DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE WHERE NEW_FLAG IS NOT 
+    ROWS_WITH_NEW_FLAG=10
+[23] ok: ALTER TABLE DQ_FRAMEWORK.DQ_SAMPLE.DRIFT_TEST RENAME COLUMN EMAIL TO CONTACT_EMAIL;
+
+[24] CALL EXECUTE_DQ_RULES_MASTER(8021, 2);
+    EXECUTE_DQ_RULES_MASTER=409
+[25] ok: UPDATE DQ_DATASET SET DRIFT_POLICY = 'BLOCK' WHERE DATASET_ID = 8021;
+
+[26] CALL EXECUTE_DQ_RULES_MASTER(8021, 2);
+    EXECUTE_DQ_RULES_MASTER=409
+
+[27] CALL SP_ACCEPT_SCHEMA_BASELINE(8021, '{"EMAIL": "CONTACT_EMAIL"}', 'ACCEPTED');
+    SP_ACCEPT_SCHEMA_BASELINE={ "columns": 10, "dataset_id": 8021, "drift_rows_closed": 1, "rules_updated": [ 80211 ], "status": "BASELINE_ACCEPTED" }
+
+[28] SELECT RULE_CONFIG_ID, COLUMN_NAME, KWARGS FROM DQ_RULE_CONFIG WHERE RULE_CONFIG_ID = 80211;
+    RULE_CONFIG_ID=80211 | COLUMN_NAME=CONTACT_EMAIL | KWARGS={"column": "CONTACT_EMAIL"}
+
+[29] CALL EXECUTE_DQ_RULES_MASTER(8021, 2);
+    EXECUTE_DQ_RULES_MASTER=300
+[30] ok: UPDATE DQ_DATASET SET DRIFT_POLICY = 'WARN' WHERE DATASET_ID = 8021;
+[31] ok: CREATE OR REPLACE TABLE DQ_FRAMEWORK.DQ_SAMPLE.DRIFT_TEST AS SELECT ROW_ID, USER_ID, STATU
+
+[32] CALL SP_CHECK_SCHEMA_DRIFT(8021, FALSE, 'PREFLIGHT', NULL);
+    SP_CHECK_SCHEMA_DRIFT={ "auto_accepted": false, "broken_rule_ids": [ 80212 ], "changes": [ { "affected_rule_ids": [ 80212 ], "affects": [], "change_type": "TYPE_CHANGED", "column_name": "SCORE", "new_position": 4, "new_type": "VARCHAR(16777216)", "old_position": 4, "old_type": "NUMBER(38,0)", "severity": "BREAKING" } ], "checked_at": "2026-12-22T02:04:06", "dataset_id": 8021, "live_columns": [ { "name": "ROW_ID", "position": 1, "type": "NUMBER(38,0)" }, { "name": "USER_ID", "position": 2, "type": "NUMBER(38,0)" }, { "name": "STATUS", "position": 3, "type": "VARCHAR(16777216)" }, { "name": "SCORE", "position": 4, "type": "VARCHAR(16777216)" }, { "name": "CREATED_AT", "position": 5, "type": "TIMESTAMP_NTZ(3)" }, { "name": "CONTACT_EMAIL", "position": 6, "type": "VARCHAR(16777216)" }, { "name": "ISSUES", "position": 7, "type": "VARCHAR(16777216)" }, { "name": "START_VAL", "position": 8, "type": "NUMBER(38,0)" }, { "name": "END_VAL", "position": 9, "type": "NUMBER(38,0)" }, { "name": "NEW_FLAG", "position": 10, "type": "BOOLEAN" } ], "policy": "WARN", "status": "BREAKING" }
+
+[33] CALL EXECUTE_DQ_RULES_MASTER(8021, 2);
+    EXECUTE_DQ_RULES_MASTER=300
+
+[34] SELECT COLUMN_NAME, DATA_TYPE FROM DQ_FRAMEWORK.INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'DQ_ERRORS' AN
+    COLUMN_NAME=SCORE__V2 | DATA_TYPE=TEXT
+    COLUMN_NAME=SCORE | DATA_TYPE=NUMBER
+
+[35] CALL SP_ACCEPT_SCHEMA_BASELINE(8021, NULL, 'ACCEPTED');
+    SP_ACCEPT_SCHEMA_BASELINE={ "columns": 10, "dataset_id": 8021, "drift_rows_closed": 1, "rules_updated": [], "status": "BASELINE_ACCEPTED" }
+[36] ok: CREATE OR REPLACE TABLE DQ_FRAMEWORK.DQ_SAMPLE.DRIFT_TEST AS SELECT CONTACT_EMAIL, STATUS,
+
+[37] CALL SP_CHECK_SCHEMA_DRIFT(8021, FALSE, 'PREFLIGHT', NULL);
+    SP_CHECK_SCHEMA_DRIFT={ "auto_accepted": false, "broken_rule_ids": [], "changes": [ { "affected_rule_ids": [], "affects": [], "change_type": "REORDERED", "column_name": null, "detail": "Column order changed: CONTACT_EMAIL, STATUS, ROW_ID, USER_ID, SCORE, CREATED_AT, ISSUES, END_VAL, START_VAL, NEW_FLAG", "severity": "INFO" } ], "checked_at": "2026-12-22T02:05:02", "dataset_id": 8021, "live_columns": [ { "name": "CONTACT_EMAIL", "position": 1, "type": "VARCHAR(16777216)" }, { "name": "STATUS", "position": 2, "type": "VARCHAR(16777216)" }, { "name": "ROW_ID", "position": 3, "type": "NUMBER(38,0)" }, { "name": "USER_ID", "position": 4, "type": "NUMBER(38,0)" }, { "name": "SCORE", "position": 5, "type": "VARCHAR(16777216)" }, { "name": "CREATED_AT", "position": 6, "type": "TIMESTAMP_NTZ(3)" }, { "name": "ISSUES", "position": 7, "type": "VARCHAR(16777216)" }, { "name": "END_VAL", "position": 8, "type": "NUMBER(38,0)" }, { "name": "START_VAL", "position": 9, "type": "NUMBER(38,0)" }, { "name": "NEW_FLAG", "position": 10, "type": "BOOLEAN" } ], "policy": "WARN", "status": "INFO" }
+
+[38] CALL EXECUTE_DQ_RULES_MASTER(8021, 2);
+    EXECUTE_DQ_RULES_MASTER=300
+
+[39] SELECT COUNT(*) AS MISPLACED FROM DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE WHERE DATASET_RUN_ID = (SELECT 
+    MISPLACED=0
+
+[40] CALL SP_ACCEPT_SCHEMA_BASELINE(8021, NULL, 'ACCEPTED');
+    SP_ACCEPT_SCHEMA_BASELINE={ "columns": 10, "dataset_id": 8021, "drift_rows_closed": 0, "rules_updated": [], "status": "BASELINE_ACCEPTED" }
+[41] ok: DROP TABLE DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE;
+[42] ok: CREATE TABLE DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE ( DATASET_RUN_ID NUMBER(38,0), D
+
+[43] CALL EXECUTE_DQ_RULES_MASTER(8021, 2);
+    EXECUTE_DQ_RULES_MASTER=300
+
+[44] SELECT STEP_NAME, STATUS, LOG_MESSAGE, ERROR_MESSAGE FROM DQ_RULE_AUDIT_LOG WHERE DATASET_RUN_ID = (SELECT MAX
+    STEP_NAME=CAPTURE_FAILED_ROWS | STATUS=WARNING | LOG_MESSAGE=Failed-row capture skipped; rule result is still recorded | ERROR_MESSAGE=100072: 100072: DML operation to table DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE failed on column MUST_BE_SET with error: NULL result in a non-nullable column | fallback: 100072: 100072: DML operation to table DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE failed on column MUST_BE_SET with error: NULL result in a non-nullable column
+    STEP_NAME=CAPTURE_FAILED_ROWS | STATUS=WARNING | LOG_MESSAGE=Failed-row capture skipped; rule result is still recorded | ERROR_MESSAGE=100072: 100072: DML operation to table DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE failed on column MUST_BE_SET with error: NULL result in a non-nullable column | fallback: 100072: 100072: DML operation to table DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE failed on column MUST_BE_SET with error: NULL result in a non-nullable column
+[45] ok: DROP TABLE DQ_FRAMEWORK.DQ_ERRORS.DRIFT_TEST_DQ_FAILURE;
+[46] ok: ALTER TABLE DQ_FRAMEWORK.DQ_SAMPLE.DRIFT_TEST DROP COLUMN SCORE;
+
+[47] CALL SP_SCHEMA_DRIFT_SCAN();
+    SP_SCHEMA_DRIFT_SCAN={ "baseline_created": [], "breaking": [ 8021 ], "check_failed": [], "datasets_checked": 5, "email": "DISABLED", "errors": [], "info": [], "new_changes": 3 }
+
+[48] CALL SP_SCHEMA_DRIFT_SCAN();
+    SP_SCHEMA_DRIFT_SCAN={ "baseline_created": [], "breaking": [ 8021 ], "check_failed": [], "datasets_checked": 5, "email": "DISABLED", "errors": [], "info": [], "new_changes": 3 }

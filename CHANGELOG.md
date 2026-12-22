@@ -3,6 +3,43 @@
 All changes made to deploy and sync the DQ Framework across Snowflake accounts.
 Apply the same steps in any other account to keep them in sync.
 
+## 2026-12-22 — Verification of the 2026-12-20 features in hpa63785 (role DWHBI_DEVELOPER)
+
+Deployed all phases with `--phase grants` (69 OK, 1 known failure below). `streamlit`: 27 files to `@DQ_FRAMEWORK.APP.DQAPP_EA_SRC`,
+app `DQAPP_EA` recreated on `DQM_COMPUTE_POOL_XS`.
+
+**App pages** (Streamlit AppTest against the live account, role DWHBI_DEVELOPER): all 13 pages render with no exceptions.
+- Home: business-impact banner (205 USD, 2 P1) and breaking-drift banner (DRIFT_TEST).
+- Business Impact: 205 USD at risk, 2 P1, 5 failed records, 1 KPI. Business Context: 7 tabs load.
+- Ask DQ Agent: chat answer names Order-to-Cash, 205, Finance Ops, rules 80311/80312.
+- Error Records: RI_ORDERS shows 80311 (orders 6, 7) and 80312 with P1 / 130 USD banner. Results: drift notice and drill-down.
+- Datasets > Schema on DRIFT_TEST loads. Projects, Rules (incl. Recommend), Rule Library, Jobs, Schedules, Reconciliation unchanged.
+- Cosmetic only: Streamlit deprecation of `use_container_width`, pandas `fillna` FutureWarning in `business_context.py:222`.
+
+| Feature | Test | Result |
+|---|---|---|
+| Orchestrator compile fix | deploy | Pass: all 54 procedures deploy |
+| Sample rule library | `demo/07` | Pass |
+| Incremental checks (watermark, AUTO/FULL/INCREMENTAL, NEW_VS_ALL uniqueness) | `demo/08` | Pass (runs 65–76) |
+| Schema drift (SKIP_BROKEN/BLOCK/WARN, 409, accept baseline, `__V2`, DQ_RECORD, scan) | `demo/09` | Pass |
+| Referential integrity check (expectation 28) | `demo/10` | Pass: values match exactly |
+| Business impact scoring, multiplier, KPI health | `demo/11` | Pass (run 88: 130 + 75 = 205 USD, P1 score 91.2) |
+| AI business-context suggestions, run narrative | `demo/11` | Pass |
+| Agent tool `SP_AGENT_GET_ERROR_RECORDS` incl. PII masking | `demo/11` | Pass: `CUSTOMER_ID` = `***MASKED***` |
+| Cortex Agent `DQ_BUSINESS_IMPACT_AGENT` (impact + glossary questions) | `demo/11` | Pass: cites Order-to-Cash, 205 USD, Finance Ops, rules 80311/80312, "Billing data contract (demo)" |
+
+**Test comments corrected (code unchanged):**
+- `demo/09_schema_drift_test.sql` step 144: `new_changes` counts changes not emailed yet. It stays 3 while email is DISABLED, and no
+  duplicate log rows are created (only `SEEN_COUNT` grows).
+- `demo/11_business_impact_test.sql` step 92: rule 80313 passes only via `mostly 0.7`, so its 2 captured rows are returned with
+  `note` null. The "rule passed" note is only for a passing rule with no captured rows.
+
+**Known open items:**
+- `ai/V3__business_impact_agent.sql` grants fail: role `DQ_APP_EARLY_ACCESS` does not exist here (create it in the `infra`
+  phase as ACCOUNTADMIN, or skip the grants). The agent itself is created.
+- Agent answers vary between runs (e.g. example order 5 instead of 6/7; `system_execute_sql` used instead of `explain_rule_impact`).
+- `demo/08` comment says 100 rows; the data has 75.
+
 ## 2026-12-20 — Business-aware DQ: business context, impact scoring, Cortex Agent (code only; not yet deployed)
 
 Failed rules are now valued in business terms (process, KPI, owner, amount at risk, Business Impact Score 0–100, tier
